@@ -30,6 +30,7 @@ public:
     std::string run();
     std::vector<Variable> variables() const;
     std::vector<Field>    fields() const;
+    const std::vector<std::pair<VA, u32>>& places() const { return places_; }
     std::vector<Arg>      args() const;
     std::string           returnType() const { return isBool_ ? "bool" : typeName(ret_); }
     std::string           returnWhere() const;
@@ -110,6 +111,13 @@ private:
     std::string statement(const ir::Stmt& s);
     std::string signature(const std::string& name);
     void        print(const Seq& s, int depth);
+    void here(const ir::Stmt* s);
+    std::string caughtBy(const ir::Stmt& s);
+    std::string clause(const analysis::Guard& g, const std::string& into) const;
+    const ir::Stmt* caught_ = nullptr;
+    void here(const std::vector<const ir::Stmt*>& all);
+    std::vector<std::pair<VA, u32>> places_;
+    u32 row_ = 0;
     void        line(int depth, const std::string& s);
 
     std::string typeName(const CType& t) const;

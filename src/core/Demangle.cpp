@@ -1368,10 +1368,11 @@ static bool demangleMicrosoft(const std::string& s, Demangled& out) {
         return t;
     };
     std::lock_guard<std::mutex> lock(g_dbghelp);
-    out.name = get(UNDNAME_NAME_ONLY | kNoTags);
+    out.name = get(UNDNAME_NAME_ONLY | UNDNAME_NO_MS_KEYWORDS | kNoTags);
     if (out.name.empty()) return false;
     out.full = get(kShort);
     if (out.full.empty()) out.full = out.name;
+    if (const size_t at = s.compare(0, 4, "??_7") == 0 ? out.full.find("'{for `") : std::string::npos; at != std::string::npos && out.name.find("'{for `") == std::string::npos) out.name += out.full.substr(at + 1);
     out.function = out.full.back() == ')' || out.full.find(")const") != std::string::npos;
     if (out.full.size() > 6 && out.full.compare(out.full.size() - 6, 6, ")const") == 0) out.full.resize(out.full.size() - 5);
     return true;

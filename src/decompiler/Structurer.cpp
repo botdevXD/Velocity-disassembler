@@ -15,10 +15,12 @@ static std::unique_ptr<Node> node(NK k) {
     return n;
 }
 
+static bool forks(const Node& n) { return n.k == NK::If || n.k == NK::Try; }
+
 static bool hasBreak(const Seq& s) {
     for (auto& n : s) {
         if (n->k == NK::Break) return true;
-        if (n->k == NK::If && (hasBreak(n->body) || hasBreak(n->other))) return true;
+        if (forks(*n) && (hasBreak(n->body) || hasBreak(n->other))) return true;
     }
     return false;
 }
@@ -29,7 +31,7 @@ bool leaves(const Seq& s) {
     switch (n.k) {
         case NK::Goto: case NK::Break: case NK::Continue: return true;
         case NK::Stmt: return n.st->k == SK::Ret || n.st->noret;
-        case NK::If:   return !n.other.empty() && leaves(n.body) && leaves(n.other);
+        case NK::If: case NK::Try: return !n.other.empty() && leaves(n.body) && leaves(n.other);
         case NK::While: return !n.cond && !hasBreak(n.body);
         case NK::Switch: {
             bool other = false;
@@ -48,6 +50,19 @@ Seq Structurer::run() {
     kids_.assign(n, {});
     placed_.assign(n, 0);
     open_.assign(n, 0);
+    alone_.assign(n, 0);
+    for (int b : f_.traps.empty() ? std::vector<int>{} : f_.rpo) {
+        if (!f_.B[b].succ.empty()) continue;
+        bool acts = false, mixed = false;
+        for (const auto& s : f_.B[b].st) {
+            acts |= s->k == SK::Call || s->k == SK::Store || s->k == SK::Asm;
+            const auto look = [&](const ExprPtr& e) { acts |= e->k == EK::Call || e->k == EK::Load; };
+            walk(s->e, look);
+            walk(s->addr, look);
+        }
+        for (int p : f_.B[b].pred) mixed |= f_.B[p].tries != f_.B[b].tries;
+        alone_[b] = acts && mixed;
+    }
     refs.assign(n, 0);
     for (int b : f_.rpo) if (b != f_.rpo[0]) kids_[f_.idom[b]].push_back(b);
     Seq out = gen(f_.rpo[0], -1, Ctx{});
@@ -64,7 +79,7 @@ Seq Structurer::run() {
 
 bool Structurer::tiny(int b) const {
     const Block& x = f_.B[b];
-    if (!x.succ.empty()) return false;
+    if (!x.succ.empty() || alone_[b]) return false;
     if (x.term == Block::T::Ret) return x.st.size() <= 2;
     return x.st.size() == 1;
 }
@@ -131,9 +146,10 @@ void Structurer::body(int b, int next, const Ctx& c, Seq& out) {
     if (x.term == T::Next) {
         go(x.succ[0], nx, c, out);
     } else if (x.term == T::Branch) {
-        auto n = node(NK::If);
+        const bool trap = isTry(*x.st.back());
+        auto n = node(trap ? NK::Try : NK::If);
         n->st = x.st.back().get();
-        n->cond = x.st.back()->e;
+        if (!trap) { n->tests.push_back(n->st); n->cond = x.st.back()->e; }
         n->body = arm(b, x.succ[0], nx, c);
         n->other = arm(b, x.succ[1], nx, c);
         out.push_back(std::move(n));
@@ -184,23 +200,25 @@ Seq Structurer::genLoop(int h, int next, const Ctx& c) {
     std::vector<int> after;
     for (int e : exits) if (f_.B[e].pred.size() > 1 && !tiny(e)) after.push_back(e);
     if (after.empty()) {
-        std::vector<int> size(f_.B.size(), 0);
-        for (size_t i = f_.rpo.size(); i-- > 1;) {
-            int b = f_.rpo[i];
-            size[b] += 1 + (int)f_.B[b].st.size();
-            size[f_.idom[b]] += size[b];
+        if (size_.empty()) {
+            size_.assign(f_.B.size(), 0);
+            for (size_t i = f_.rpo.size(); i-- > 1;) {
+                int b = f_.rpo[i];
+                size_[b] += 1 + (int)f_.B[b].st.size();
+                size_[f_.idom[b]] += size_[b];
+            }
         }
         int best = -1, score = -1;
         for (int e : exits) {
             if (tiny(e) && exits.size() > 1 && next >= 0) continue;
-            int s = size[e] * 2;
+            int s = size_[e] * 2;
             for (int p : f_.B[e].pred) if (p == h) s += 1;
             if (f_.B[e].succ.empty() && next >= 0) s = 0;
             if (s > score) { score = s; best = e; }
         }
         bool direct = false;
         for (int b : f_.loops[l].body) for (int t : f_.B[b].succ) direct |= t == next && next >= 0;
-        if (best >= 0 && (!direct || (size[best] > 12 && !f_.B[best].succ.empty()))) after.push_back(best);
+        if (best >= 0 && (!direct || (size_[best] > 12 && !f_.B[best].succ.empty()))) after.push_back(best);
     }
     for (int e : after) placed_[e] = 1;
 
@@ -250,7 +268,7 @@ static size_t weight(const Seq& s) {
 static bool usesContinue(const Seq& s) {
     for (auto& n : s) {
         if (n->k == NK::Continue) return true;
-        if (n->k == NK::If && (usesContinue(n->body) || usesContinue(n->other))) return true;
+        if (forks(*n) && (usesContinue(n->body) || usesContinue(n->other))) return true;
         if (n->k == NK::Switch) for (auto& c : n->cases) if (usesContinue(c.body)) return true;
     }
     return false;
@@ -271,10 +289,10 @@ static void dropTail(Seq& s) {
     if (s.empty()) return;
     Node& n = *s.back();
     if (n.k == NK::Continue) { s.pop_back(); dropTail(s); return; }
-    if (n.k == NK::If) { dropTail(n.body); dropTail(n.other); }
+    if (forks(n)) { dropTail(n.body); dropTail(n.other); }
 }
 
-void Structurer::shapeLoop(Node& n, Seq& before) {
+bool Structurer::shapeLoop(Node& n, Seq& in, size_t at) {
     Seq& b = n.body;
     auto label = [&](size_t i) { return i < b.size() && b[i]->k == NK::Label; };
     size_t f = 0;
@@ -284,35 +302,37 @@ void Structurer::shapeLoop(Node& n, Seq& before) {
     if (f < b.size() && breaks(*b[f])) {
         ExprPtr c = negate(b[f]->cond);
         n.cond = n.cond ? mkBin(Op::LAnd, n.cond, c, 1) : c;
+        n.tests.insert(n.tests.end(), b[f]->tests.begin(), b[f]->tests.end());
         b.erase(b.begin() + f);
     } else if (!n.cond && b.size() > 1 && breaks(*b.back())) {
         ExprPtr c = negate(b.back()->cond);
         auto last = std::move(b.back());
         b.pop_back();
         int lbl = !b.empty() && b.back()->k == NK::Label ? b.back()->label : -1;
-        if (usesContinue(b)) { b.push_back(std::move(last)); return; }
+        if (usesContinue(b)) { b.push_back(std::move(last)); return false; }
         if (lbl >= 0 && toContinue(b, lbl, false) == 0) b.pop_back();
         n.k = NK::DoWhile;
         n.cond = c;
-        return;
+        n.tests = last->tests;
+        return false;
     }
     dropTail(b);
-    if (!n.cond || b.empty()) return;
+    if (!n.cond || b.empty()) return false;
 
     const Node& tail = *b.back();
-    if (tail.k != NK::Stmt || tail.st->k != SK::Assign || before.empty()) return;
-    size_t p = before.size();
-    while (p > 0 && before[p - 1]->k == NK::Label && !refs[before[p - 1]->label]) --p;
-    if (!p || before[p - 1]->k != NK::Stmt || before[p - 1]->st->k != SK::Assign) return;
+    if (tail.k != NK::Stmt || tail.st->k != SK::Assign || !at) return false;
+    size_t p = at;
+    while (p > 0 && in[p - 1]->k == NK::Label && !refs[in[p - 1]->label]) --p;
+    if (!p || in[p - 1]->k != NK::Stmt || in[p - 1]->st->k != SK::Assign) return false;
     const int v = f_.cls(tail.st->def);
-    if (f_.cls(before[p - 1]->st->def) != v) return;
+    if (f_.cls(in[p - 1]->st->def) != v) return false;
     auto reads = [&](const ExprPtr& e) {
         bool r = false;
         walk(e, [&](const ExprPtr& x) { r |= x->k == EK::Var && f_.cls(x->var) == v; });
         return r;
     };
-    if (!reads(n.cond) || !reads(tail.st->e) || hasKind(tail.st->e, EK::Call)) return;
-    if (usesContinue(b)) return;
+    if (!reads(n.cond) || !reads(tail.st->e) || hasKind(tail.st->e, EK::Call)) return false;
+    if (usesContinue(b)) return false;
     const Stmt* step = tail.st;
     auto saved = std::move(b.back());
     b.pop_back();
@@ -322,8 +342,9 @@ void Structurer::shapeLoop(Node& n, Seq& before) {
     }
     n.k = NK::For;
     n.st = step;
-    n.init = before[p - 1]->st;
-    before.erase(before.begin() + (p - 1));
+    n.init = in[p - 1]->st;
+    in.erase(in.begin() + (p - 1));
+    return true;
 }
 
 static bool pure(const ExprPtr& e) {
@@ -374,6 +395,10 @@ void Structurer::toFor(Seq& s, std::vector<ExprPtr>& known) {
             continue;
         }
         if (n.k == NK::Switch) { for (auto& c : n.cases) toFor(c.body, known); continue; }
+        if (n.k == NK::Try) {
+            for (Seq* q : {&n.body, &n.other}) { std::vector<ExprPtr> inner = known; toFor(*q, inner); }
+            continue;
+        }
         if (n.k == NK::While || n.k == NK::For || n.k == NK::DoWhile) {
             std::vector<ExprPtr> inner = known;
             toFor(n.body, inner);
@@ -458,6 +483,12 @@ void Structurer::tidy(Seq& s, bool) {
                 continue;
             }
             if (n.k == NK::Switch) { for (auto& c : n.cases) go(c.body); continue; }
+            if (n.k == NK::Try) {
+                go(n.body);
+                go(n.other);
+                if (n.body.empty()) { q.erase(q.begin() + i); --i; }
+                continue;
+            }
             if (n.k == NK::While) {
                 go(n.body);
                 dropTail(n.body);
@@ -476,18 +507,14 @@ void Structurer::tidy(Seq& s, bool) {
                     }
                     n.body.push_back(std::move(last));
                 }
-                Seq before(std::make_move_iterator(q.begin()), std::make_move_iterator(q.begin() + i));
-                const size_t had = before.size();
-                shapeLoop(n, before);
-                q.erase(q.begin(), q.begin() + i);
-                q.insert(q.begin(), std::make_move_iterator(before.begin()), std::make_move_iterator(before.end()));
-                i -= had - before.size();
+                if (shapeLoop(n, q, i)) --i;
             }
         }
         for (auto& x : q)
             if (x->k == NK::If && x->other.empty() && x->body.size() == 1 && x->body[0]->k == NK::If && x->body[0]->other.empty()) {
                 auto in = std::move(x->body[0]);
                 x->cond = mkBin(Op::LAnd, x->cond, in->cond, 1);
+                x->tests.insert(x->tests.end(), in->tests.begin(), in->tests.end());
                 x->body = std::move(in->body);
             }
         for (size_t i = 0; i + 1 < q.size(); ++i) {

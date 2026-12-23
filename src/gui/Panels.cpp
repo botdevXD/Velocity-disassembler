@@ -1098,7 +1098,7 @@ static void drawPane(size_t pane) {
         if (!g.listing) {
             if (g.analyzing.load()) note("Analyzing...");
             else {
-                note("Open a program or a database to start.");
+                note("Open a program or a database to start, or drop it here.");
                 const float w = ImGui::GetContentRegionAvail().x;
                 ImGui::SetCursorPos(ImVec2((w - px(110)) / 2, ImGui::GetCursorPosY() + px(54)));
                 if (pushButton("Open...", true, 110)) askOpen();

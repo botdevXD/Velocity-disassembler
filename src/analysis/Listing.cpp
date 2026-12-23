@@ -20,18 +20,125 @@ static std::string sectionName(const Program& prog, const Section* s) {
     return buf;
 }
 
-Listing::Listing(const Program& prog) : prog_(prog), asm_(prog) {
+template <class Body>
+void Listing::spread(ThreadPool* pool, size_t n, size_t step, Body&& body) {
+    if (pool) pool->parallelWork(0, n, step, [&](size_t i, unsigned) { body(i); });
+    else for (size_t i = 0; i < n; ++i) body(i);
+}
+
+Listing::Listing(const Program& prog, ThreadPool* pool) : prog_(prog), asm_(prog) {
+    const Image& img = *prog.image();
     fns_.reserve(prog.functions().size());
     for (const auto& [va, fn] : prog.functions()) fns_.push_back(&fn);
     findRuntimeFunctions();
-    std::vector<size_t> order(prog.image()->sections().size());
+    std::vector<size_t> order(img.sections().size());
     for (size_t i = 0; i < order.size(); ++i) order[i] = i;
-    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
-        return prog.image()->sections()[a].rva < prog.image()->sections()[b].rva;
+    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return img.sections()[a].rva < img.sections()[b].rva; });
+
+    struct Range { size_t from, to; RVA at, end; u32 section; };
+    std::vector<Range> ranges;
+    std::vector<Part>  parts;
+    for (size_t si : order) {
+        const Section& sec = img.sections()[si];
+        const RVA end = std::min<RVA>(sec.rva + (sec.virtualSize ? sec.virtualSize : sec.rawSize), img.imageSize());
+        if (end <= sec.rva) continue;
+        const auto first = [&](RVA at) {
+            return static_cast<size_t>(std::lower_bound(fns_.begin(), fns_.end(), img.rvaToVA(at), [](const Function* f, VA v) { return f->entry < v; }) - fns_.begin());
+        };
+        parts.emplace_back().push_back({0, (u32)sec.rva, 0, (u32)si, 0, BlockKind::Section});
+        ranges.push_back({});
+        constexpr size_t kStep = 2048;
+        size_t from = first(sec.rva);
+        const size_t to = first(end);
+        RVA at = sec.rva;
+        for (;; from += kStep) {
+            const size_t next = std::min(to, from + kStep);
+            const RVA stop = next < to ? img.vaToRVA(fns_[next]->entry) : end;
+            ranges.push_back({from, next, at, stop, (u32)si});
+            parts.emplace_back();
+            at = stop;
+            if (next == to) break;
+        }
+    }
+    spread(pool, ranges.size(), 1, [&](size_t i) { if (const Range& r = ranges[i]; r.end) addFunctions(r.from, r.to, r.at, r.end, r.section, parts[i]); });
+    size_t n = 0;
+    for (const Part& p : parts) n += p.size();
+    blocks_.reserve(n);
+    for (const Part& p : parts) blocks_.insert(blocks_.end(), p.begin(), p.end());
+    addItems(pool);
+    for (Block& b : blocks_) {
+        b.row = rows_;
+        rows_ += b.kind == BlockKind::Section ? kSectionRows : b.kind == BlockKind::Data ? b.count
+               : kHeaderRows + (i64)fns_[b.index]->insns.size() + (i64)fns_[b.index]->blocks.size();
+    }
+}
+
+void Listing::addItems(ThreadPool* pool) {
+    constexpr u32 kLarge = 1u << 18;
+    constexpr size_t kStep = 1024;
+    const auto sectionOf = [&](const Block& b) -> const Section& { return prog_.image()->sections()[b.index]; };
+
+    struct Piece { size_t block; u32 from, to; RVA end = 0; std::vector<u32> items; };
+    std::vector<Piece> pieces;
+    std::vector<std::vector<u32>> groups((blocks_.size() + kStep - 1) / kStep);
+    for (size_t i = 0; i < blocks_.size(); ++i) {
+        const Block& b = blocks_[i];
+        if (b.kind != BlockKind::Data || b.end - b.rva <= kLarge) continue;
+        for (u32 at = b.rva; at < b.end; at += std::min(kLarge, b.end - at)) pieces.push_back({i, at, std::min(b.end, at + std::min(kLarge, b.end - at)), 0, {}});
+    }
+    spread(pool, groups.size() + pieces.size(), 1, [&](size_t n) {
+        if (n < pieces.size()) {
+            Piece& p = pieces[n];
+            const Block& b = blocks_[p.block];
+            p.end = addData(p.from, b.end, p.to, sectionOf(b), p.items);
+            return;
+        }
+        std::vector<u32>& out = groups[n - pieces.size()];
+        for (size_t i = (n - pieces.size()) * kStep; i < std::min(blocks_.size(), (n - pieces.size() + 1) * kStep); ++i) {
+            Block& b = blocks_[i];
+            if (b.kind != BlockKind::Data || b.end - b.rva > kLarge) continue;
+            const size_t from = out.size();
+            addData(b.rva, b.end, b.end, sectionOf(b), out);
+            b.count = (u32)(out.size() - from);
+        }
     });
-    for (size_t i : order) addSection(i);
-    items_.shrink_to_fit();
-    blocks_.shrink_to_fit();
+
+    struct Run { const u32* from; size_t n, to; };
+    std::vector<Run> runs;
+    std::vector<std::vector<u32>> joints(pieces.size());
+    size_t total = 0, piece = 0;
+    const auto put = [&](const u32* from, size_t n) { if (n) runs.push_back({from, n, total}); total += n; };
+    for (size_t g = 0; g < groups.size(); ++g) {
+        size_t used = 0;
+        for (size_t i = g * kStep; i < std::min(blocks_.size(), (g + 1) * kStep); ++i) {
+            Block& b = blocks_[i];
+            if (b.kind != BlockKind::Data) continue;
+            const Section& sec = sectionOf(b);
+            b.index = (u32)total;
+            if (b.end - b.rva <= kLarge) {
+                if (!runs.empty() && runs.back().from + runs.back().n == groups[g].data() + used) { runs.back().n += b.count; total += b.count; }
+                else put(groups[g].data() + used, b.count);
+                used += b.count;
+                continue;
+            }
+            RVA at = b.rva;
+            for (; piece < pieces.size() && pieces[piece].block == i; ++piece) {
+                Piece& p = pieces[piece];
+                if (at >= p.to) continue;
+                if (at != p.from) {
+                    at = addData(at, b.end, p.to, sec, joints[piece], &p.items);
+                    put(joints[piece].data(), joints[piece].size());
+                    if (at >= p.to) continue;
+                }
+                const auto from = std::lower_bound(p.items.begin(), p.items.end(), (u32)at, [](u32 item, u32 r) { return (item & kRvaMask) < r; });
+                put(p.items.data() + (from - p.items.begin()), (size_t)(p.items.end() - from));
+                at = p.end;
+            }
+            b.count = (u32)(total - b.index);
+        }
+    }
+    items_.resize(total);
+    spread(pool, runs.size(), 1, [&](size_t i) { std::copy_n(runs[i].from, runs[i].n, items_.begin() + runs[i].to); });
 }
 
 size_t Listing::memoryBytes() const {
@@ -97,30 +204,18 @@ std::string Listing::runtimeFunction(const u8* p) const {
            (prog_.hasName(inf) ? name(inf) : std::string(info)) + (e[2] & 1 ? "+1>" : ">");
 }
 
-void Listing::addSection(size_t si) {
+void Listing::addFunctions(size_t from, size_t to, RVA at, RVA end, u32 section, Part& out) const {
     const Image& img = *prog_.image();
-    const Section& sec = img.sections()[si];
-    RVA end = std::min<RVA>(sec.rva + (sec.virtualSize ? sec.virtualSize : sec.rawSize), img.imageSize());
-    if (end <= sec.rva) return;
-
-    blocks_.push_back({rows_, (u32)sec.rva, 0, (u32)si, 0, BlockKind::Section});
-    rows_ += kSectionRows;
-
-    auto it = std::lower_bound(fns_.begin(), fns_.end(), img.rvaToVA(sec.rva),
-                               [](const Function* f, VA v) { return f->entry < v; });
-    RVA at = sec.rva;
-    for (; it != fns_.end() && img.vaToRVA((*it)->entry) < end; ++it) {
-        const Function& fn = **it;
-        RVA entry = img.vaToRVA(fn.entry);
-        addGap(at, entry, sec);
-        blocks_.push_back({rows_, (u32)entry, 0, (u32)(it - fns_.begin()), 0, BlockKind::Code});
-        rows_ += kHeaderRows + (i64)fn.insns.size() + (i64)fn.blocks.size();
+    for (size_t i = from; i < to; ++i) {
+        const RVA entry = img.vaToRVA(fns_[i]->entry);
+        addGap(at, entry, section, out);
+        out.push_back({0, (u32)entry, 0, (u32)i, 0, BlockKind::Code});
         at = entry;
     }
-    addGap(at, end, sec);
+    addGap(at, end, section, out);
 }
 
-void Listing::addGap(RVA from, RVA to, const Section& sec) {
+void Listing::addGap(RVA from, RVA to, u32 section, Part& out) const {
     const auto& map = prog_.codeMap();
     auto next = [&](RVA r, bool code) {
         while (r < to) {
@@ -138,7 +233,7 @@ void Listing::addGap(RVA from, RVA to, const Section& sec) {
     while (from < to) {
         RVA a = next(from, false);
         RVA b = next(a, true);
-        if (a < b) addData(a, b, sec);
+        if (a < b) out.push_back({0, (u32)a, (u32)b, section, 0, BlockKind::Data});
         from = b;
     }
 }
@@ -153,7 +248,7 @@ static size_t nopAt(const u8* p, size_t n) {
     return len <= n && mod != 3 ? len : 0;
 }
 
-void Listing::addData(RVA from, RVA to, const Section& sec) {
+RVA Listing::addData(RVA from, RVA to, RVA stop, const Section& sec, std::vector<u32>& out, const std::vector<u32>* meet) const {
     const Image& img = *prog_.image();
     const u8* mem = img.imageData();
     const auto& refs = prog_.dataItems();
@@ -162,8 +257,7 @@ void Listing::addData(RVA from, RVA to, const Section& sec) {
     const RVA initEnd = sec.rva + sec.rawSize;
     const int ptr = img.is64() ? 8 : 4;
 
-    Block b{rows_, (u32)from, (u32)to, (u32)items_.size(), 0, BlockKind::Data};
-    auto put = [&](RVA r, Item k) { items_.push_back((u32)r | ((u32)k << 29)); };
+    auto put = [&](RVA r, Item k) { out.push_back((u32)r | ((u32)k << 29)); };
     auto text = [](u8 c) { return (c >= 0x20 && c < 0x7F) || c == '\n' || c == '\r' || c == '\t'; };
     RVA noText = from;
     auto strAt = [&](RVA r, size_t minLen) -> size_t {
@@ -184,14 +278,28 @@ void Listing::addData(RVA from, RVA to, const Section& sec) {
     auto uw = std::lower_bound(unwind_.begin(), unwind_.end(), (u32)from);
     auto pa = std::lower_bound(parents_.begin(), parents_.end(), (u32)from);
     auto ha = std::lower_bound(handlers_.begin(), handlers_.end(), (u32)from);
+    const auto& fields = prog_.rtti().fields;
+    auto rf = std::lower_bound(fields.begin(), fields.end(), (u32)from, [](const RttiField& f, u32 r) { return f.rva < r; });
     std::vector<const Image::RvaTable*> tables;
     for (const auto& t : img.rvaTables()) if (t.rva < to && t.end() > from) tables.push_back(&t);
-    for (RVA p = from; p < to;) {
+    size_t met = 0;
+    RVA p = from;
+    while (p < stop) {
+        if (meet) {
+            while (met < meet->size() && ((*meet)[met] & kRvaMask) < p) ++met;
+            if (met < meet->size() && ((*meet)[met] & kRvaMask) == p) break;
+        }
         while (ref != refs.end() && ref->rva < p) ++ref;
         while (uw != unwind_.end() && *uw < p) ++uw;
         while (pa != parents_.end() && *pa < p) ++pa;
         while (ha != handlers_.end() && *ha < p) ++ha;
+        while (rf != fields.end() && rf->rva < p) ++rf;
+        if (rf != fields.end() && rf->rva == p) {
+            const size_t n = rf->size ? rf->size : strAt(p, 1);
+            if (n && p + n <= to) { put(p, !rf->size ? Item::Str : n == 8 ? Item::Q : Item::D); p += n; continue; }
+        }
         RVA fixed = to;
+        if (const auto n = rf != fields.end() && rf->rva == p ? rf + 1 : rf; n != fields.end()) fixed = std::min<RVA>(fixed, n->rva);
         if (pa != parents_.end()) fixed = std::min<RVA>(fixed, *pa);
         if (ha != handlers_.end()) fixed = std::min<RVA>(fixed, *ha);
         const Image::RvaTable* table = nullptr;
@@ -211,8 +319,8 @@ void Listing::addData(RVA from, RVA to, const Section& sec) {
         u8 acc = 0;
         auto nx = ref;
         if (nx != refs.end() && nx->rva == p) { acc = nx->access; ++nx; }
-        RVA stop = nx != refs.end() ? std::min<RVA>(nx->rva, fixed) : fixed;
-        if (auto n = uw + (info ? 1 : 0); n != unwind_.end()) stop = std::min<RVA>(stop, *n);
+        RVA edge = nx != refs.end() ? std::min<RVA>(nx->rva, fixed) : fixed;
+        if (auto n = uw + (info ? 1 : 0); n != unwind_.end()) edge = std::min<RVA>(edge, *n);
         if (isRuntimeFunction((u32)p) && p + 12 <= to) {
             u32 e[2];
             std::memcpy(e, mem + p, 8);
@@ -231,7 +339,7 @@ void Listing::addData(RVA from, RVA to, const Section& sec) {
             p += w;
             continue;
         }
-        if (p % ptr == 0 && p + ptr <= stop) {
+        if (p % ptr == 0 && p + ptr <= edge) {
             u64 v = 0;
             std::memcpy(&v, mem + p, ptr);
             if (v && img.absToVA(p, v, ptr)) { put(p, ptr == 8 ? Item::Q : Item::D); p += ptr; continue; }
@@ -239,25 +347,23 @@ void Listing::addData(RVA from, RVA to, const Section& sec) {
         if (sec.executable && p % 16) {
             const RVA next = (p + 15) & ~(RVA)15;
             RVA q = p;
-            while (q < next && next <= stop) { const size_t n = nopAt(mem + q, next - q); if (!n) break; q += n; }
-            if (q == next && next <= stop) { put(p, Item::Fill); p = next; continue; }
+            while (q < next && next <= edge) { const size_t n = nopAt(mem + q, next - q); if (!n) break; q += n; }
+            if (q == next && next <= edge) { put(p, Item::Fill); p = next; continue; }
         }
         RVA run = p + 1;
-        while (run < stop && mem[run] == mem[p]) ++run;
+        while (run < edge && mem[run] == mem[p]) ++run;
         bool pad = mem[p] == 0 || mem[p] == 0xCC || mem[p] == 0x90;
-        bool toText = mem[p] == 0 && run < stop && run - p < 8 && strAt(run, 5);
-        if (pad && (run - p >= 16 || run == to || (run - p > 1 && run == stop) || toText)) {
+        bool toText = mem[p] == 0 && run < edge && run - p < 8 && strAt(run, 5);
+        if (pad && (run - p >= 16 || run == to || (run - p > 1 && run == edge) || toText)) {
             put(p, Item::Fill);
             p = run;
             continue;
         }
-        if (p % 8 == 0 && p + 8 <= stop)      { put(p, Item::Q); p += 8; }
-        else if (p % 4 == 0 && p + 4 <= stop) { put(p, Item::D); p += 4; }
+        if (p % 8 == 0 && p + 8 <= edge)      { put(p, Item::Q); p += 8; }
+        else if (p % 4 == 0 && p + 4 <= edge) { put(p, Item::D); p += 4; }
         else                                  { put(p, Item::B); p += 1; }
     }
-    b.count = (u32)(items_.size() - b.index);
-    rows_ += b.count;
-    blocks_.push_back(b);
+    return p;
 }
 
 size_t Listing::itemSize(const Block& b, size_t i) const {
@@ -418,7 +524,7 @@ Listing::RowInfo Listing::info(i64 r) const {
     const bool file = sec && i.rva < sec->rva + sec->rawSize;
     i.number = file && i.size <= 16 && (kind == Item::Q || kind == Item::D || kind == Item::W || kind == Item::B || (kind == Item::X && i.size == 16));
     i.explored = !(kind == Item::Q || kind == Item::D || kind == Item::B) || prog_.accessAt(va) || prog_.hasName(va) || img.symbolForVA(va) ||
-                 rvaTableAt(i.rva) || isCodeRva(i.rva) || inUnwindInfo(i.rva);
+                 rvaTableAt(i.rva) || isCodeRva(i.rva) || inUnwindInfo(i.rva) || prog_.rttiAt(i.rva);
     if (!i.explored && file && i.size == (img.is64() ? 8u : 4u)) {
         u64 v = 0;
         std::memcpy(&v, img.imageData() + i.rva, i.size);
@@ -454,8 +560,11 @@ std::string Listing::dataRow(const Block& b, i64 r) const {
     std::string s;
     if (prog_.hasName(va) || prog_.accessAt(va) || img.symbolForVA(va)) s = prog_.refName(va, 0, true);
     else if (std::binary_search(unwind_.begin(), unwind_.end(), rva)) s = "stru_" + hexDigits(va);
+    else if (const RttiField* f = prog_.rttiAt(rva); f && f->start && f->size == 4) s = "stru_" + hexDigits(va);
     const std::string pad(s.size() < 24 ? 24 - s.size() : 0, ' ');
-    return prefix(va) + (s.empty() ? s : prog_.marked(va, s)) + pad + " " + dataText(b, r);
+    std::string row = prefix(va) + (s.empty() ? s : prog_.marked(va, s)) + pad + " " + dataText(b, r);
+    if (const RttiField* f = prog_.rttiAt(rva)) if (const char* note = noteText(f->note); *note) row += std::string("    ; ") + note;
+    return row;
 }
 
 std::string Listing::dataText(const Block& b, i64 r) const {
@@ -500,6 +609,7 @@ std::string Listing::dataText(const Block& b, i64 r) const {
     u64 v = 0;
     std::memcpy(&v, p, size);
     if (v && size == 4 && v < img.imageSize() && isCodeRva(rva)) return s + "dd rva " + name(img.rvaToVA(v));
+    if (const RttiField* f = v && size == 4 ? prog_.rttiAt(rva) : nullptr; f && f->ref && v < img.imageSize()) return s + "dd rva " + ref(img.rvaToVA(v));
     if (v && size == (img.is64() ? 8u : 4u))
         if (auto to = img.absToVA(rva, v, (int)size)) return s + dir + "offset " + ref(*to);
     s += dir + hexImm(v);

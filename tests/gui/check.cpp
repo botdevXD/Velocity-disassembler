@@ -39,6 +39,7 @@ static HWND stubWindow() { return nullptr; }
 
 static float g_scale = 1;
 static bool  g_close = false, g_max = false;
+static std::wstring g_drop;
 namespace velocity_dism::gui::window {
 bool  create(HINSTANCE, int, const wchar_t*) { return true; }
 void  run(const std::function<void()>&) {}
@@ -46,6 +47,7 @@ void  destroy() {}
 HWND  handle() { return stubWindow(); }
 float scale() { return g_scale; }
 bool  closeAsked() { return std::exchange(g_close, false); }
+std::wstring dropped() { return std::exchange(g_drop, {}); }
 bool  maximized() { return g_max; }
 void  minimize() {}
 void  toggleMaximized() { g_max = !g_max; }
@@ -282,10 +284,9 @@ static void searches() {
         g.panes.assign(1, kDecompiler);
         g.focusPane = 0;
         draw(3);
-        const i64 listing = g.disasmView.caretRow();
         ask(ImGuiKey_T, "if (", false);
         const i64 line = g.pseudoView.caretRow();
-        expect(pseudocodeRow(line).find("if (") != std::string::npos && g.disasmView.caretRow() == listing, "text in the pseudocode went to line " + std::to_string(line));
+        expect(pseudocodeRow(line).find("if (") != std::string::npos && cursor() == addressOfPseudo(line), "text in the pseudocode went to line " + std::to_string(line));
         ask(ImGuiKey_T, "if (", true);
         expect(g.results && g.results->pseudo, "no results from the pseudocode");
         jumpTo(g.sortedFns[0]->entry);
@@ -495,6 +496,189 @@ static void pdbs(const std::string& program, const std::string& other) {
     tour();
     std::error_code ignored;
     std::filesystem::remove(db, ignored);
+}
+
+static void drops(const std::string& program, const std::string& other) {
+    namespace fs = std::filesystem;
+    const auto need = [](bool ok, const char* what) { if (!ok) complain((std::string("drop: ") + what + " [" + g.status + "]").c_str()); };
+    const auto asked = [] { return ImGui::GetTopMostPopupModal() != nullptr; };
+    const auto drop = [&](const fs::path& p) {
+        g_drop = p.wstring();
+        draw(3);
+        if (asked() && g.pdbPath == pdb::findFor(pathText(p.wstring())) && !g.pdbPath.empty() && !g.dirty) press(180);
+        ready();
+    };
+    const auto said = [](const char* text) { return g.status.find(text) != std::string::npos; };
+    g_size = ImVec2(1424, 1012);
+    clearAll();
+    drop(fs::path(g_dir));
+    need(!g.program && said("folder"), "a folder");
+    drop(fs::path(g_dir) / "nothing.PDB");
+    need(!g.program && said("Open the program first"), "a PDB without a program");
+    drop(fs::path(g_dir) / "gone.dll");
+    need(!g.program && said("Load failed"), "a file that is not there");
+    drop(fs::path(L"C:\\Windows\\System32\\none.dll"));
+    need(!g.program && said("Refusing"), "a system file");
+    drop(program);
+    need(g.program && g.imagePath == program, "a program");
+    const size_t functions = g.sortedFns.size();
+    const std::string db = g_dir + "\\dropped.veldb";
+    std::string err;
+    need(saveDatabaseTo(db, err), "not saved right after loading");
+    FileBytes stored, file = readFile(program, err);
+    need(analysis::unpackFile(g.packed, stored, *g.pool, err) && std::equal(stored.begin(), stored.end(), file.begin(), file.end()), "the database holds another file");
+    drop(other);
+    need(g.program && g.imagePath == other, "another program");
+    drop(db);
+    need(g.program && g.imagePath == db && g.sourcePath == program && g.sortedFns.size() == functions, "a database");
+    g.dirty = true;
+    g_drop = fs::path(other).wstring();
+    draw(3);
+    need(!g.analyzing.load() && asked() && g.imagePath == db, "changes were not asked about");
+    g_drop = fs::path(other).wstring();
+    draw(3);
+    need(!g.analyzing.load() && asked() && said("Close the dialog"), "a file on a question");
+    key(ImGuiKey_Escape);
+    draw(2);
+    g.dirty = false;
+    openWith(program);
+    g_drop = fs::path(other).wstring();
+    draw();
+    need(g.imagePath == program, "a file while analyzing");
+    ready();
+    const fs::path odd = fs::path(g_dir) / L"\u540d\u524d \u00fc.dll";
+    std::error_code ignored;
+    fs::copy_file(program, odd, fs::copy_options::overwrite_existing, ignored);
+    drop(odd);
+    std::printf("  a name outside the code page: %s\n", g.status.c_str());
+    need((g.program && g.sortedFns.size() == functions) || said("Load failed"), "a name outside the code page");
+    clearAll();
+    fs::remove(odd, ignored);
+    fs::remove(db, ignored);
+}
+
+static void following(const std::string& path) {
+    load(path);
+    if (g.askPdb != App::Pdb::None || !g.program) { draw(3); press(180); ready(); }
+    const auto need = [](bool ok, const std::string& what) { if (!ok) complain(("following: " + what).c_str()); };
+    g_size = ImVec2(1424, 1012);
+    while (g.panes.size() < 2) { addPane(); draw(); }
+    setMode(0, kDecompiler);
+    setMode(1, kLinear);
+    draw(2);
+    size_t refs = 0, exact = 0, named = 0, right = 0;
+    for (const analysis::Function* callee : g.sortedFns) {
+        for (const analysis::Xref& x : g.program->xrefsTo(callee->entry)) {
+            const analysis::Function* from = g.program->functionContaining(x.from);
+            if (x.kind != analysis::XrefKind::Call || !from || from->insns.size() > 2000 || refs >= 1500) continue;
+            ++refs;
+            jumpFromXrefs(x.from);
+            draw();
+            const auto info = g.listing->info(g.disasmView.caretRow());
+            exact += info.insn && info.insn->address == x.from;
+            const std::string name = g.program->nameForVA(callee->entry);
+            if (g.pseudocode.find(name + "(") == std::string::npos) continue;
+            ++named;
+            right += pseudocodeRow(g.pseudoView.caretRow()).find(name) != std::string::npos;
+        }
+        if (refs >= 1500) break;
+    }
+    need(refs > 20 && exact == refs, "only " + std::to_string(exact) + " of " + std::to_string(refs) + " references end on their instruction");
+    need(right * 100 >= named * 97, "only " + std::to_string(right) + " of " + std::to_string(named) + " references end on the line with the call");
+    std::printf("  %zu references, %zu exact in the listing, %zu of %zu on the line with the call\n", refs, exact, right, named);
+
+    size_t moved = 0, tried = 0;
+    for (size_t f = 0; f < g.sortedFns.size() && tried < 400; f += 1 + g.sortedFns.size() / 60) {
+        const analysis::Function* fn = g.sortedFns[f];
+        jumpTo(fn->entry);
+        g.focusPane = 0;
+        draw(2);
+        for (i64 r = 1; r < pseudocodeRows() && r < 40; r += 5) {
+            const VA want = addressOfPseudo(r);
+            if (!want) continue;
+            ++tried;
+            g.pane = 0;
+            g.pseudoView.moveTo(r);
+            syncViews();
+            const auto at = cursor();
+            moved += at && *at == want;
+        }
+        g.pane = 1;
+        for (size_t k = 1; k < fn->insns.size() && k < 60; k += 9) {
+            const VA va = fn->insns[k].address;
+            if (g.program->functionContaining(va) != fn) continue;
+            g.disasmView.moveTo(g.listing->rowForVA(fn->entry));
+            syncViews();
+            g.disasmView.moveTo(g.listing->itemRow(va));
+            syncViews();
+            const i64 row = pseudocodeRowOf(va);
+            need(cursor() == va, "the linear view moved by itself");
+            need(row < 0 || g.pseudoView.caretRow() == row, "the pseudocode does not follow the linear view");
+        }
+        const i64 dis = g.disasmView.caretRow(), pseudo = g.pseudoView.caretRow();
+        draw(4);
+        need(g.disasmView.caretRow() == dis && g.pseudoView.caretRow() == pseudo, "the views chase each other");
+    }
+    need(tried > 10 && moved == tried, "the linear view followed " + std::to_string(moved) + " of " + std::to_string(tried) + " times");
+    need(g.pseudoView.gutter() > 0 && g.disasmView.gutter() == 0, "line numbers");
+    clearAll();
+    draw(2);
+}
+
+static void large(const std::string& path) {
+    load(path);
+    if (g.askPdb != App::Pdb::None || !g.program) { draw(3); press(180); ready(); }
+    const auto need = [](bool ok, const char* what) { if (!ok) complain((std::string("large function: ") + what).c_str()); };
+    const analysis::Function *big = nullptr, *small = nullptr;
+    for (const auto* f : g.sortedFns) (f->insns.size() > decomp::Decompiler::kLarge ? big : small) = f;
+    if (!big) return;
+    const auto working = [] { return g.pseudocode.compare(0, 14, "// Decompiling") == 0; };
+    const auto settle = [&] { for (int i = 0; i < 20000 && (working() || g_decompiling); ++i) { draw(); Sleep(1); } };
+    g_size = ImVec2(1424, 1012);
+    showMode(kDecompiler);
+    jumpTo(big->entry);
+    draw(3);
+    need(working(), "nothing says that it is being decompiled");
+    settle();
+    const i64 rows = pseudocodeRows();
+    need(!working() && rows > 100, "it never arrived");
+    const std::string text = g.pseudocode;
+    decomp::Details d;
+    need(decomp::Decompiler(*g.program).decompile(*big, tweaksOf(g.image->vaToRVA(big->entry)), &d, true) == text, "another text than without the window");
+    need(d.vars.size() == g.details.vars.size(), "another list of variables");
+    g.pseudoView.select(rows / 2, 0, 1);
+    draw(2);
+    const auto spot = g.pseudoView.spot();
+    if (!d.vars.empty()) {
+        renameVariable(big->entry, d.vars[0].key, "first_one");
+        need(!working() && pseudocodeRows() == rows, "the text went away while renaming");
+        settle();
+        need(g.pseudocode.find("first_one") != std::string::npos && g.pseudoView.spot() == spot, "renaming lost the name or the place");
+    }
+    if (small) {
+        jumpTo(small->entry);
+        draw(2);
+        need(!working() && g.selectedFuncVA == small->entry, "a small function has to be there at once");
+        step(-1);
+        draw(2);
+        settle();
+        need(g.selectedFuncVA == big->entry && g.pseudoView.spot() == spot, "going back lost the place");
+        jumpTo(small->entry);
+        step(-1);
+        jumpTo(small->entry);
+        draw(2);
+        need(g.selectedFuncVA == small->entry && !working(), "an old result took the place of the shown function");
+    }
+    jumpTo(big->entry);
+    reanalyze();
+    ready();
+    settle();
+    jumpTo(g.sortedFns.back()->entry);
+    jumpTo(g.program->functions().at(0).entry);
+    rebase(0x10000000);
+    settle();
+    clearAll();
+    draw(2);
 }
 
 static std::string post(int port, const std::string& body) {
@@ -784,7 +968,11 @@ static void monkey(int steps) {
         } else if (what < 96) { g_size = ImVec2((float)roll(200, 2600), (float)roll(120, 1500)); draw(2); }
         else if (what < 97) { static const float kScales[] = {1, 1.25f, 1.5f, 2}; g_scale = kScales[roll(0, 3)]; draw(2); }
         else if (what < 98) { io.AddMousePosEvent(-FLT_MAX, -FLT_MAX); draw(roll(1, 60)); }
-        else if (what < 99) { g_close = true; draw(2); }
+        else if (what < 99) {
+            if (roll(0, 1)) g_close = true;
+            else g_drop = std::filesystem::path(g_files[roll(0, (int)g_files.size() - 1)]).wstring();
+            draw(2);
+        }
         else reanalyze();
         if (!g.program && !g.analyzing.load() && roll(0, 6) == 0) openFile(g_files[roll(0, (int)g_files.size() - 1)], roll(0, 1) != 0);
         if (g.analyzing.load() && roll(0, 3)) while (g.analyzing.load()) { draw(); Sleep(1); }
@@ -821,10 +1009,25 @@ int main(int argc, char** argv) {
     setupTheme(1);
     addSettings();
 
+    const auto finish = [&] {
+        clearAll();
+        if (g.bgThread.joinable()) g.bgThread.join();
+        std::error_code ignored;
+        fs::remove_all(dir, ignored);
+        return g_errors.empty() ? 0 : 1;
+    };
+    if (seed == -2) { g_doing = "following references"; for (int i = 0; i < 2; ++i) following(g_files[i]); return finish(); }
+    if (seed == -1) { g_doing = "large functions"; large(g_files[0]); std::printf("  large functions done, %d complaints\n", (int)g_errors.size()); return finish(); }
     if (seed == 0) { g_doing = "long searches"; load(g_files[0]); draw(2); longSearches(); }
     if (seed == 1) {
         g_doing = "PDB";
         for (int i = 0; i < 2; ++i) pdbs(g_files[i], g_files[1 - i]);
+        g_doing = "dropped files";
+        for (int i = 0; i < 2; ++i) drops(g_files[i], g_files[1 - i]);
+        g_doing = "following references";
+        for (int i = 0; i < 2; ++i) following(g_files[i]);
+        g_doing = "large functions";
+        for (int i = 0; i < 2; ++i) large(g_files[i]);
         g_doing = "variables";
         for (int i = 0; i < 2; ++i) variables(g_files[i]);
         g_doing = "threads";

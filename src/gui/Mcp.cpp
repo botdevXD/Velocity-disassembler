@@ -20,6 +20,7 @@ static u64                  g_programs = 0;
 
 Change::Change() {
     if (g_changes++) return;
+    interruptDecompiling();
     {
         const std::lock_guard lock(g_callsMtx);
         g_changing = true;
@@ -36,6 +37,18 @@ Change::~Change() {
 }
 
 void programOpened() { ++g_programs; }
+
+bool readProgram(const std::atomic<bool>& stop, const std::function<void()>& read) {
+    while (!stop) {
+        if (std::shared_lock lock(g_reading, std::try_to_lock); lock) {
+            if (stop) break;
+            read();
+            return true;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return false;
+}
 
 static std::atomic<bool> g_asking{false};
 static const char* closedReason() {

@@ -1,17 +1,17 @@
 #include "analysis/Analyzer.h"
+#include "analysis/Prologue.h"
 #include "analysis/Signature.h"
 #include "analysis/Abi.h"
+#include "analysis/Constants.h"
 #include "analysis/DataRefs.h"
 #include "core/Log.h"
 #include "disasm/Disassembler.h"
 #include "pe/PEFormat.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstring>
-#include <functional>
-#include <map>
-#include <set>
 
 namespace velocity_dism::analysis {
 
@@ -22,7 +22,7 @@ using disasm::Instruction;
 static constexpr size_t kRuntimeFunctionSize = 12;
 
 void Analyzer::collectPdataSeeds(std::vector<VA>& seeds,
-                                 std::unordered_set<VA>& seen) const {
+                                 Marks& seen) const {
     Image* img = prog_.image();
     if (!img->is64()) return;
     const auto& dir = img->directory(pe::DIR_EXCEPTION);
@@ -52,7 +52,7 @@ void Analyzer::collectPdataSeeds(std::vector<VA>& seeds,
         VA va = img->imageBase() + owner;
         if (!img->isExecutableVA(va)) continue;
         ranges_.push_back({e[0], e[1], owner});
-        if (seen.insert(va).second) seeds.push_back(va);
+        if (seen.add(va)) seeds.push_back(va);
     }
     std::sort(ranges_.begin(), ranges_.end(), [](const Range& a, const Range& b) { return a.begin < b.begin; });
     VELOCITY_DISM_DBG("pdata seeded %zu function starts", count);
@@ -72,13 +72,45 @@ void Analyzer::machoRanges() const {
     for (const auto& [fn, pad] : img.landingPads()) extra_[img.rvaToVA(fn)].push_back(img.rvaToVA(pad));
 }
 
+void Analyzer::guardRanges() {
+    const Image& img = *prog_.image();
+    prog_.setGuards(findGuards(img, pool_));
+    const auto& all = prog_.guards();
+    for (u32 i = 0; i < all.size(); ++i) {
+        if (all[i].anchor) { anchors_.emplace(all[i].anchor, i); continue; }
+        auto& more = extra_[img.rvaToVA(all[i].fn)];
+        for (const Guard& g : all[i].tries) {
+            if (!g.funclet) more.push_back(img.rvaToVA(g.handler));
+            for (const u32 r : g.resume) {
+                const u32 in = ownerOf(r);
+                if (in && in != all[i].fn) extra_[img.rvaToVA(in)].push_back(img.rvaToVA(r));
+                else more.push_back(img.rvaToVA(r));
+            }
+        }
+    }
+}
+
+void Analyzer::settleGuards() {
+    const Image& img = *prog_.image();
+    if (anchors_.empty()) return;
+    std::vector<Guarded> all = std::move(prog_.guards());
+    for (Guarded& g : all) {
+        if (!g.anchor) continue;
+        const Function* fn = prog_.functionContaining(img.rvaToVA(g.anchor));
+        g.fn = fn && img.rvaToVA(g.anchor) - fn->entry < 0x40 ? static_cast<u32>(img.vaToRVA(fn->entry)) : 0;
+    }
+    std::erase_if(all, [](const Guarded& g) { return !g.fn; });
+    prog_.setGuards(std::move(all));
+}
+
 std::vector<VA> Analyzer::collectSeeds() const {
     Image* img = prog_.image();
     std::vector<VA> seeds;
-    std::unordered_set<VA> seen;
+    Marks seen;
+    seen.reset(img->imageBase(), reach_);
 
     auto add = [&](VA v) {
-        if (v && img->isExecutableVA(v) && seen.insert(v).second)
+        if (v && img->isExecutableVA(v) && seen.add(v))
             seeds.push_back(v);
     };
 
@@ -88,6 +120,12 @@ std::vector<VA> Analyzer::collectSeeds() const {
     for (const u32 r : img->functionStarts()) add(img->rvaToVA(r));
     collectPdataSeeds(seeds, seen);
     machoRanges();
+    for (const RttiField& f : prog_.rtti().fields)
+        if (f.ref && (f.note == RttiField::ThrowDestructor || f.note == RttiField::CatchCopy)) {
+            u32 to;
+            std::memcpy(&to, img->imageData() + f.rva, 4);
+            if (to && !ownerOf(to)) add(img->rvaToVA(to));
+        }
     for (const auto& t : img->rvaTables())
         for (u32 r = t.rva; t.functions && r < t.end(); r += t.stride) {
             u32 f;
@@ -98,14 +136,9 @@ std::vector<VA> Analyzer::collectSeeds() const {
     return seeds;
 }
 
-static inline bool isOtherFunction(VA target, VA self,
-                                   const std::unordered_set<VA>& starts) {
-    return target != self && starts.count(target) != 0;
-}
-
 struct ArgFx { u16 rd = 0, wr = 0; };
 
-static int numberOf(ZydisRegister r) {
+static int slowNumberOf(ZydisRegister r) {
     switch (ZydisRegisterGetClass(r)) {
         case ZYDIS_REGCLASS_GPR8: case ZYDIS_REGCLASS_GPR16: case ZYDIS_REGCLASS_GPR32: case ZYDIS_REGCLASS_GPR64:
             return ZydisRegisterGetId(ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64, r));
@@ -117,38 +150,77 @@ static int numberOf(ZydisRegister r) {
     }
 }
 
-static ArgFx argEffects(const Abi& abi, const ZydisDecodedInstruction& d, const ZydisDecodedOperand* ops) {
-    const auto argBit = [&](ZydisRegister r) { return abi.bit(numberOf(r)); };
-    ArgFx fx;
-    bool zeroIdiom = false;
+struct Registers {
+    static constexpr size_t kCount = ZYDIS_REGISTER_MAX_VALUE + 1;
+    i8 number[kCount], wide[kCount], narrow[kCount];
+    Registers() {
+        for (size_t i = 0; i < kCount; ++i) {
+            const auto r = static_cast<ZydisRegister>(i);
+            const auto c = ZydisRegisterGetClass(r);
+            number[i] = static_cast<i8>(slowNumberOf(r));
+            wide[i] = c == ZYDIS_REGCLASS_GPR64 || (c == ZYDIS_REGCLASS_GPR32 && ZydisRegisterGetId(r) == 0) ? ZydisRegisterGetId(r) : -1;
+            narrow[i] = c == ZYDIS_REGCLASS_GPR32 ? ZydisRegisterGetId(r) : -1;
+        }
+    }
+};
+static const Registers kRegisters;
+
+static int numberOf(ZydisRegister r) { return kRegisters.number[r]; }
+
+struct ArgBits {
+    u16 bit[Registers::kCount];
+    explicit ArgBits(const Abi& abi) { for (size_t i = 0; i < Registers::kCount; ++i) bit[i] = abi.bit(kRegisters.number[i]); }
+};
+
+static bool zeroes(const ZydisDecodedInstruction& d, const ZydisDecodedOperand* ops) {
     switch (d.mnemonic) {
         case ZYDIS_MNEMONIC_XOR: case ZYDIS_MNEMONIC_SUB: case ZYDIS_MNEMONIC_XORPS:
         case ZYDIS_MNEMONIC_XORPD: case ZYDIS_MNEMONIC_PXOR: case ZYDIS_MNEMONIC_PCMPEQD:
         case ZYDIS_MNEMONIC_PCMPEQB: case ZYDIS_MNEMONIC_PCMPEQW:
-            zeroIdiom = ops[0].type == ZYDIS_OPERAND_TYPE_REGISTER &&
-                        ops[1].type == ZYDIS_OPERAND_TYPE_REGISTER &&
-                        ops[0].reg.value == ops[1].reg.value;
-            break;
-        default: break;
+            return ops[0].type == ZYDIS_OPERAND_TYPE_REGISTER && ops[1].type == ZYDIS_OPERAND_TYPE_REGISTER &&
+                   ops[0].reg.value == ops[1].reg.value;
+        default: return false;
     }
-    const bool partial = d.meta.category == ZYDIS_CATEGORY_CONVERT || d.mnemonic == ZYDIS_MNEMONIC_SQRTSS ||
-                         d.mnemonic == ZYDIS_MNEMONIC_SQRTSD || d.mnemonic == ZYDIS_MNEMONIC_ROUNDSS ||
-                         d.mnemonic == ZYDIS_MNEMONIC_ROUNDSD || d.mnemonic == ZYDIS_MNEMONIC_RCPSS ||
-                         d.mnemonic == ZYDIS_MNEMONIC_RSQRTSS || d.mnemonic == ZYDIS_MNEMONIC_MOVSS ||
-                         d.mnemonic == ZYDIS_MNEMONIC_MOVSD || d.mnemonic == ZYDIS_MNEMONIC_MOVLPS ||
-                         d.mnemonic == ZYDIS_MNEMONIC_MOVLPD;
+}
+
+static bool partial(const ZydisDecodedInstruction& d) {
+    switch (d.mnemonic) {
+        case ZYDIS_MNEMONIC_SQRTSS: case ZYDIS_MNEMONIC_SQRTSD: case ZYDIS_MNEMONIC_ROUNDSS: case ZYDIS_MNEMONIC_ROUNDSD:
+        case ZYDIS_MNEMONIC_RCPSS: case ZYDIS_MNEMONIC_RSQRTSS: case ZYDIS_MNEMONIC_MOVSS: case ZYDIS_MNEMONIC_MOVSD:
+        case ZYDIS_MNEMONIC_MOVLPS: case ZYDIS_MNEMONIC_MOVLPD: return true;
+        default: return d.meta.category == ZYDIS_CATEGORY_CONVERT;
+    }
+}
+
+struct Effects {
+    ArgFx fx;
+    u32   written = 0;
+    bool  raxRead = false, stores = false;
+};
+
+static Effects effectsOf(const ArgBits& args, const ZydisDecodedInstruction& d, const ZydisDecodedOperand* ops) {
+    Effects e;
+    const bool zero = zeroes(d, ops), part = partial(d);
     for (int i = 0; i < d.operand_count; ++i) {
         const ZydisDecodedOperand& op = ops[i];
         if (op.type == ZYDIS_OPERAND_TYPE_REGISTER) {
-            const u16 b = argBit(op.reg.value);
-            if (!b) continue;
-            if ((op.actions & ZYDIS_OPERAND_ACTION_MASK_READ) && !zeroIdiom && !(partial && i == 0 && b >= 0x100)) fx.rd |= b;
-            if (op.actions & ZYDIS_OPERAND_ACTION_MASK_WRITE) fx.wr |= b;
+            const u16 b = args.bit[op.reg.value];
+            const int n = numberOf(op.reg.value);
+            if (op.actions & ZYDIS_OPERAND_ACTION_MASK_READ) {
+                if (!zero && !(part && i == 0 && b >= 0x100)) e.fx.rd |= b;
+                e.raxRead |= n == 0;
+            }
+            if (op.actions & ZYDIS_OPERAND_ACTION_MASK_WRITE) {
+                e.fx.wr |= b;
+                if (n >= 0) e.written |= 1u << n;
+            }
         } else if (op.type == ZYDIS_OPERAND_TYPE_MEMORY) {
-            fx.rd |= argBit(op.mem.base) | argBit(op.mem.index);
+            e.fx.rd |= args.bit[op.mem.base] | args.bit[op.mem.index];
+            e.raxRead |= numberOf(op.mem.base) == 0 || numberOf(op.mem.index) == 0;
+            e.stores |= i < d.operand_count_visible && (op.actions & ZYDIS_OPERAND_ACTION_MASK_WRITE) && numberOf(op.mem.base) != 4;
         }
     }
-    return fx;
+    return e;
 }
 
 static u16 namedArgs(const Image& img, const Abi& abi, const char* symbol) {
@@ -157,15 +229,6 @@ static u16 namedArgs(const Image& img, const Abi& abi, const char* symbol) {
     int ints = s->method, vecs = 0;
     for (const char k : s->kinds) { ints += k == 'i'; vecs += k == 'f'; }
     return static_cast<u16>(((1u << std::min(ints, abi.ints)) - 1) | ((1u << std::min(vecs, abi.vecs)) - 1) << 8);
-}
-
-static u32 clobBits(const Abi& abi, const ZydisDecodedInstruction& d, const ZydisDecodedOperand* ops) {
-    u32 m = 0;
-    for (int i = 0; i < d.operand_count; ++i) {
-        if (ops[i].type != ZYDIS_OPERAND_TYPE_REGISTER || !(ops[i].actions & ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
-        if (const int n = numberOf(ops[i].reg.value); n >= 0) m |= 1u << n;
-    }
-    return m & abi.scratch;
 }
 
 class FrameTracker {
@@ -201,11 +264,11 @@ public:
         const int  dst = reg0 ? id(o[0].reg.value) : -1;
         const bool imm1 = d.operand_count_visible > 1 && o[1].type == ZYDIS_OPERAND_TYPE_IMMEDIATE;
         switch (d.mnemonic) {
-            case ZYDIS_MNEMONIC_PUSH: off_[4] -= ptr_; return;
+            case ZYDIS_MNEMONIC_PUSH: off_[4] -= ptr_; low_ = std::min(low_, off_[4]); return;
             case ZYDIS_MNEMONIC_POP:  off_[4] += ptr_; break;
             case ZYDIS_MNEMONIC_SUB:
-                if (dst == 4 && imm1) { off_[4] -= o[1].imm.value.s; return; }
-                if (dst == 4 && o[1].type == ZYDIS_OPERAND_TYPE_REGISTER && id(o[1].reg.value) == 0) { off_[4] -= size_; return; }
+                if (dst == 4 && imm1) { off_[4] -= o[1].imm.value.s; low_ = std::min(low_, off_[4]); return; }
+                if (dst == 4 && o[1].type == ZYDIS_OPERAND_TYPE_REGISTER && id(o[1].reg.value) == 0) { off_[4] -= size_; low_ = std::min(low_, off_[4]); return; }
                 break;
             case ZYDIS_MNEMONIC_ADD: if (dst == 4 && imm1) { off_[4] += o[1].imm.value.s; return; } break;
             case ZYDIS_MNEMONIC_MOV:
@@ -226,18 +289,23 @@ public:
         }
         if (dst >= 0 && (o[0].actions & ZYDIS_OPERAND_ACTION_MASK_WRITE)) known_[dst] = false;
     }
-    void endRun() {
+    bool settling() const { return settling_; }
+    void apply(const FrameEffect& e) {
+        if (!e.enters) return;
+        known_[5] = true;
+        off_[5] = off_[4] + e.frame;
+        off_[4] += e.stack;
+        low_ = std::min(low_, off_[4]);
+    }
+    void endRun(bool returns) {
         if (!settling_) return;
+        if (returns) off_[4] = low_;
         settling_ = false;
         for (int i = 0; i < 16; ++i) if (i != 5 && !(i == 4 && x64_)) known_[i] = false;
     }
 
 private:
-    int id(ZydisRegister r) const {
-        auto c = ZydisRegisterGetClass(r);
-        return c == (x64_ ? ZYDIS_REGCLASS_GPR64 : ZYDIS_REGCLASS_GPR32) ||
-               (x64_ && c == ZYDIS_REGCLASS_GPR32 && ZydisRegisterGetId(r) == 0) ? ZydisRegisterGetId(r) : -1;
-    }
+    int id(ZydisRegister r) const { return x64_ ? kRegisters.wide[r] : kRegisters.narrow[r]; }
     void note(i64 off) {
         if (off < first_ || off >= first_ + ptr_ * 24) return;
         args = std::max(args, static_cast<int>((off - first_) / ptr_) + 1);
@@ -260,10 +328,43 @@ private:
     bool x64_, sysv_, settling_ = true, spilled_ = false, testsAl_ = false, raxSet_ = false;
     int  ptr_, va_ = -1, gpOffset_ = -1, gpFirst_ = -1;
     i64  first_;
-    i64  size_ = 0;
+    i64  size_ = 0, low_ = 0;
     bool known_[16] = {};
     i64  off_[16] = {};
 };
+
+static bool impossible(const ZydisDecodedInstruction& d, const ZydisDecodedOperand* o, bool x64, bool user) {
+    switch (d.meta.category) {
+        case ZYDIS_CATEGORY_RET:
+            return d.mnemonic == ZYDIS_MNEMONIC_RET && d.operand_count_visible == 1 && (o[0].imm.value.u % (x64 ? 8 : 4) || (x64 && d.meta.branch_type == ZYDIS_BRANCH_TYPE_FAR));
+        case ZYDIS_CATEGORY_IO: case ZYDIS_CATEGORY_IOSTRINGOP:
+            return user && d.opcode != 0xED;
+        default: break;
+    }
+    if (user && ((d.attributes & ZYDIS_ATTRIB_IS_PRIVILEGED && d.mnemonic != ZYDIS_MNEMONIC_HLT) || d.mnemonic == ZYDIS_MNEMONIC_CLI || d.mnemonic == ZYDIS_MNEMONIC_STI)) return true;
+    if (!x64 || d.mnemonic == ZYDIS_MNEMONIC_LEA || d.mnemonic == ZYDIS_MNEMONIC_NOP) return false;
+    if (d.operand_count_visible && o[0].type == ZYDIS_OPERAND_TYPE_REGISTER && (o[0].reg.value == ZYDIS_REGISTER_ESP || o[0].reg.value == ZYDIS_REGISTER_SP || o[0].reg.value == ZYDIS_REGISTER_SPL) &&
+        (o[0].actions & ZYDIS_OPERAND_ACTION_MASK_WRITE))
+        switch (d.mnemonic) {
+            case ZYDIS_MNEMONIC_ROL: case ZYDIS_MNEMONIC_ROR: case ZYDIS_MNEMONIC_RCL: case ZYDIS_MNEMONIC_RCR: case ZYDIS_MNEMONIC_SHL: case ZYDIS_MNEMONIC_SHR: case ZYDIS_MNEMONIC_SAR:
+            case ZYDIS_MNEMONIC_ADC: case ZYDIS_MNEMONIC_SBB: case ZYDIS_MNEMONIC_OR: case ZYDIS_MNEMONIC_XOR: case ZYDIS_MNEMONIC_NOT: case ZYDIS_MNEMONIC_NEG: case ZYDIS_MNEMONIC_IMUL: return true;
+            default: break;
+        }
+    for (int i = 0; i < d.operand_count_visible; ++i) {
+        if (o[i].type != ZYDIS_OPERAND_TYPE_MEMORY || o[i].mem.base != ZYDIS_REGISTER_NONE || o[i].mem.index != ZYDIS_REGISTER_NONE || d.address_width != 64) continue;
+        const i64 at = o[i].mem.disp.value;
+        if (static_cast<i64>(static_cast<u64>(at) << 16) >> 16 != at || (user && at < -0x10000)) return true;
+    }
+    return false;
+}
+
+static bool newer(const u8* p, size_t n, bool x64) {
+    size_t i = 0;
+    while (i < n && i < 14 && (p[i] == 0x66 || p[i] == 0xF2 || p[i] == 0xF3 || p[i] == 0x2E || p[i] == 0x36 || p[i] == 0x3E || p[i] == 0x26 || p[i] == 0x64 || p[i] == 0x65 || p[i] == 0x67 || p[i] == 0xF0)) ++i;
+    if (x64 && i < n && (p[i] & 0xF0) == 0x40) ++i;
+    if (i + 1 >= n) return false;
+    return p[i] == 0x62 || p[i] == 0xC4 || p[i] == 0xC5 || (x64 && p[i] == 0xD5) || (p[i] == 0x0F && (p[i + 1] == 0x38 || p[i + 1] == 0x3A || p[i + 1] == 0x01 || p[i + 1] == 0xAE || p[i + 1] == 0xC7));
+}
 
 struct RawInsn { VA va; ZydisDecodedInstruction d; ZydisDecodedOperand ops[4]; };
 
@@ -277,8 +378,11 @@ static bool writesReg(ZydisMachineMode m, const RawInsn& r, ZydisRegister reg) {
            (r.ops[0].actions & ZYDIS_OPERAND_ACTION_MASK_WRITE) && sameReg(m, r.ops[0].reg.value, reg);
 }
 
-static bool matchSwitch(const Image& img, const Section& code, const RawInsn& jmp,
-                        const std::vector<RawInsn>& back, SwitchTable& out) {
+struct Loaded { int reg; VA value; };
+
+template <class Copies>
+static bool matchSwitch(const Image& img, const Section& code, const RawInsn& jmp, Copies&& copies,
+                        const std::vector<RawInsn>& back, const std::vector<Loaded>& loaded, u32 limit, SwitchTable& out, VA& open) {
     const ZydisMachineMode mode = img.is64() ? ZYDIS_MACHINE_MODE_LONG_64 : ZYDIS_MACHINE_MODE_LONG_COMPAT_32;
     VA base = 0, table = 0;
     bool relative = false;
@@ -286,19 +390,33 @@ static bool matchSwitch(const Image& img, const Section& code, const RawInsn& jm
     size_t at = 0;
     VA idxAt = jmp.va;
 
-    auto regValue = [&](ZydisRegister reg, size_t from, VA& v) {
-        for (size_t k = from; k < back.size(); ++k) {
-            if (!writesReg(mode, back[k], reg)) continue;
-            const auto& r = back[k];
-            if (r.d.mnemonic != ZYDIS_MNEMONIC_LEA || r.ops[1].mem.base != ZYDIS_REGISTER_RIP) return false;
-            v = r.va + r.d.length + (u64)r.ops[1].mem.disp.value;
-            return true;
+    std::vector<VA> bases;
+    bool guessed = false;
+    const auto basesOf = [&](ZydisRegister reg) {
+        for (const RawInsn& r : back) {
+            if (!writesReg(mode, r, reg)) continue;
+            if (r.d.mnemonic != ZYDIS_MNEMONIC_LEA || r.ops[1].mem.base != ZYDIS_REGISTER_RIP) break;
+            bases.assign(1, r.va + r.d.length + (u64)r.ops[1].mem.disp.value);
+            return;
         }
-        v = img.imageBase();
-        return true;
+        guessed = true;
+        for (size_t k = loaded.size(); k-- > 0;)
+            if (loaded[k].reg == numberOf(reg) && std::find(bases.begin(), bases.end(), loaded[k].value) == bases.end()) bases.push_back(loaded[k].value);
+        if (std::find(bases.begin(), bases.end(), img.imageBase()) == bases.end()) bases.push_back(img.imageBase());
     };
 
-    if (!img.is64()) {
+    VA disp = 0;
+    if (!img.is64() && jmp.ops[0].type == ZYDIS_OPERAND_TYPE_REGISTER) {
+        const RawInsn* load = nullptr;
+        for (size_t k = 0; k < back.size() && k < 12 && !load; ++k)
+            if (writesReg(mode, back[k], jmp.ops[0].reg.value)) { load = &back[k]; at = k + 1; }
+        if (!load || load->d.mnemonic != ZYDIS_MNEMONIC_MOV || load->ops[1].type != ZYDIS_OPERAND_TYPE_MEMORY || load->ops[1].mem.scale != 4 || load->ops[1].mem.base != ZYDIS_REGISTER_NONE) return false;
+        const auto t = memTarget(img, load->va, load->d, load->ops[1]);
+        if (!t) return false;
+        table = *t;
+        idx = load->ops[1].mem.index;
+        idxAt = load->va;
+    } else if (!img.is64()) {
         const auto& op = jmp.ops[0];
         if (op.type != ZYDIS_OPERAND_TYPE_MEMORY || op.mem.scale != 4 || op.mem.base != ZYDIS_REGISTER_NONE)
             return false;
@@ -333,23 +451,30 @@ static bool matchSwitch(const Image& img, const Section& code, const RawInsn& jm
         if (load == SIZE_MAX) return false;
         const auto& m = back[load].ops[1].mem;
         if (back[load].ops[1].size != 32 || m.scale != 4 || !sameReg(mode, m.base, baseReg)) return false;
-        if (!regValue(baseReg, 0, base)) return false;
-        table = base + (u64)m.disp.value;
+        basesOf(baseReg);
+        disp = (u64)m.disp.value;
         idx = m.index;
         idxAt = back[load].va;
         at = load + 1;
         relative = true;
     }
 
-    VA   byteTable = 0;
+    VA   byteTable = 0, byteDisp = 0;
+    bool bytes = false;
     u32  bound = 0;
     std::vector<ZydisRegister> names{idx};
     auto isIdx = [&](ZydisRegister r) {
         for (auto n : names) if (sameReg(mode, n, r)) return true;
         return false;
     };
+    bool nearer = false;
     for (size_t k = at; k < back.size() && k < at + 16; ++k) {
         const auto& r = back[k];
+        if (!nearer && k && r.d.mnemonic == ZYDIS_MNEMONIC_CMP && r.ops[1].type == ZYDIS_OPERAND_TYPE_IMMEDIATE && r.ops[0].type == ZYDIS_OPERAND_TYPE_REGISTER &&
+            !isIdx(r.ops[0].reg.value) && (back[k - 1].d.mnemonic == ZYDIS_MNEMONIC_JNBE || back[k - 1].d.mnemonic == ZYDIS_MNEMONIC_JNB)) {
+            nearer = true;
+            if (copies(numberOf(r.ops[0].reg.value), numberOf(idx))) names.push_back(r.ops[0].reg.value);
+        }
         if (r.d.mnemonic == ZYDIS_MNEMONIC_CMP && r.ops[1].type == ZYDIS_OPERAND_TYPE_IMMEDIATE &&
             r.ops[0].type == ZYDIS_OPERAND_TYPE_REGISTER && isIdx(r.ops[0].reg.value)) {
             u64 n = r.ops[1].imm.value.u;
@@ -359,7 +484,7 @@ static bool matchSwitch(const Image& img, const Section& code, const RawInsn& jm
         if (r.d.operand_count_visible < 2 || !isIdx(r.ops[0].type == ZYDIS_OPERAND_TYPE_REGISTER
                                                    ? r.ops[0].reg.value : ZYDIS_REGISTER_NONE)) continue;
         if (r.d.mnemonic == ZYDIS_MNEMONIC_MOVZX && r.ops[1].type == ZYDIS_OPERAND_TYPE_MEMORY &&
-            r.ops[1].size == 8 && !byteTable) {
+            r.ops[1].size == 8 && !bytes) {
             const auto& m = r.ops[1].mem;
             ZydisRegister j = ZYDIS_REGISTER_NONE;
             if (!img.is64()) {
@@ -370,10 +495,11 @@ static bool matchSwitch(const Image& img, const Section& code, const RawInsn& jm
             } else {
                 bool b0 = sameReg(mode, m.base, baseReg), b1 = sameReg(mode, m.index, baseReg);
                 if (b0 == b1 || m.scale > 1) break;
-                byteTable = base + (u64)m.disp.value;
+                byteDisp = (u64)m.disp.value;
                 j = b0 ? m.index : m.base;
             }
-            if (!img.vaInImage(byteTable)) break;
+            bytes = true;
+            if (!relative && !img.vaInImage(byteTable)) { bytes = false; byteTable = 0; break; }
             idx = j;
             idxAt = r.va;
             names.assign(1, j);
@@ -384,7 +510,7 @@ static bool matchSwitch(const Image& img, const Section& code, const RawInsn& jm
             break;
         }
     }
-    if (byteTable && !bound) return false;
+    if (bytes && !bound) return false;
 
     auto entry = [&](u32 i, VA& to) {
         RVA at4 = img.vaToRVA(table) + 4ull * i;
@@ -397,18 +523,37 @@ static bool matchSwitch(const Image& img, const Section& code, const RawInsn& jm
         else return false;
         return img.vaInImage(to) && img.sectionForVA(to) == &code;
     };
-    u32 n = bound ? bound : 512;
-    for (u32 i = 0; i < n; ++i) {
-        u32 slot = i;
-        if (byteTable) {
-            const u8* p = img.ptrFromVA(byteTable + i);
-            if (!p) break;
-            slot = *p;
+    const u32 n = std::min(bound ? bound : 512, limit);
+    const auto fill = [&] {
+        out.cases.clear();
+        open = bound ? 0 : table;
+        if (bytes && !img.vaInImage(byteTable)) return false;
+        for (u32 i = 0; i < n; ++i) {
+            u32 slot = i;
+            if (bytes) {
+                const u8* p = img.ptrFromVA(byteTable + i);
+                if (!p) break;
+                slot = *p;
+            }
+            VA to;
+            if (!entry(slot, to)) { if (bound) return false; break; }
+            const bool far = to > jmp.va + 0x20000 || to + 0x20000 < jmp.va;
+            if (guessed && base != img.imageBase() && bound && (to > jmp.va + 0x100000 || to + 0x100000 < jmp.va)) return false;
+            if (!bound && far) break;
+            out.cases.push_back({i, to});
         }
-        VA to;
-        if (!entry(slot, to)) { if (bound) return false; break; }
-        if (!bound && (to > jmp.va + 0x20000 || to + 0x20000 < jmp.va)) break;
-        out.cases.push_back({i, to});
+        return out.cases.size() >= (guessed && !bound && base != img.imageBase() ? 4 : 2);
+    };
+    if (!relative) { if (!fill()) return false; }
+    else {
+        bool found = false;
+        for (size_t k = 0; k < bases.size() && !found; ++k) {
+            base = bases[k];
+            table = base + disp;
+            byteTable = bytes ? base + byteDisp : 0;
+            found = fill();
+        }
+        if (!found) return false;
     }
     if (out.cases.size() < 2) return false;
     out.jmp = jmp.va;
@@ -417,162 +562,372 @@ static bool matchSwitch(const Image& img, const Section& code, const RawInsn& jm
     return true;
 }
 
-Analyzer::FnResult Analyzer::analyzeOne(VA entry,
-                                        const std::unordered_set<VA>& starts) const {
-    FnResult r;
-    Function& fn = r.fn;
-    fn.entry = entry;
+struct Analyzer::Worker {
+    static constexpr u32 kNone = ~0u;
 
-    Image* img = prog_.image();
-    Disassembler dis(img->bitness());
+    class Seen {
+    public:
+        void clear() {
+            count_ = 0;
+            if (++round_ < 1u << 13) return;
+            std::fill(cells_.begin(), cells_.end(), 0);
+            round_ = 1;
+        }
+        u32 find(u32 rva) const {
+            for (size_t i = rva & mask_;; i = (i + 1) & mask_) {
+                const u64 c = cells_[i];
+                if ((c >> kIndexBits & (1u << 13) - 1) != round_) return kNone;
+                if (c >> 32 == rva) return static_cast<u32>(c) & (1u << kIndexBits) - 1;
+            }
+        }
+        void add(u32 rva, u32 index) {
+            if (++count_ * 4 > cells_.size()) grow();
+            put(static_cast<u64>(rva) << 32 | round_ << kIndexBits | index);
+        }
 
-    enum : u8 { kKeeps, kSets, kClears, kCallee, kWhat = 3, kReads = 4, kTests = 8, kWrites = 16, kZero = 32 };
-    struct Decoded { Instruction insn; ArgFx fx; u8 rax; };
-    std::map<VA, Decoded>     decoded;
-    ZydisDecodedInstruction   zi;
-    ZydisDecodedOperand       zops[ZYDIS_MAX_OPERAND_COUNT];
-    std::set<VA>              leaders{entry};
-    std::vector<VA>           work{entry};
-    std::set<VA>              walked;
-    std::unordered_map<VA, u16> named;
-    std::unordered_set<VA>    ends;
-    const bool                macho = img->format() == Format::MachO;
-    const auto                begins = [&](VA va) {
-        const auto& all = img->functionStarts();
-        const auto  it = std::lower_bound(all.begin(), all.end(), static_cast<u32>(img->vaToRVA(va)));
-        if (it == all.end()) return false;
-        const VA    next = img->rvaToVA(*it);
-        Instruction pad;
-        while (va < next && next - va < 16 && dis.decode(va, img->ptrFromVA(va), next - va, pad, zi, zops) && pad.mnemonic == ZYDIS_MNEMONIC_NOP) va += pad.length;
-        return va == next;
+    private:
+        static constexpr u32 kIndexBits = 19;
+        void put(u64 cell) {
+            size_t i = (cell >> 32) & mask_;
+            while ((cells_[i] >> kIndexBits & (1u << 13) - 1) == round_) i = (i + 1) & mask_;
+            cells_[i] = cell;
+        }
+        void grow() {
+            std::vector<u64> old(cells_.size() * 4, 0);
+            old.swap(cells_);
+            mask_ = cells_.size() - 1;
+            for (u64 c : old) if ((c >> kIndexBits & (1u << 13) - 1) == round_) put(c);
+        }
+        std::vector<u64> cells_ = std::vector<u64>(4096, 0);
+        size_t mask_ = 4095, count_ = 0;
+        u32 round_ = 0;
     };
-    if (auto more = extra_.find(entry); more != extra_.end())
-        for (VA v : more->second) { leaders.insert(v); work.insert(work.begin(), v); }
 
-    const Abi&                abi = abiOf(*img);
-    FrameTracker              frame(img->is64(), abi);
+    static constexpr u8 kEnds = 1, kImpossible = 2, kBroken = 4;
+    struct Tag { ArgFx fx; u16 named = 0; u8 rax = 0, ends = 0; };
+    struct Run { u32 rva, first, count; };
+    struct Edge { u32 from, to; };
+    struct Guess { u32 at, since; bool open, stepping; };
+    struct Table { u32 jmp, rva, count; };
 
+    Worker(Bitness bits, const Abi& a, Arena& arena, size_t sections, u32 number)
+        : dis(bits), abi(a), args(a), keep(arena), inSection(sections, 0), index(number), constants(bits == Bitness::Bits64, !a.sysv) {}
+
+    disasm::Disassembler dis;
+    const Abi&           abi;
+    ArgBits              args;
+    Arena&               keep;
+    std::vector<char>    inSection;
+    u32                  index;
+
+    Constants                       constants;
+    std::unordered_map<u32, u8>     fakes;
+    std::unordered_map<u32, u32>    limits;
+    std::vector<Table>              tables;
+    std::vector<Loaded>             loaded;
+    std::vector<Guess>              guesses;
+    std::vector<VA>                 lost, targets, nexts;
+    std::vector<Run>                byFirst;
+    std::vector<Edge>               arrivals;
+    std::vector<char>               doom;
+    std::vector<u32>                marked, visit, front;
+    u32                             visits = 0;
+    size_t                          head = 0;
+    bool                            odd = false;
+
+    Seen                     seen;
+    std::vector<Instruction> insns;
+    std::vector<Tag>         tags, sorted;
+    std::vector<Run>         runs;
+    std::vector<VA>          leaders, work, calls;
+    std::vector<RawInsn>     back;
+    std::vector<u32>         pos, startOf;
+    std::vector<char>        leads;
+    std::vector<u64>         order;
+    std::vector<BasicBlock>  blocks;
+    std::vector<Edge>        edges;
+    std::vector<u32>         succAt, predAt, preds, stamp;
+    std::vector<u16>         untouched;
+    std::vector<char>        queued;
+    std::vector<u32>         reached, open, next, done;
+    std::vector<std::pair<u32, u8>> todo;
+    u32                      stamps = 0;
+
+    std::vector<XrefRec>  xrefs;
+    std::vector<DataItem> data;
+    std::vector<Pass>     passes;
+    std::vector<VA>       used, fresh;
+    std::vector<RaxWay>   ways;
+    std::vector<u32>      ends;
+};
+
+Analyzer::Analyzer(Program& prog, ThreadPool& pool) : prog_(prog), pool_(pool) {}
+Analyzer::~Analyzer() = default;
+
+void Analyzer::touch(u32 rva) { std::atomic_ref<u64>(touched_[rva >> 6]).fetch_or(1ull << (rva & 63), std::memory_order_relaxed); }
+
+Analyzer::Item Analyzer::analyzeOne(Function& fn, Worker& w) {
+    constexpr u32 kNone = Worker::kNone;
+    enum : u8 { kKeeps, kSets, kClears, kCallee, kWhat = 3, kReads = 4, kTests = 8, kWrites = 16, kZero = 32 };
     static constexpr size_t kMaxInsns = 300000;
 
-    while (!work.empty()) {
-        VA va = work.back();
-        work.pop_back();
-        if (!walked.insert(va).second) continue;
+    const VA entry = fn.entry;
+    Item item;
+    item.worker = w.index;
+    item.fresh = static_cast<u32>(w.fresh.size());
+    item.data = static_cast<u32>(w.data.size());
+    item.ways = static_cast<u32>(w.ways.size());
+
+    const Image& img = *prog_.image();
+    const VA     base = img.imageBase();
+    const bool   x64 = img.is64(), macho = img.format() == Format::MachO;
+    const Disassembler& dis = w.dis;
+
+    ZydisDecodedInstruction zi;
+    ZydisDecodedOperand     zops[ZYDIS_MAX_OPERAND_COUNT];
+
+    const size_t xrefsFrom = w.xrefs.size(), dataFrom = w.data.size();
+    const bool   user = img.format() != Format::PE || img.subsystem() != 1;
+    FrameTracker frame(x64, w.abi);
+    bool         wide = false, strict = false, apart = true, guarded = false;
+
+    const auto start = [&] {
+        w.seen.clear();
+        w.insns.clear();
+        w.tags.clear();
+        w.runs.clear();
+        w.guesses.clear();
+        w.tables.clear();
+        w.loaded.clear();
+        w.lost.clear();
+        w.calls.clear();
+        w.xrefs.resize(xrefsFrom);
+        w.data.resize(dataFrom);
+        w.leaders.assign(1, entry);
+        w.nexts.clear();
+        w.work.assign(1, entry);
+        w.head = 0;
+        w.odd = guarded = false;
+        fn.switches.clear();
+        fn.hasUnresolvedIndirect = fn.cut = false;
+        fn.slot = 0;
+        fn.clobbers = 0;
+        fn.retPop = 0;
+        frame = FrameTracker(x64, w.abi);
+        if (!extra_.empty())
+            if (auto more = extra_.find(entry); more != extra_.end())
+                for (VA v : more->second) { w.leaders.push_back(v); w.work.insert(wide ? w.work.end() : w.work.begin(), v); }
+    };
+
+    const auto begins = [&](VA va) {
+        const auto& all = img.functionStarts();
+        const auto  it = std::lower_bound(all.begin(), all.end(), static_cast<u32>(img.vaToRVA(va)));
+        if (it == all.end()) return false;
+        const VA    next = img.rvaToVA(*it);
+        Instruction pad;
+        while (va < next && next - va < 16 && dis.decode(va, img.ptrFromVA(va), next - va, pad, zi, zops) && pad.mnemonic == ZYDIS_MNEMONIC_NOP) va += pad.length;
+        return va == next;
+    };
+
+    const auto indexOf = [&](VA va) {
+        const u64 rva = va - base;
+        return rva >> 32 ? kNone : w.seen.find(static_cast<u32>(rva));
+    };
+    const auto other = [&](VA target) { return target != entry && known_.has(target); };
+
+    const Section* sec = nullptr;
+    VA             secFrom = 0, secTo = 0;
+    const auto enter = [&](VA va) {
+        if (sec && apart_ && va >= secFrom && va < secTo) return true;
+        sec = img.sectionForVA(va);
+        if (!sec || !sec->executable) { sec = nullptr; return false; }
+        secFrom = base + sec->rva;
+        secTo = std::min<VA>(secFrom + (sec->virtualSize ? sec->virtualSize : sec->rawSize), base + img.imageSize());
+        return va < secTo;
+    };
+
+    const auto follow = [&](const Instruction& in, bool target) {
+        const VA to = target ? in.target : in.fallthrough();
+        if (target && img.vaInImage(to)) w.xrefs.push_back({static_cast<u32>(to - base), static_cast<u32>(in.address - base), XrefKind::Branch});
+        (target ? w.leaders : w.nexts).push_back(to);
+        if (!target || !other(to)) w.work.push_back(to);
+    };
+
+    const auto quiet = [&](const Instruction& jump, bool taken) {
+        VA at = jump.fallthrough();
+        if (!taken || jump.target <= at || jump.target - at > 16) return false;
+        Instruction in;
+        ZydisDecodedInstruction d;
+        ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
+        while (at < jump.target) {
+            if (!dis.decode(at, img.ptrFromVA(at), static_cast<size_t>(secTo - at), in, d, ops)) return true;
+            if (in.isCall() || in.flow == FlowKind::Return || in.flow == FlowKind::Interrupt || in.isUncondJump()) return false;
+            for (int i = 0; i < d.operand_count_visible; ++i) {
+                if (ops[i].type != ZYDIS_OPERAND_TYPE_MEMORY || !(ops[i].actions & ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
+                const auto to = memTarget(img, at, d, ops[i]);
+                const int  n = numberOf(ops[i].mem.base);
+                if ((to && img.vaInImage(*to)) || n == 4 || n == 5) return false;
+            }
+            at = in.fallthrough();
+        }
+        return true;
+    };
+
+    const auto walk = [&] { for (VA carry = 0; w.head < w.work.size();) {
+        VA va = wide ? w.work[w.head++] : w.work.back();
+        if (!wide) w.work.pop_back();
+        if (va != carry) w.constants.reset();
+        carry = 0;
+        const u32 runFirst = static_cast<u32>(w.insns.size());
+        const VA  runStart = va;
 
         for (;;) {
-            if (decoded.count(va)) break;
-            if (decoded.size() >= kMaxInsns) { fn.hasUnresolvedIndirect = true; break; }
+            if (indexOf(va) != kNone) break;
+            if (w.insns.size() >= kMaxInsns) { fn.hasUnresolvedIndirect = fn.cut = true; break; }
+            if (!enter(va)) break;
+            const u32 rva = static_cast<u32>(va - base);
 
-            const Section* sec = img->sectionForVA(va);
-            if (!sec || !sec->executable) break;
-            const u8* p = img->ptrFromVA(va);
-            if (!p) break;
-            VA secEnd = img->imageBase() + sec->rva +
-                        (sec->virtualSize ? sec->virtualSize : sec->rawSize);
-            if (va >= secEnd) break;
-            size_t avail = static_cast<size_t>(secEnd - va);
+            const u32 self = static_cast<u32>(w.insns.size());
+            Instruction& insn = w.insns.emplace_back();
+            if (!dis.decode(va, img.imageData() + rva, static_cast<size_t>(secTo - va), insn, zi, zops)) {
+                w.insns.pop_back();
+                if (newer(img.imageData() + rva, static_cast<size_t>(secTo - va), x64)) break;
+                w.odd = true;
+                if (self > runFirst) w.tags.back().ends |= Worker::kBroken; else w.lost.push_back(va);
+                break;
+            }
 
-            Instruction insn;
-            if (!dis.decode(va, p, avail, insn, zi, zops)) break;
-            ArgFx regs = argEffects(abi, zi, zops);
-            if (!img->is64()) {
-                if (insn.mnemonic == ZYDIS_MNEMONIC_PUSH) regs.rd = 0;
+            const Effects e = effectsOf(w.args, zi, zops);
+            Worker::Tag& tag = w.tags.emplace_back();
+            tag.fx = e.fx;
+            if (!x64) {
+                if (insn.mnemonic == ZYDIS_MNEMONIC_PUSH) tag.fx.rd = 0;
                 if (insn.isReturn() && zi.operand_count_visible == 1)
                     fn.retPop = static_cast<u16>(zops[0].imm.value.u);
             }
             u8 rax = kKeeps;
-            VA slot = 0;
             if (insn.isCall() || insn.isUncondJump()) {
-                if (!insn.hasTarget) if (const auto t = memTarget(*img, va, zi, zops[0])) slot = *t;
+                VA slot = 0;
+                if (!insn.hasTarget) if (const auto t = memTarget(img, va, zi, zops[0])) slot = *t;
                 rax = insn.hasTarget ? kCallee : slot && prog_.importReturn(slot) ? kClears : kSets;
                 if (insn.isUncondJump() && !insn.hasTarget) fn.slot = slot;
-                if (slot) if (const u16 m = namedArgs(*img, abi, prog_.importName(slot))) named[va] = m;
-            } else
-                for (int i = 0; i < zi.operand_count; ++i)
-                    if (zops[i].type == ZYDIS_OPERAND_TYPE_REGISTER && (zops[i].actions & ZYDIS_OPERAND_ACTION_MASK_WRITE) && numberOf(zops[i].reg.value) == 0)
-                        rax = insn.mnemonic == ZYDIS_MNEMONIC_POP ? kClears : kSets;
-            if (!insn.isReturn() && insn.mnemonic != ZYDIS_MNEMONIC_PUSH) {
-                bool reads = false;
-                for (int i = 0; i < zi.operand_count; ++i)
-                    reads |= zops[i].type == ZYDIS_OPERAND_TYPE_REGISTER ? (zops[i].actions & ZYDIS_OPERAND_ACTION_MASK_READ) && numberOf(zops[i].reg.value) == 0
-                           : zops[i].type == ZYDIS_OPERAND_TYPE_MEMORY && (numberOf(zops[i].mem.base) == 0 || numberOf(zops[i].mem.index) == 0);
+                if (slot) tag.named = namedArgs(img, w.abi, prog_.importName(slot));
+            } else if (e.written & 1) rax = insn.mnemonic == ZYDIS_MNEMONIC_POP ? kClears : kSets;
+            if (e.raxRead && !insn.isReturn() && insn.mnemonic != ZYDIS_MNEMONIC_PUSH) {
                 const bool same = zops[0].type == ZYDIS_OPERAND_TYPE_REGISTER && zops[1].type == ZYDIS_OPERAND_TYPE_REGISTER && zops[0].reg.value == zops[1].reg.value;
-                if (reads) rax |= same && (insn.mnemonic == ZYDIS_MNEMONIC_XOR || insn.mnemonic == ZYDIS_MNEMONIC_SUB) ? kZero : kReads;
-                if (reads && zops[0].type == ZYDIS_OPERAND_TYPE_REGISTER && numberOf(zops[0].reg.value) == 0 &&
+                rax |= same && (insn.mnemonic == ZYDIS_MNEMONIC_XOR || insn.mnemonic == ZYDIS_MNEMONIC_SUB) ? kZero : kReads;
+                if (zops[0].type == ZYDIS_OPERAND_TYPE_REGISTER && numberOf(zops[0].reg.value) == 0 &&
                     (insn.mnemonic == ZYDIS_MNEMONIC_TEST || insn.mnemonic == ZYDIS_MNEMONIC_CMP)) rax |= kTests;
             }
-            for (int i = 0; i < zi.operand_count_visible; ++i)
-                if (zops[i].type == ZYDIS_OPERAND_TYPE_MEMORY && (zops[i].actions & ZYDIS_OPERAND_ACTION_MASK_WRITE) && numberOf(zops[i].mem.base) != 4) rax |= kWrites;
-            decoded.emplace(va, Decoded{insn, regs, rax});
+            if (e.stores) rax |= kWrites;
+            tag.rax = rax;
+            if (impossible(zi, zops, x64, user)) { tag.ends |= Worker::kImpossible; w.odd = true; }
+            if (!anchors_.empty()) {
+                if (insn.mnemonic == ZYDIS_MNEMONIC_PUSH || (insn.mnemonic == ZYDIS_MNEMONIC_MOV && (insn.bytes[0] == 0xC7 || insn.bytes[0] == 0xB8))) {
+                    if (const auto it = anchors_.find(rva); it != anchors_.end()) {
+                        guarded = true;
+                        for (const Guard& g : prog_.guards()[it->second].tries) {
+                            for (const u32 to : {g.handler, g.filter}) {
+                                if (to < 2) continue;
+                                w.leaders.push_back(base + to);
+                                w.work.push_back(base + to);
+                            }
+                        }
+                    }
+                }
+                if (guarded && insn.bytes[0] == 0xB8 && insn.length == 5 && !anchors_.count(rva))
+                    if (const auto to = img.absToVA(static_cast<u32>(rva) + 1, *reinterpret_cast<const u32*>(insn.bytes + 1), 4); to && img.isExecutableVA(*to) && !other(*to) && *to - entry < 0x40000) {
+                        w.leaders.push_back(*to);
+                        w.work.push_back(*to);
+                    }
+            }
+            if (x64 && insn.mnemonic == ZYDIS_MNEMONIC_LEA && zops[1].mem.base == ZYDIS_REGISTER_RIP) w.loaded.push_back({numberOf(zops[0].reg.value), insn.fallthrough() + static_cast<u64>(zops[1].mem.disp.value)});
+            w.seen.add(rva, self);
             frame.insn(zi, zops);
-            fn.clobbers |= clobBits(abi, zi, zops);
-            if (insn.endsBlock()) frame.endRun();
-            auto xref = [&, from = static_cast<u32>(img->vaToRVA(va))](VA to, XrefKind k) {
-                if (img->vaInImage(to)) r.xrefs.push_back({static_cast<u32>(img->vaToRVA(to)), from, k});
+            if (!x64 && frame.settling() && insn.isCall() && insn.hasTarget)
+                if (const auto e = frameEffect(img, &w.insns[runFirst], &w.insns[self])) frame.apply(*e);
+            fn.clobbers |= e.written & w.abi.scratch;
+            if (insn.endsBlock()) frame.endRun(insn.isReturn());
+            const auto xref = [&](VA to, XrefKind k) {
+                if (img.vaInImage(to)) w.xrefs.push_back({static_cast<u32>(to - base), rva, k});
             };
-            forEachDataRef(*img, va, zi, zops, [&](VA to, u8 access) {
-                r.data.push_back({static_cast<u32>(img->vaToRVA(to)), static_cast<u8>(access & ~kAccWrite)});
+            bool address = false;
+            forEachDataRef(img, va, zi, zops, [&](VA to, u8 access) {
+                address |= (access & kAccAddr) != 0;
+                w.data.push_back({static_cast<u32>(to - base), static_cast<u8>(access & ~kAccWrite)});
                 xref(to, access & kAccAddr ? XrefKind::Offset : access & kAccWrite ? XrefKind::Write : XrefKind::Read);
             });
 
             switch (insn.flow) {
                 case FlowKind::Call:
                     if (insn.hasTarget) {
-                        r.calls.push_back(insn.target);
+                        w.calls.push_back(insn.target);
                         xref(insn.target, XrefKind::Call);
                     } else if (insn.targetIndirect) {
                         fn.hasUnresolvedIndirect = true;
                     }
                     if (macho) {
-                        const auto slot = insn.hasTarget ? std::optional<VA>(insn.target) : memTarget(*img, va, zi, zops[0]);
-                        if ((slot && prog_.namedNoReturn(*slot)) || begins(insn.fallthrough())) { ends.insert(va); break; }
+                        const auto slot = insn.hasTarget ? std::optional<VA>(insn.target) : memTarget(img, va, zi, zops[0]);
+                        if ((slot && prog_.namedNoReturn(*slot)) || begins(insn.fallthrough())) { tag.ends |= Worker::kEnds; break; }
                     }
+                    w.constants.reset();
                     va = insn.fallthrough();
                     continue;
 
-                case FlowKind::CondJump: {
-                    VA ft = insn.fallthrough();
-                    if (insn.hasTarget) {
-                        xref(insn.target, XrefKind::Branch);
-                        leaders.insert(insn.target);
-                        if (!isOtherFunction(insn.target, entry, starts))
-                            work.push_back(insn.target);
-                    } else {
-                        fn.hasUnresolvedIndirect = true;
+                case FlowKind::CondJump:
+                    if (!insn.hasTarget) fn.hasUnresolvedIndirect = true;
+                    else if (const auto fake = w.fakes.empty() ? w.fakes.end() : w.fakes.find(rva); fake != w.fakes.end()) insn.way = fake->second;
+                    else if (const auto known = w.constants.jump(zi); known && (!known->stepping || quiet(insn, known->taken))) {
+                        insn.way = (known->taken ? Instruction::kAlways : Instruction::kNever) | Instruction::kFake;
+                        w.guesses.push_back({self, std::min(known->since, self), false, known->stepping});
                     }
-                    leaders.insert(ft);
-                    work.push_back(ft);
+                    if (insn.hasTarget && !insn.skipsTarget()) follow(insn, true);
+                    if (!insn.skipsNext()) { follow(insn, false); carry = insn.fallthrough(); }
                     break;
-                }
 
                 case FlowKind::Jump:
                     if (insn.hasTarget) {
                         xref(insn.target, XrefKind::Jump);
-                        if (isOtherFunction(insn.target, entry, starts)) {
-                            r.calls.push_back(insn.target);
+                        if (other(insn.target)) {
+                            w.calls.push_back(insn.target);
                         } else {
-                            leaders.insert(insn.target);
-                            work.push_back(insn.target);
+                            w.leaders.push_back(insn.target);
+                            w.work.push_back(insn.target);
                         }
                     } else {
                         RawInsn jmp{va, zi, {}};
                         std::copy(zops, zops + 4, jmp.ops);
-                        std::vector<RawInsn> back;
-                        for (auto it = decoded.find(va); it != decoded.begin() && back.size() < 40;) {
-                            VA end = it->first;
-                            --it;
-                            if (it->first + it->second.insn.length != end) break;
-                            RawInsn r{it->first, {}, {}};
+                        w.back.clear();
+                        for (u32 end = rva; w.back.size() < 40;) {
+                            u32 at = kNone;
+                            for (u32 d = 1; d <= ZYDIS_MAX_INSTRUCTION_LENGTH && d <= end && at == kNone; ++d)
+                                if (at = w.seen.find(end - d); at != kNone && w.insns[at].length != d) break;
+                            if (at == kNone || w.insns[at].address + w.insns[at].length != base + end) break;
+                            RawInsn& r = w.back.emplace_back(RawInsn{w.insns[at].address, {}, {}});
                             ZydisDecodedOperand tmp[ZYDIS_MAX_OPERAND_COUNT];
-                            if (!dis.reDecode(it->second.insn, r.d, tmp)) break;
+                            if (!dis.reDecode(w.insns[at], r.d, tmp)) { w.back.pop_back(); break; }
                             std::copy(tmp, tmp + 4, r.ops);
-                            back.push_back(r);
+                            end = static_cast<u32>(r.va - base);
                         }
                         SwitchTable sw;
-                        if (matchSwitch(*img, *sec, jmp, back, sw)) {
+                        VA open = 0;
+                        const auto limit = w.limits.empty() ? w.limits.end() : w.limits.find(rva);
+                        const auto copies = [&](int a, int b) {
+                            ZydisDecodedInstruction d;
+                            ZydisDecodedOperand o[ZYDIS_MAX_OPERAND_COUNT];
+                            for (const Instruction& in : w.insns) {
+                                if ((in.mnemonic != ZYDIS_MNEMONIC_MOV && in.mnemonic != ZYDIS_MNEMONIC_MOVSXD) || in.length > 3 || !dis.reDecode(in, d, o)) continue;
+                                if (o[0].type != ZYDIS_OPERAND_TYPE_REGISTER || o[1].type != ZYDIS_OPERAND_TYPE_REGISTER || o[1].size < 32) continue;
+                                const int x = numberOf(o[0].reg.value), y = numberOf(o[1].reg.value);
+                                if ((x == a && y == b) || (x == b && y == a)) return true;
+                            }
+                            return false;
+                        };
+                        if (matchSwitch(img, *sec, jmp, copies, w.back, w.loaded, limit == w.limits.end() ? ~0u : limit->second, sw, open)) {
+                            if (open) w.tables.push_back({rva, static_cast<u32>(open - base), static_cast<u32>(sw.cases.size())});
                             for (auto& [i, to] : sw.cases) {
-                                leaders.insert(to);
-                                work.push_back(to);
+                                w.leaders.push_back(to);
+                                w.work.push_back(to);
                             }
                             fn.switches.push_back(std::move(sw));
                         } else {
@@ -587,234 +942,462 @@ Analyzer::FnResult Analyzer::analyzeOne(VA entry,
                     break;
 
                 case FlowKind::Normal:
+                    w.constants.step(zi, zops, self, e.written, address);
                     va = insn.fallthrough();
                     continue;
             }
             break;
         }
+        if (const u32 n = static_cast<u32>(w.insns.size()) - runFirst) w.runs.push_back({static_cast<u32>(runStart - base), runFirst, n});
+    } };
+
+    const auto settle = [&] {
+        for (bool more = !w.guesses.empty(); more;) {
+            more = false;
+            w.targets.assign(w.leaders.begin(), w.leaders.end());
+            std::sort(w.targets.begin(), w.targets.end());
+            for (Worker::Guess& g : w.guesses) {
+                if (g.open) continue;
+                Instruction& in = w.insns[g.at];
+                const auto to = std::upper_bound(w.targets.begin(), w.targets.end(), w.insns[g.since].address);
+                if ((to == w.targets.end() || *to > in.address) && (strict || !g.stepping)) continue;
+                const bool target = in.neverJumps(), missing = in.way & Instruction::kFake;
+                in.way = 0;
+                g.open = more = true;
+                if (missing) follow(in, target);
+            }
+            if (more) walk();
+        }
+        std::sort(w.runs.begin(), w.runs.end(), [](const Worker::Run& a, const Worker::Run& b) { return a.rva < b.rva; });
+        apart = true;
+        for (size_t i = 0; i + 1 < w.runs.size() && apart; ++i) apart = w.insns[w.runs[i].first + w.runs[i].count - 1].address - base < w.runs[i + 1].rva;
+        for (size_t i = 0; i + 1 < w.runs.size() && apart; ++i) apart = w.insns[w.runs[i].first + w.runs[i].count - 1].fallthrough() - base <= w.runs[i + 1].rva;
+    };
+
+    const auto findFakes = [&] {
+        const auto known = [&](u32 k) { return (w.insns[k].way & (Instruction::kAlways | Instruction::kNever)) != 0; };
+        const auto sides = [&](u32 k, auto&& side) {
+            const Instruction& in = w.insns[k];
+            if (in.isCondJump()) {
+                if (!in.neverJumps()) side(in.hasTarget ? in.target : 0);
+                if (!in.alwaysJumps()) side(in.fallthrough());
+            } else if (in.isUncondJump()) side(in.hasTarget ? in.target : 0);
+            else side(in.flow == FlowKind::Normal ? in.fallthrough() : 0);
+        };
+        std::sort(w.lost.begin(), w.lost.end());
+        w.byFirst.assign(w.runs.begin(), w.runs.end());
+        std::sort(w.byFirst.begin(), w.byFirst.end(), [](const Worker::Run& a, const Worker::Run& b) { return a.first < b.first; });
+        w.doom.assign(w.insns.size(), 0);
+        w.marked.clear();
+        w.arrivals.clear();
+        const auto dead = [&](VA va) {
+            const u32 k = va ? indexOf(va) : kNone;
+            return k != kNone ? w.doom[k] != 0 : va && std::binary_search(w.lost.begin(), w.lost.end(), va);
+        };
+        const auto mark = [&](u32 k) {
+            const u32 first = std::prev(std::upper_bound(w.byFirst.begin(), w.byFirst.end(), k, [](u32 v, const Worker::Run& r) { return v < r.first; }))->first;
+            for (; !w.doom[k]; --k) {
+                w.doom[k] = 1;
+                w.marked.push_back(k);
+                if (k == first || w.insns[k - 1].isCall()) break;
+            }
+        };
+        const auto weigh = [&](u32 k) {
+            if (w.doom[k] || w.insns[k].isCall()) return;
+            bool all = true;
+            sides(k, [&](VA to) { all = all && dead(to); });
+            if (all) mark(k);
+        };
+        for (const Worker::Run& r : w.byFirst)
+            sides(r.first + r.count - 1, [&](VA to) { if (const u32 k = to ? indexOf(to) : kNone; k != kNone) w.arrivals.push_back({r.first + r.count - 1, k}); });
+        std::sort(w.arrivals.begin(), w.arrivals.end(), [](const Worker::Edge& a, const Worker::Edge& b) { return a.to != b.to ? a.to < b.to : a.from < b.from; });
+        for (u32 k = 0; k < w.insns.size(); ++k)
+            if ((w.tags[k].ends & Worker::kImpossible) || ((w.tags[k].ends & Worker::kBroken) && !w.insns[k].isCall())) mark(k);
+        if (!w.lost.empty()) for (const Worker::Run& r : w.byFirst) weigh(r.first + r.count - 1);
+        while (!w.marked.empty()) {
+            const u32 k = w.marked.back();
+            w.marked.pop_back();
+            for (auto it = std::lower_bound(w.arrivals.begin(), w.arrivals.end(), k, [](const Worker::Edge& e, u32 v) { return e.to < v; }); it != w.arrivals.end() && it->to == k; ++it) weigh(it->from);
+        }
+        if (dead(entry)) return false;
+
+        const auto clash = [&](VA next, VA target) {
+            if (apart || target <= next || target - next > 64) return false;
+            if (target == next + 1 && *img.ptrFromVA(next) == 0xF0) return false;
+            while (next < target) {
+                const u32 k = indexOf(next);
+                if (k == kNone) return false;
+                next = w.insns[k].fallthrough();
+                if (next < target && w.insns[k].endsBlock()) return false;
+            }
+            return next > target;
+        };
+        w.visit.assign(apart ? 0 : w.insns.size(), 0);
+        w.visits = 0;
+        const auto flood = [&](VA from, u32 jump, u32 most, u32 mark, auto&& inside, auto&& stop) {
+            const auto push = [&](VA va) {
+                const u32 k = va ? indexOf(va) : kNone;
+                if (k == kNone || w.visit[k] == mark || w.visit[k] == mark - 1) return false;
+                w.visit[k] = mark;
+                w.front.push_back(k);
+                return stop(k);
+            };
+            w.front.clear();
+            if (push(from)) return true;
+            for (size_t i = 0; i < w.front.size() && w.front.size() < most; ++i) {
+                const u32 k = w.front[i];
+                const Instruction& in = w.insns[k];
+                if (!inside(in.address)) continue;
+                if (in.isCondJump()) {
+                    if (in.hasTarget && !in.neverJumps() && push(in.target)) return true;
+                    if (k != jump && !in.alwaysJumps() && push(in.fallthrough())) return true;
+                } else if (in.isUncondJump()) {
+                    if (in.hasTarget && push(in.target)) return true;
+                } else if ((in.flow == FlowKind::Normal || in.isCall()) && push(in.fallthrough())) return true;
+            }
+            return false;
+        };
+        const auto tangled = [&](u32 jump, VA next, VA target) {
+            if (apart || target <= next || target - next > 16 || (target == next + 1 && *img.ptrFromVA(next) == 0xF0)) return false;
+            const u32 real = w.visits += 2;
+            flood(target, jump, 400, real, [](VA) { return true; }, [](u32) { return false; });
+            const u32 junk = ++w.visits;
+            return flood(next, jump, 200, junk, [&](VA va) { return va >= next && va < target; }, [&](u32 k) {
+                const Instruction& in = w.insns[k];
+                if (in.address + 256 < target || in.address > target + 256) return false;
+                const auto isReal = [&](VA va) { const u32 i = indexOf(va); return i != kNone && w.visit[i] == real ? i : kNone; };
+                for (u32 d = 1; d < in.length; ++d) if (isReal(in.address + d) != kNone) return true;
+                for (u32 d = 1; d < ZYDIS_MAX_INSTRUCTION_LENGTH && d <= in.address - base; ++d)
+                    if (const u32 i = isReal(in.address - d); i != kNone && w.insns[i].length > d) return true;
+                return false;
+            });
+        };
+        const size_t before = w.fakes.size();
+        bool sure = false;
+        for (const Worker::Run& r : w.byFirst) {
+            const u32 k = r.first + r.count - 1;
+            const Instruction& in = w.insns[k];
+            if (!in.isCondJump() || !in.hasTarget || (in.way & Instruction::kFake)) continue;
+            const bool noTarget = dead(in.target), noNext = dead(in.fallthrough()), crossed = clash(in.fallthrough(), in.target) || (!noNext && !in.alwaysJumps() && tangled(k, in.fallthrough(), in.target));
+            const u32  rva = static_cast<u32>(in.address - base);
+            if (known(k)) { if (crossed || (in.neverJumps() ? noTarget : noNext)) { w.fakes[rva] = in.way | Instruction::kFake; sure = true; } }
+            else if (noTarget != noNext) w.fakes[rva] = (noTarget ? Instruction::kNever : Instruction::kAlways) | Instruction::kFake;
+            else if (crossed && !noNext) w.fakes[rva] = Instruction::kAlways | Instruction::kFake;
+        }
+        strict |= sure;
+        return w.fakes.size() != before;
+    };
+
+    const auto cutTables = [&] {
+        bool any = false;
+        for (const Worker::Table& t : w.tables) {
+            u32 n = t.count;
+            for (size_t i = dataFrom; i < w.data.size(); ++i)
+                if (const u32 r = w.data[i].rva; r > t.rva && r < t.rva + 4ull * n && !(r - t.rva & 3)) n = (r - t.rva) / 4;
+            const u32 owner = w.odd || !apart ? ownerOf(t.jmp) : 0;
+            for (const auto& s : fn.switches) {
+                if (!owner || s.jmp != base + t.jmp) continue;
+                const auto home = [&](u32 i) { return ownerOf(static_cast<u32>(s.cases[i].second - base)); };
+                const u32 first = home(0);
+                for (u32 i = 1; i < n; ++i) if (const u32 o = home(i); o != owner && o != first) n = i;
+            }
+            if (n < t.count) { w.limits[t.jmp] = n; any = true; }
+        }
+        return any;
+    };
+
+    if (!w.fakes.empty()) w.fakes.clear();
+    if (!w.limits.empty()) w.limits.clear();
+    start();
+    walk();
+    settle();
+    for (int round = 0; round < 64; ++round) {
+        const bool tables = !w.tables.empty() && cutTables(), fakes = !tables && (w.odd || !apart) && findFakes();
+        if (tables || fakes || (fn.cut && !wide)) {
+            wide |= fn.cut;
+        } else if (const auto missing = [&](const Worker::Guess& g) { return !g.open && (w.insns[g.at].way & Instruction::kFake); };
+                   !strict && std::any_of(w.guesses.begin(), w.guesses.end(), missing)) {
+            for (const Worker::Guess& g : w.guesses) {
+                if (!missing(g)) continue;
+                Instruction& in = w.insns[g.at];
+                in.way &= ~Instruction::kFake;
+                follow(in, in.neverJumps());
+            }
+            walk();
+            settle();
+            continue;
+        } else break;
+        start();
+        walk();
+        settle();
     }
 
-    if (decoded.empty()) { r.ok = false; return r; }
+    if (w.insns.empty() || indexOf(entry) == kNone) return item;
     fn.stackArgs = static_cast<u8>(frame.args);
+    w.inSection[static_cast<size_t>(img.sectionForVA(entry) - img.sections().data())] = 1;
 
-    fn.insns.reserve(decoded.size());
-    std::vector<ArgFx> fx;
-    fx.reserve(decoded.size());
-    std::vector<u8> rax;
-    rax.reserve(decoded.size());
-    std::unordered_map<VA, size_t> idxOf;
-    idxOf.reserve(decoded.size() * 2);
-    for (auto& kv : decoded) {
-        idxOf[kv.first] = fn.insns.size();
-        fn.insns.push_back(kv.second.insn);
-        fx.push_back(kv.second.fx);
-        rax.push_back(kv.second.rax);
+    const u32 n = static_cast<u32>(w.insns.size());
+    w.pos.resize(n);
+    w.sorted.resize(n);
+    const std::span<Instruction> insns = w.keep.take<Instruction>(n);
+    for (size_t i = 0; i < w.runs.size(); ++i) {
+        const Worker::Run& r = w.runs[i];
+        const Instruction& last = w.insns[r.first + r.count - 1];
+        const u32 end = static_cast<u32>(last.address - base) + last.length;
+        prog_.markCode(r.rva, end);
+        if (!(end & 15)) w.ends.push_back(end);
     }
-    fn.end = fn.insns.back().address + fn.insns.back().length;
-
-    std::set<VA> blockLeaders;
-    for (VA L : leaders)
-        if (idxOf.count(L)) blockLeaders.insert(L);
-    blockLeaders.insert(entry);
-    for (const auto& in : fn.insns)
-        if (in.endsBlock()) {
-            VA nx = in.address + in.length;
-            if (idxOf.count(nx)) blockLeaders.insert(nx);
+    if (apart) {
+        u32 at = 0;
+        for (const Worker::Run& r : w.runs) {
+            std::uninitialized_copy_n(w.insns.begin() + r.first, r.count, insns.begin() + at);
+            std::copy_n(w.tags.begin() + r.first, r.count, w.sorted.begin() + at);
+            for (u32 k = 0; k < r.count; ++k) w.pos[r.first + k] = at + k;
+            at += r.count;
         }
-
-    BasicBlock* cur = nullptr;
-    auto finalize = [&](BasicBlock* b, size_t lastIdx) {
-        b->insnCount = lastIdx - b->firstInsn + 1;
-        const Instruction& last = fn.insns[lastIdx];
-        b->end  = last.address + last.length;
-        b->term = ends.count(last.address) ? FlowKind::Interrupt : last.flow;
-    };
-    for (size_t i = 0; i < fn.insns.size(); ++i) {
-        VA a = fn.insns[i].address;
-        bool isLeader = blockLeaders.count(a) != 0;
-        if (cur == nullptr || isLeader) {
-            if (cur) finalize(cur, i - 1);
-            fn.blocks.push_back(BasicBlock{});
-            cur = &fn.blocks.back();
-            cur->start     = a;
-            cur->firstInsn = i;
-        }
-        if (fn.insns[i].endsBlock()) {
-            finalize(cur, i);
-            cur = nullptr;
+    } else {
+        w.order.resize(n);
+        for (u32 i = 0; i < n; ++i) w.order[i] = (w.insns[i].address - base) << 32 | i;
+        std::sort(w.order.begin(), w.order.end());
+        for (u32 i = 0; i < n; ++i) {
+            const u32 from = static_cast<u32>(w.order[i]);
+            std::construct_at(&insns[i], w.insns[from]);
+            w.sorted[i] = w.tags[from];
+            w.pos[from] = i;
         }
     }
-    if (cur) finalize(cur, fn.insns.size() - 1);
+    fn.insns = insns;
+    fn.end = insns.back().address + insns.back().length;
+    const std::vector<Worker::Tag>& tags = w.sorted;
 
-    for (size_t i = 0; i < fn.blocks.size(); ++i)
-        fn.blockAt[fn.blocks[i].start] = i;
+    w.leads.assign(n, 0);
+    for (VA v : w.leaders) if (const u32 i = indexOf(v); i != kNone) w.leads[w.pos[i]] = 1;
+    for (VA v : w.nexts) if (const u32 i = indexOf(v); i != kNone) w.leads[w.pos[i]] = 1;
+    if (!apart)
+        for (u32 k = 0; k < n; ++k) {
+            const VA next = insns[k].fallthrough();
+            const bool over = k + 1 < n && next > insns[k + 1].address;
+            if (over) w.leads[k + 1] = 1;
+            if (over || insns[k].endsBlock()) if (const u32 i = indexOf(next); i != kNone) w.leads[w.pos[i]] = 1;
+        }
 
-    auto addEdge = [&](size_t fromIdx, VA toStart) {
-        auto it = fn.blockAt.find(toStart);
-        if (it == fn.blockAt.end()) return;
-        fn.blocks[fromIdx].succs.push_back(toStart);
-        fn.blocks[it->second].preds.push_back(fn.blocks[fromIdx].start);
+    w.blocks.clear();
+    w.startOf.assign(n, kNone);
+    const auto finalize = [&](BasicBlock& b, u32 last) {
+        b.insnCount = last - b.firstInsn + 1;
+        b.end  = insns[last].address + insns[last].length;
+        b.term = tags[last].ends & Worker::kEnds ? FlowKind::Interrupt : insns[last].flow;
     };
-    for (size_t i = 0; i < fn.blocks.size(); ++i) {
-        BasicBlock& b = fn.blocks[i];
-        const Instruction& last = fn.insns[b.firstInsn + b.insnCount - 1];
+    bool inside = false;
+    for (u32 i = 0; i < n; ++i) {
+        if (!inside || w.leads[i]) {
+            if (inside) finalize(w.blocks.back(), i - 1);
+            w.startOf[i] = static_cast<u32>(w.blocks.size());
+            BasicBlock& b = w.blocks.emplace_back();
+            b.start = insns[i].address;
+            b.firstInsn = i;
+            inside = true;
+        }
+        if (insns[i].endsBlock()) {
+            finalize(w.blocks.back(), i);
+            inside = false;
+        }
+    }
+    if (inside) finalize(w.blocks.back(), n - 1);
+
+    const u32 count = static_cast<u32>(w.blocks.size());
+    const auto blockAt = [&](VA va) {
+        const u32 i = indexOf(va);
+        return i == kNone ? kNone : w.startOf[w.pos[i]];
+    };
+    w.edges.clear();
+    w.succAt.resize(count + 1);
+    w.predAt.assign(count + 1, 0);
+    w.stamp.assign(count, 0);
+    w.stamps = 0;
+    for (u32 i = 0; i < count; ++i) {
+        w.succAt[i] = static_cast<u32>(w.edges.size());
+        const BasicBlock&  b = w.blocks[i];
+        const Instruction& last = insns[b.firstInsn + b.insnCount - 1];
+        const auto addEdge = [&](u32 to) { if (to != kNone) { w.edges.push_back({i, to}); ++w.predAt[to + 1]; } };
         switch (b.term) {
             case FlowKind::Jump:
-                if (last.hasTarget) addEdge(i, last.target);
+                if (last.hasTarget) addEdge(blockAt(last.target));
                 else if (const SwitchTable* sw = fn.switchAt(last.address)) {
-                    std::set<VA> to;
-                    for (auto& [k, va] : sw->cases) if (to.insert(va).second) addEdge(i, va);
+                    ++w.stamps;
+                    for (auto& [k, va] : sw->cases)
+                        if (const u32 to = blockAt(va); to != kNone && std::exchange(w.stamp[to], w.stamps) != w.stamps) addEdge(to);
                 }
                 break;
             case FlowKind::CondJump:
-                if (last.hasTarget) addEdge(i, last.target);
-                addEdge(i, b.end);
+                if (last.hasTarget && !last.skipsTarget()) addEdge(blockAt(last.target));
+                if (!last.skipsNext()) addEdge(blockAt(b.end));
                 break;
             case FlowKind::Return:
             case FlowKind::Interrupt:
             case FlowKind::Invalid:
                 break;
             default:
-                addEdge(i, b.end);
+                addEdge(blockAt(b.end));
                 break;
         }
     }
-
+    w.succAt[count] = static_cast<u32>(w.edges.size());
+    for (u32 i = 0; i < count; ++i) w.predAt[i + 1] += w.predAt[i];
+    w.preds.resize(w.edges.size());
     {
-        std::vector<u16> untouched(fn.blocks.size(), 0);
-        std::vector<char> queued(fn.blocks.size(), 0);
-        size_t first = fn.blockAt[entry];
-        untouched[first] = abi.all();
-        std::vector<size_t> todo{first};
-        queued[first] = 1;
-        while (!todo.empty()) {
-            size_t bi = todo.back();
-            todo.pop_back();
-            queued[bi] = 0;
-            const BasicBlock& b = fn.blocks[bi];
-            u16 u = untouched[bi];
-            for (size_t k = b.firstInsn; k < b.firstInsn + b.insnCount; ++k) {
-                const Instruction& in = fn.insns[k];
-                fn.argMask |= fx[k].rd & u;
-                u &= ~fx[k].wr;
-                bool leaves = in.isCall() || (in.isUncondJump() &&
-                              (!in.hasTarget || !fn.blockAt.count(in.target)));
-                if (leaves) {
-                    if (in.hasTarget) { if (u) r.passes.push_back({in.target, u}); }
-                    else if (auto it = named.find(in.address); it != named.end()) fn.argMask |= it->second & u;
+        const std::span<VA> to = w.keep.take<VA>(w.edges.size()), from = w.keep.take<VA>(w.edges.size());
+        w.next.assign(w.predAt.begin(), w.predAt.end());
+        for (size_t k = 0; k < w.edges.size(); ++k) {
+            const auto [a, b] = w.edges[k];
+            const u32 at = w.next[b]++;
+            w.preds[at] = a;
+            std::construct_at(&to[k], w.blocks[b].start);
+            std::construct_at(&from[at], w.blocks[a].start);
+        }
+        for (u32 i = 0; i < count; ++i) {
+            w.blocks[i].succs = to.subspan(w.succAt[i], w.succAt[i + 1] - w.succAt[i]);
+            w.blocks[i].preds = from.subspan(w.predAt[i], w.predAt[i + 1] - w.predAt[i]);
+        }
+    }
+    const std::span<BasicBlock> blocks = w.keep.copy(w.blocks.data(), w.blocks.size());
+    fn.blocks = blocks;
+
+    const size_t passesFrom = w.passes.size();
+    {
+        w.untouched.assign(count, 0);
+        w.queued.assign(count, 0);
+        const u32 first = blockAt(entry);
+        w.untouched[first] = w.abi.all();
+        w.open.assign(1, first);
+        while (!w.open.empty()) {
+            const u32 bi = w.open.back();
+            w.open.pop_back();
+            w.queued[bi] = 0;
+            const BasicBlock& b = blocks[bi];
+            u16 u = w.untouched[bi];
+            for (u32 k = b.firstInsn; k < b.firstInsn + b.insnCount; ++k) {
+                const Instruction& in = insns[k];
+                fn.argMask |= tags[k].fx.rd & u;
+                u &= ~tags[k].fx.wr;
+                if (in.isCall() || (in.isUncondJump() && (!in.hasTarget || blockAt(in.target) == kNone))) {
+                    if (in.hasTarget) { if (u) w.passes.push_back({entry, in.target, u}); }
+                    else if (tags[k].named) fn.argMask |= tags[k].named & u;
                     else fn.argPass |= u;
                 }
                 if (in.isCall()) u = 0;
             }
-            for (VA s : b.succs) {
-                size_t si = fn.blockAt[s];
-                if ((untouched[si] | u) == untouched[si]) continue;
-                untouched[si] |= u;
-                if (!queued[si]) { queued[si] = 1; todo.push_back(si); }
+            for (u32 k = w.succAt[bi]; k < w.succAt[bi + 1]; ++k) {
+                const u32 si = w.edges[k].to;
+                if ((w.untouched[si] | u) == w.untouched[si]) continue;
+                w.untouched[si] |= u;
+                if (!w.queued[si]) { w.queued[si] = 1; w.open.push_back(si); }
             }
         }
     }
 
     {
-        std::vector<u32> seen(fn.blocks.size(), 0);
-        std::vector<std::pair<size_t, u8>> todo;
+        w.reached.assign(count, 0);
+        w.todo.clear();
         const auto found = [&](u8 how, VA callee) {
-            const RaxWay w{callee, how};
-            if (std::find(r.ways.begin(), r.ways.end(), w) == r.ways.end()) r.ways.push_back(w);
+            const RaxWay way{callee, how};
+            if (std::find(w.ways.begin() + item.ways, w.ways.end(), way) == w.ways.end()) w.ways.push_back(way);
         };
-        const auto before = [&](const BasicBlock& block, size_t end) {
-            std::vector<char> was(fn.blocks.size(), 0);
-            std::vector<const BasicBlock*> open{&block};
-            for (bool first = true; !open.empty(); first = false) {
-                const BasicBlock& b = *open.back();
-                open.pop_back();
+        const auto before = [&](u32 block, u32 end) {
+            ++w.stamps;
+            w.open.assign(1, block);
+            for (bool first = true; !w.open.empty(); first = false) {
+                const u32 i = w.open.back();
+                const BasicBlock& b = blocks[i];
+                w.open.pop_back();
                 u8 what = kKeeps;
-                for (size_t k = first ? end : b.firstInsn + b.insnCount; k-- > b.firstInsn && what == kKeeps;) what = rax[k] & kWhat;
+                for (u32 k = first ? end : b.firstInsn + b.insnCount; k-- > b.firstInsn && what == kKeeps;) what = tags[k].rax & kWhat;
                 if (what == kSets || what == kCallee) return true;
-                if (what == kKeeps) for (VA p : b.preds) if (const size_t i = fn.blockAt[p]; !std::exchange(was[i], 1)) open.push_back(&fn.blocks[i]);
+                if (what == kKeeps)
+                    for (u32 k = w.predAt[i]; k < w.predAt[i + 1]; ++k)
+                        if (const u32 p = w.preds[k]; std::exchange(w.stamp[p], w.stamps) != w.stamps) w.open.push_back(p);
             }
             return false;
         };
-        const auto scan = [&](const BasicBlock& b, size_t end, u8 how) {
+        const auto scan = [&](u32 block, u32 end, u8 how) {
+            const BasicBlock& b = blocks[block];
             while (end-- > b.firstInsn) {
-                const u8 what = rax[end] & kWhat;
+                const u8 rax = tags[end].rax, what = rax & kWhat;
                 if (what == kClears) return found(RaxWay::kNothing, 0);
-                if (what == kCallee) return found(how | (before(b, end) ? RaxWay::kBehind : 0), fn.insns[end].target);
-                if (what == kSets) return found(rax[end] & kZero ? 0 : how & ~RaxWay::kStored, 0);
-                if (rax[end] & kReads) how |= rax[end] & kTests ? RaxWay::kTested : RaxWay::kRead;
-                if (rax[end] & kWrites) how |= RaxWay::kStored;
+                if (what == kCallee) return found(how | (before(block, end) ? RaxWay::kBehind : 0), insns[end].target);
+                if (what == kSets) return found(rax & kZero ? 0 : how & ~RaxWay::kStored, 0);
+                if (rax & kReads) how |= rax & kTests ? RaxWay::kTested : RaxWay::kRead;
+                if (rax & kWrites) how |= RaxWay::kStored;
             }
-            if (b.start == fn.entry) found(RaxWay::kNothing, 0);
-            for (VA p : b.preds)
-                if (const size_t i = fn.blockAt[p]; !(seen[i] >> how & 1)) { seen[i] |= 1u << how; todo.push_back({i, how}); }
+            if (b.start == entry) found(RaxWay::kNothing, 0);
+            for (u32 k = w.predAt[block]; k < w.predAt[block + 1]; ++k)
+                if (const u32 i = w.preds[k]; !(w.reached[i] >> how & 1)) { w.reached[i] |= 1u << how; w.todo.push_back({i, how}); }
         };
-        for (const BasicBlock& b : fn.blocks) {
-            const size_t end = b.firstInsn + b.insnCount;
-            const Instruction& in = fn.insns[end - 1];
-            if (in.isReturn()) scan(b, end - 1, 0);
-            else if (in.hasTarget && (in.isCondJump() || in.isUncondJump()) && !fn.blockAt.count(in.target)) found(before(b, end - 1) ? RaxWay::kBehind : 0, in.target);
-            else if (!in.hasTarget && in.isUncondJump() && !fn.switchAt(in.address)) found((rax[end - 1] & kWhat) == kClears ? RaxWay::kNothing : 0, 0);
+        for (u32 i = 0; i < count; ++i) {
+            const u32 end = blocks[i].firstInsn + blocks[i].insnCount;
+            const Instruction& in = insns[end - 1];
+            if (in.isReturn()) scan(i, end - 1, 0);
+            else if (in.hasTarget && !in.neverJumps() && (in.isCondJump() || in.isUncondJump()) && blockAt(in.target) == kNone) found(before(i, end - 1) ? RaxWay::kBehind : 0, in.target);
+            else if (!in.hasTarget && in.isUncondJump() && !fn.switchAt(in.address)) found((tags[end - 1].rax & kWhat) == kClears ? RaxWay::kNothing : 0, 0);
         }
-        while (!todo.empty()) {
-            const auto [i, how] = todo.back();
-            todo.pop_back();
-            scan(fn.blocks[i], fn.blocks[i].firstInsn + fn.blocks[i].insnCount, how);
+        while (!w.todo.empty()) {
+            const auto [i, how] = w.todo.back();
+            w.todo.pop_back();
+            scan(i, blocks[i].firstInsn + blocks[i].insnCount, how);
         }
 
-        std::vector<size_t> at;
-        for (size_t c = 0; c < fn.blocks.size(); ++c) {
-            const BasicBlock& b = fn.blocks[c];
-            for (size_t k = b.firstInsn; k < b.firstInsn + b.insnCount; ++k) {
-                if (!fn.insns[k].isCall() || !fn.insns[k].hasTarget) continue;
+        for (u32 c = 0; c < count; ++c) {
+            const BasicBlock& b = blocks[c];
+            for (u32 k = b.firstInsn; k < b.firstInsn + b.insnCount; ++k) {
+                if (!insns[k].isCall() || !insns[k].hasTarget) continue;
                 int budget = 24;
                 bool used = false;
-                const auto follow = [&](size_t i, size_t end, const BasicBlock& in) {
+                const auto follow = [&](u32 i, u32 end, u32 block) {
                     for (; i < end; ++i) {
-                        if (rax[i] & kReads) { used = true; return; }
-                        if ((rax[i] & kWhat) != kKeeps) return;
+                        if (tags[i].rax & kReads) { used = true; return; }
+                        if ((tags[i].rax & kWhat) != kKeeps) return;
                     }
-                    for (VA s : in.succs) at.push_back(fn.blockAt[s]);
+                    for (u32 s = w.succAt[block]; s < w.succAt[block + 1]; ++s) w.open.push_back(w.edges[s].to);
                 };
-                at.clear();
-                follow(k + 1, b.firstInsn + b.insnCount, b);
-                std::vector<size_t> done;
-                while (!at.empty() && !used && budget--) {
-                    const size_t i = at.back();
-                    at.pop_back();
-                    if (std::find(done.begin(), done.end(), i) != done.end()) continue;
-                    done.push_back(i);
-                    follow(fn.blocks[i].firstInsn, fn.blocks[i].firstInsn + fn.blocks[i].insnCount, fn.blocks[i]);
+                w.open.clear();
+                follow(k + 1, b.firstInsn + b.insnCount, c);
+                w.done.clear();
+                while (!w.open.empty() && !used && budget--) {
+                    const u32 i = w.open.back();
+                    w.open.pop_back();
+                    if (std::find(w.done.begin(), w.done.end(), i) != w.done.end()) continue;
+                    w.done.push_back(i);
+                    follow(blocks[i].firstInsn, blocks[i].firstInsn + blocks[i].insnCount, i);
                 }
-                if (used) r.used.push_back(fn.insns[k].target);
+                if (used) w.used.push_back(insns[k].target);
             }
         }
-        std::sort(r.used.begin(), r.used.end());
-        r.used.erase(std::unique(r.used.begin(), r.used.end()), r.used.end());
     }
+    item.waysCount = static_cast<u32>(w.ways.size()) - item.ways;
 
     fn.fixedArgs = frame.variadicFrom();
-    if (fn.fixedArgs >= 0) { fn.argMask &= (1 << fn.fixedArgs) - 1; fn.argPass = 0; r.passes.clear(); }
+    if (fn.fixedArgs >= 0) { fn.argMask &= (1 << fn.fixedArgs) - 1; fn.argPass = 0; w.passes.resize(passesFrom); }
 
-    std::sort(r.data.begin(), r.data.end(),
-              [](const DataItem& a, const DataItem& b) { return a.rva < b.rva; });
-    size_t w = 0;
-    for (const DataItem& d : r.data) {
-        if (w && r.data[w - 1].rva == d.rva) r.data[w - 1].access |= d.access;
-        else r.data[w++] = d;
+    std::sort(w.data.begin() + item.data, w.data.end(), [](const DataItem& a, const DataItem& b) { return a.rva < b.rva; });
+    size_t kept = item.data;
+    for (size_t i = item.data; i < w.data.size(); ++i) {
+        if (w.data[i].access & ~kAccAddr) touch(w.data[i].rva);
+        if (kept > item.data && w.data[kept - 1].rva == w.data[i].rva) w.data[kept - 1].access |= w.data[i].access;
+        else w.data[kept++] = w.data[i];
     }
-    r.data.resize(w);
+    w.data.resize(kept);
+    item.dataCount = static_cast<u32>(kept) - item.data;
 
-    if (fn.blocks.size() == 1 && fn.insns.size() == 1 &&
-        fn.insns[0].flow == FlowKind::Jump)
-        fn.thunk = true;
+    fn.thunk = count == 1 && n == 1 && insns[0].flow == FlowKind::Jump;
     if (!fn.thunk) fn.slot = 0;
 
-    std::sort(r.calls.begin(), r.calls.end());
-    r.calls.erase(std::unique(r.calls.begin(), r.calls.end()), r.calls.end());
-    fn.callees = r.calls;
-
-    r.ok = true;
-    return r;
+    std::sort(w.calls.begin(), w.calls.end());
+    w.calls.erase(std::unique(w.calls.begin(), w.calls.end()), w.calls.end());
+    fn.callees = w.keep.copy(w.calls.data(), w.calls.size());
+    for (VA c : w.calls) if (c && !known_.has(c) && img.isExecutableVA(c)) w.fresh.push_back(c);
+    item.freshCount = static_cast<u32>(w.fresh.size()) - item.fresh;
+    w.calls.clear();
+    return item;
 }
 
 bool Analyzer::looksLikeCode(VA va, const disasm::Disassembler& dis) const {
@@ -845,100 +1428,117 @@ u32 Analyzer::ownerOf(u32 rva) const {
     return rva < it->end && rva != it->owner ? it->owner : 0;
 }
 
-std::vector<VA> Analyzer::gapSeeds(const std::vector<DataItem>& refs, const std::unordered_set<VA>& known) const {
+std::vector<VA> Analyzer::gapSeeds(bool first) {
     const Image& img = *prog_.image();
     const u8* mem = img.imageData();
-    std::vector<u64> data(img.imageSize() / 64 + 1, 0);
-    for (const DataItem& d : refs) if (d.access & ~kAccAddr) data[d.rva >> 6] |= 1ull << (d.rva & 63);
+    std::vector<u32> marked;
+    for (auto& w : workers_) { marked.insert(marked.end(), w->ends.begin(), w->ends.end()); w->ends.clear(); }
+    if (img.format() == Format::MachO && !img.functionStarts().empty()) return {};
 
+    const auto fits = [&](RVA r, const Disassembler& dis) {
+        const VA va = img.rvaToVA(r);
+        if (mem[r] == 0xCC || mem[r] == 0x90 || prog_.isCodeByte(va) || (touched_[r >> 6] >> (r & 63) & 1)) return false;
+        if (!r || (mem[r - 1] != 0xCC && mem[r - 1] != 0x90 && !prog_.isCodeByte(va - 1))) return false;
+        if (known_.has(va) || ownerOf((u32)r)) return false;
+        u32 t[2];
+        std::memcpy(t, mem + r, 8);
+        if (t[0] < r && t[1] < r && r - t[0] < 0x40000 && r - t[1] < 0x40000) return false;
+        return looksLikeCode(va, dis);
+    };
+    std::vector<VA> out;
     std::vector<std::pair<RVA, RVA>> parts;
-    if (img.format() != Format::MachO || img.functionStarts().empty()) for (const auto& s : img.sections()) {
+    for (const auto& s : img.sections()) {
         if (!img.isCodeSection(img.rvaToVA(s.rva))) continue;
         const RVA end = std::min<RVA>(s.rva + s.rawSize, img.imageSize());
         for (RVA r = (s.rva + 15) & ~15ull; r < end; r += 1 << 20) parts.push_back({r, std::min<RVA>(end, r + (1 << 20))});
     }
-    std::vector<std::vector<VA>> found(parts.size());
-    pool_.parallelFor(0, parts.size(), [&](size_t i) {
-        disasm::Disassembler dis(img.bitness());
-        for (RVA r = parts[i].first; r + 16 <= parts[i].second; r += 16) {
-            const VA va = img.rvaToVA(r);
-            if (mem[r] == 0xCC || mem[r] == 0x90 || prog_.isCodeByte(va) || (data[r >> 6] >> (r & 63) & 1)) continue;
-            if (!r || (mem[r - 1] != 0xCC && mem[r - 1] != 0x90 && !prog_.isCodeByte(va - 1))) continue;
-            if (known.count(va) || ownerOf((u32)r)) continue;
-            u32 t[2];
-            std::memcpy(t, mem + r, 8);
-            if (t[0] < r && t[1] < r && r - t[0] < 0x40000 && r - t[1] < 0x40000) continue;
-            if (looksLikeCode(va, dis)) found[i].push_back(va);
-        }
+    if (first) {
+        std::vector<std::vector<VA>> found(parts.size());
+        pool_.parallelWork(0, parts.size(), 1, [&](size_t i, unsigned w) {
+            for (RVA r = parts[i].first; r + 16 <= parts[i].second; r += 16)
+                if (fits(r, workers_[w]->dis)) found[i].push_back(img.rvaToVA(r));
+        });
+        for (auto& f : found) out.insert(out.end(), f.begin(), f.end());
+        return out;
+    }
+    std::sort(marked.begin(), marked.end());
+    marked.erase(std::unique(marked.begin(), marked.end()), marked.end());
+    std::vector<char> good(marked.size(), 0);
+    pool_.parallelWork(0, marked.size(), 64, [&](size_t i, unsigned w) {
+        const RVA r = marked[i];
+        const auto in = std::upper_bound(parts.begin(), parts.end(), r, [](RVA v, const auto& p) { return v < p.first; });
+        good[i] = in != parts.begin() && r + 16 <= std::prev(in)->second && fits(r, workers_[w]->dis);
     });
-    std::vector<VA> out;
-    for (auto& f : found) out.insert(out.end(), f.begin(), f.end());
+    for (size_t i = 0; i < marked.size(); ++i) if (good[i]) out.push_back(img.rvaToVA(marked[i]));
     return out;
 }
 
-void Analyzer::sortXrefs(std::vector<XrefRec>& x, u32 imageSize, ThreadPool& pool) {
-    constexpr u32 kBuckets = 1024;
-    const u32 width = imageSize / kBuckets + 1;
-    std::vector<size_t> start(kBuckets + 1, 0);
-    for (const auto& e : x) ++start[e.to / width + 1];
-    for (u32 i = 0; i < kBuckets; ++i) start[i + 1] += start[i];
-    std::vector<XrefRec> out(x.size());
-    std::vector<size_t> at(start.begin(), start.end() - 1);
-    for (const auto& e : x) out[at[e.to / width]++] = e;
-    pool.parallelFor(0, kBuckets, [&](size_t i) {
-        std::sort(out.begin() + start[i], out.begin() + start[i + 1], [](const XrefRec& a, const XrefRec& b) {
-            return a.to != b.to ? a.to < b.to : a.from != b.from ? a.from < b.from : a.kind < b.kind;
-        });
-    });
-    out.erase(std::unique(out.begin(), out.end(), [](const XrefRec& a, const XrefRec& b) {
-        return a.to == b.to && a.from == b.from && a.kind == b.kind;
-    }), out.end());
-    out.shrink_to_fit();
-    x.swap(out);
-}
-
-std::vector<VA> Analyzer::pointerSeeds(const std::vector<DataItem>& refs,
-                                       const std::unordered_set<VA>& known) {
+std::vector<VA> Analyzer::pointerSeeds(const Items& items) {
     const Image& img = *prog_.image();
-    std::unordered_set<const Section*> codeSecs;
-    for (const auto& [va, fn] : prog_.functions()) codeSecs.insert(img.sectionForVA(va));
+    std::vector<char> code(img.sections().size(), 0);
+    for (const auto& w : workers_) for (size_t i = 0; i < code.size(); ++i) code[i] |= w->inSection[i];
 
-    disasm::Disassembler dis(img.bitness());
-    std::vector<VA> out;
-    std::unordered_set<VA> tried;
-    auto consider = [&](VA to) {
+    const auto possible = [&](VA to) {
         const Section* s = img.sectionForVA(to);
-        if (!s || !codeSecs.count(s) || known.count(to) || prog_.isCodeByte(to)) return;
-        if (!tried.insert(to).second || !looksLikeCode(to, dis)) return;
-        if (const u32 owner = ownerOf((u32)img.vaToRVA(to))) {
-            const VA fn = img.rvaToVA(owner);
-            auto& more = extra_[fn];
-            if (more.empty()) out.push_back(fn);
-            more.push_back(to);
-        } else out.push_back(to);
+        return s && code[s - img.sections().data()] && !known_.has(to) && !prog_.isCodeByte(to);
+    };
+    std::vector<VA> all;
+    const auto gather = [&](size_t n, size_t step, auto&& each) {
+        std::vector<std::vector<VA>> found((n + step - 1) / step);
+        pool_.parallelWork(0, found.size(), 1, [&](size_t i, unsigned) {
+            for (size_t k = i * step; k < std::min(n, (i + 1) * step); ++k) each(k, found[i]);
+        });
+        for (const auto& f : found) all.insert(all.end(), f.begin(), f.end());
     };
 
-    for (const DataItem& d : refs) if (d.access == kAccAddr) consider(img.rvaToVA(d.rva));
+    for (const auto& round : items)
+        gather(round.second.size(), 1024, [&](size_t i, std::vector<VA>& found) {
+            const Item& it = round.second[i];
+            const DataItem* d = workers_[it.worker]->data.data() + it.data;
+            for (u32 k = 0; k < it.dataCount; ++k)
+                if (d[k].access == kAccAddr) if (const VA to = img.rvaToVA(d[k].rva); possible(to)) found.push_back(to);
+        });
 
     const size_t ptr = img.is64() ? 8 : 4;
-    for (const auto& s : img.sections()) {
-        if (codeSecs.count(&s)) continue;
-        RVA end = std::min<RVA>(s.rva + std::min(s.rawSize, std::max(s.virtualSize, 1u)), img.imageSize());
-        for (RVA r = s.rva; r + ptr <= end; r += ptr) {
+    for (size_t i = 0; i < code.size(); ++i) {
+        if (code[i]) continue;
+        const Section& s = img.sections()[i];
+        const RVA end = std::min<RVA>(s.rva + std::min(s.rawSize, std::max(s.virtualSize, 1u)), img.imageSize());
+        if (end <= s.rva) continue;
+        gather((end - s.rva) / ptr, 1 << 16, [&](size_t k, std::vector<VA>& found) {
+            const RVA r = s.rva + k * ptr;
             u64 v = 0;
             std::memcpy(&v, img.imageData() + r, ptr);
-            if (!v) continue;
-            if (auto to = img.absToVA(r, v, (int)ptr)) consider(*to);
-        }
+            if (!v) return;
+            if (const auto to = img.absToVA(r, v, (int)ptr); to && possible(*to)) found.push_back(*to);
+        });
     }
 
     if (!img.is64())
-        for (const Section* s : codeSecs)
-            for (RVA r = (s->rva + 15) & ~15ull; r + 5 < std::min<RVA>(s->rva + s->rawSize, img.imageSize()); r += 16) {
+        for (size_t i = 0; i < code.size(); ++i) {
+            if (!code[i]) continue;
+            const Section& s = img.sections()[i];
+            for (RVA r = (s.rva + 15) & ~15ull; r + 5 < std::min<RVA>(s.rva + s.rawSize, img.imageSize()); r += 16) {
                 const u8* p = img.imageData() + r;
                 if (p[0] == 0x8B && p[1] == 0xFF) p += 2;
-                if (p[0] == 0x55 && p[1] == 0x8B && p[2] == 0xEC) consider(img.rvaToVA(r));
+                if (p[0] == 0x55 && p[1] == 0x8B && p[2] == 0xEC && possible(img.rvaToVA(r))) all.push_back(img.rvaToVA(r));
             }
+        }
+
+    std::unordered_set<VA> tried;
+    std::erase_if(all, [&](VA to) { return !tried.insert(to).second; });
+    std::vector<char> good(all.size(), 0);
+    pool_.parallelWork(0, all.size(), 64, [&](size_t i, unsigned w) { good[i] = looksLikeCode(all[i], workers_[w]->dis); });
+    std::vector<VA> out;
+    for (size_t i = 0; i < all.size(); ++i) {
+        if (!good[i]) continue;
+        if (const u32 owner = ownerOf((u32)img.vaToRVA(all[i]))) {
+            const VA fn = img.rvaToVA(owner);
+            auto& more = extra_[fn];
+            if (more.empty()) out.push_back(fn);
+            more.push_back(all[i]);
+        } else out.push_back(all[i]);
+    }
     return out;
 }
 
@@ -949,14 +1549,15 @@ void Analyzer::countStackArgs() {
         Function& f = *fns[n];
         disasm::Disassembler dis(prog_.image()->bitness());
         struct State { bool sp = true, bp = false; i64 spAt = 0, bpAt = 0; };
-        std::unordered_map<VA, State> in{{f.entry, State{}}};
-        std::vector<VA> todo{f.entry};
+        std::vector<State> in(f.blocks.size());
+        std::vector<char> queued(f.blocks.size(), 0);
+        std::vector<size_t> todo{f.blockIndex(f.entry)};
+        queued[todo[0]] = 1;
         i64 args = f.stackArgs;
         while (!todo.empty()) {
-            const BasicBlock* b = f.block(todo.back());
+            const BasicBlock* b = &f.blocks[todo.back()];
+            State s = in[todo.back()];
             todo.pop_back();
-            if (!b) continue;
-            State s = in[b->start];
             int pushes = 0;
             for (size_t i = 0; i < b->insnCount; ++i) {
                 const Instruction& raw = f.insns[b->firstInsn + i];
@@ -1013,37 +1614,53 @@ void Analyzer::countStackArgs() {
                     else s.bp = false;
                 }
             }
-            for (VA t : b->succs) if (in.try_emplace(t, s).second) todo.push_back(t);
+            for (VA v : b->succs)
+                if (const size_t t = f.blockIndex(v); !queued[t]) { queued[t] = 1; in[t] = s; todo.push_back(t); }
         }
         f.stackArgs = static_cast<u8>(std::min<i64>(args, 60));
     });
 }
 
-void Analyzer::spreadFacts(const std::vector<Pass>& passes) {
-    std::vector<Function*> fns;
-    std::unordered_map<VA, u32> at;
-    at.reserve(prog_.functions().size() * 2);
-    for (auto& [va, fn] : prog_.functions()) { at.emplace(va, (u32)fns.size()); fns.push_back(&fn); }
+struct Links {
+    struct Link { u32 to, from; u16 mask; bool call; };
 
-    struct Edge { u32 to, from; u16 mask; bool call; };
-    std::vector<Edge> edges;
-    for (const Pass& p : passes) {
-        auto f = at.find(p.from), t = at.find(p.to);
-        if (f != at.end() && t != at.end()) edges.push_back({t->second, f->second, p.mask, false});
+    Links(size_t nodes, const std::vector<std::vector<Link>>& parts) : first(nodes + 1, 0) {
+        size_t n = 0;
+        for (const auto& p : parts) { n += p.size(); for (const Link& l : p) ++first[l.to + 1]; }
+        for (size_t i = 1; i < first.size(); ++i) first[i] += first[i - 1];
+        list.resize(n);
+        std::vector<u32> at(first.begin(), first.end() - 1);
+        for (const auto& p : parts) for (const Link& l : p) list[at[l.to]++] = l;
     }
-    const u32 kAll = abiOf(*prog_.image()).scratch;
-    for (u32 i = 0; i < fns.size(); ++i) {
-        if (fns[i]->hasUnresolvedIndirect) { fns[i]->clobbers = kAll; continue; }
-        for (VA c : fns[i]->callees) {
-            auto t = at.find(c);
-            if (t == at.end()) fns[i]->clobbers = kAll;
-            else edges.push_back({t->second, i, 0, true});
+    std::span<const Link> to(u32 node) const { return {list.data() + first[node], first[node + 1] - first[node]}; }
+
+    std::vector<u32> first;
+    RawVector<Link>  list;
+};
+
+void Analyzer::spreadFacts() {
+    FunctionMap& fns = prog_.functions();
+    struct Facts { u16 args, pass; u32 clobbers; };
+    std::vector<Facts> facts(fns.size());
+    std::vector<std::vector<Links::Link>> parts(workers_.size() * 2);
+    const u32 kAll = workers_[0]->abi.scratch;
+    pool_.parallelWork(0, fns.size(), 1024, [&](size_t i, unsigned w) {
+        const Function& f = fns.at(i);
+        facts[i] = {f.argMask, f.argPass, f.hasUnresolvedIndirect ? kAll : f.clobbers};
+        if (f.hasUnresolvedIndirect) return;
+        for (VA c : f.callees) {
+            const size_t t = fns.indexOf(c);
+            if (t == FunctionMap::kNone) facts[i].clobbers = kAll;
+            else parts[w].push_back({(u32)t, (u32)i, 0, true});
         }
-    }
-    std::sort(edges.begin(), edges.end(), [](const Edge& a, const Edge& b) { return a.to < b.to; });
-    std::vector<u32> first(fns.size() + 1, 0);
-    for (const Edge& e : edges) ++first[e.to + 1];
-    for (size_t i = 1; i < first.size(); ++i) first[i] += first[i - 1];
+    });
+    pool_.parallelWork(0, workers_.size(), 1, [&](size_t i, unsigned) {
+        for (const Pass& p : workers_[i]->passes) {
+            const size_t f = fns.indexOf(p.from), t = fns.indexOf(p.to);
+            if (f != FunctionMap::kNone && t != FunctionMap::kNone) parts[workers_.size() + i].push_back({(u32)t, (u32)f, p.mask, false});
+        }
+    });
+    const Links links(fns.size(), parts);
 
     std::vector<u32> todo(fns.size());
     std::vector<char> queued(fns.size(), 1);
@@ -1052,85 +1669,110 @@ void Analyzer::spreadFacts(const std::vector<Pass>& passes) {
         const u32 t = todo.back();
         todo.pop_back();
         queued[t] = 0;
-        const Function& to = *fns[t];
-        for (u32 k = first[t]; k < first[t + 1]; ++k) {
-            const Edge& e = edges[k];
-            Function& f = *fns[e.from];
-            const u16 args = f.argMask | (to.argMask & e.mask), pass = f.argPass | (to.argPass & e.mask);
+        for (const Links::Link& e : links.to(t)) {
+            const Facts to = facts[t];
+            Facts& f = facts[e.from];
+            const u16 args = f.args | (to.args & e.mask), pass = f.pass | (to.pass & e.mask);
             const u32 clob = e.call ? f.clobbers | to.clobbers : f.clobbers;
-            if (args == f.argMask && pass == f.argPass && clob == f.clobbers) continue;
-            f.argMask = args;
-            f.argPass = pass;
-            f.clobbers = clob;
+            if (args == f.args && pass == f.pass && clob == f.clobbers) continue;
+            f = {args, pass, clob};
             if (!queued[e.from]) { queued[e.from] = 1; todo.push_back(e.from); }
         }
     }
+    pool_.parallelFor(0, fns.size(), [&](size_t i) {
+        Function& f = fns.at(i);
+        f.argMask = facts[i].args;
+        f.argPass = facts[i].pass;
+        f.clobbers = facts[i].clobbers;
+    });
 }
 
 void Analyzer::findNoReturn() {
-    Image* img = prog_.image();
+    const Image& img = *prog_.image();
+    FunctionMap& fns = prog_.functions();
     std::unordered_set<VA> deadSlots;
-    for (const auto& s : img->imports()) if (prog_.neverReturns(s.iatVA)) deadSlots.insert(s.iatVA);
+    for (const auto& s : img.imports()) if (prog_.neverReturns(s.iatVA)) deadSlots.insert(s.iatVA);
 
-    std::vector<Function*> open;
-    for (auto& [va, fn] : prog_.functions()) { fn.noreturn = true; open.push_back(&fn); }
+    std::vector<char> quiet(fns.size(), 1);
+    struct Wait { u32 on, who; };
+    std::vector<std::vector<Wait>> waits(workers_.size());
+    struct Walk { std::vector<char> seen; std::vector<u32> todo; };
+    std::vector<Walk> walks(workers_.size());
 
-    disasm::Disassembler dis(img->bitness());
-    auto slotOf = [&](const Instruction& in) -> VA {
+    const auto slotOf = [&](const Instruction& in, const Disassembler& dis) -> VA {
+        if (img.is64() && in.bytes[0] == 0xFF && !(in.bytes[1] >> 6 == 0 && ((in.bytes[1] & 7) == 4 || (in.bytes[1] & 7) == 5))) return 0;
         ZydisDecodedInstruction d;
         ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
         if (!dis.reDecode(in, d, ops) || ops[0].type != ZYDIS_OPERAND_TYPE_MEMORY) return 0;
-        auto t = memTarget(*img, in.address, d, ops[0]);
+        const auto t = memTarget(img, in.address, d, ops[0]);
         return t ? *t : 0;
     };
-    auto leavesForGood = [&](const Instruction& in) {
-        if (in.hasTarget) {
-            const Function* f = prog_.function(in.target);
-            return f && f->noreturn;
-        }
-        const VA slot = slotOf(in);
-        return deadSlots.count(slot) || (img->format() == Format::MachO && slot && prog_.namedNoReturn(slot));
-    };
-    auto returns = [&](const Function& fn) {
-        std::vector<char> seen(fn.blocks.size(), 0);
-        std::vector<size_t> todo{fn.blockAt.at(fn.entry)};
+    const auto returns = [&](u32 who, unsigned w) {
+        const Function& fn = fns.at(who);
+        auto& [seen, todo] = walks[w];
+        const auto stuck = [&](VA target) {
+            const size_t f = fns.indexOf(target);
+            if (f == FunctionMap::kNone || !quiet[f]) return false;
+            waits[w].push_back({(u32)f, who});
+            return true;
+        };
+        const auto leavesForGood = [&](const Instruction& in) {
+            if (in.hasTarget) return stuck(in.target);
+            const VA slot = slotOf(in, workers_[w]->dis);
+            return deadSlots.count(slot) || (img.format() == Format::MachO && slot && prog_.namedNoReturn(slot));
+        };
+        seen.assign(fn.blocks.size(), 0);
+        todo.assign(1, (u32)fn.blockIndex(fn.entry));
         seen[todo[0]] = 1;
+        if (prog_.guardsOf(fn))
+            for (u32 i = 0; i < fn.blocks.size(); ++i) if (fn.blocks[i].preds.empty() && !seen[i]) { seen[i] = 1; todo.push_back(i); }
         while (!todo.empty()) {
             const BasicBlock& b = fn.blocks[todo.back()];
             todo.pop_back();
             bool dead = false;
-            for (size_t k = b.firstInsn; k < b.firstInsn + b.insnCount && !dead; ++k)
+            for (u32 k = b.firstInsn; k < b.firstInsn + b.insnCount && !dead; ++k)
                 if (fn.insns[k].isCall() && leavesForGood(fn.insns[k])) dead = true;
             if (dead) continue;
             const Instruction& last = fn.insns[b.firstInsn + b.insnCount - 1];
             if (last.isReturn()) return true;
             if (last.isUncondJump() && b.succs.empty() && !leavesForGood(last)) return true;
-            if (last.isCondJump() && last.hasTarget && !fn.blockAt.count(last.target)) {
-                const Function* f = prog_.function(last.target);
-                if (!f || !f->noreturn) return true;
-            }
-            for (VA s : b.succs) {
-                size_t i = fn.blockAt.at(s);
-                if (!seen[i]) { seen[i] = 1; todo.push_back(i); }
-            }
+            if (last.isCondJump() && last.hasTarget && !last.neverJumps() && !fn.block(last.target) && !stuck(last.target)) return true;
+            for (VA s : b.succs)
+                if (const u32 i = (u32)fn.blockIndex(s); !seen[i]) { seen[i] = 1; todo.push_back(i); }
         }
         return false;
     };
 
-    for (int round = 0; round < 200 && !open.empty(); ++round) {
-        std::vector<char> ret(open.size(), 0);
-        pool_.parallelFor(0, open.size(), [&](size_t i) { ret[i] = returns(*open[i]); });
-        std::vector<Function*> rest;
-        for (size_t i = 0; i < open.size(); ++i) {
-            if (ret[i]) open[i]->noreturn = false;
-            else rest.push_back(open[i]);
+    std::vector<u32> todo(fns.size()), waiting(fns.size(), 0);
+    for (u32 i = 0; i < todo.size(); ++i) todo[i] = i;
+    std::vector<std::pair<u32, u32>> chain(1);
+    std::vector<char> queued(fns.size(), 0), back;
+    while (!todo.empty()) {
+        back.assign(todo.size(), 0);
+        pool_.parallelWork(0, todo.size(), 64, [&](size_t i, unsigned w) {
+            const size_t from = waits[w].size();
+            back[i] = returns(todo[i], w);
+            if (back[i]) waits[w].resize(from);
+        });
+        for (auto& list : waits) {
+            for (const Wait& x : list) { chain.push_back({x.who, waiting[x.on]}); waiting[x.on] = (u32)chain.size() - 1; }
+            list.clear();
         }
-        if (rest.size() == open.size()) break;
-        open.swap(rest);
+        for (size_t i = 0; i < todo.size(); ++i) if (back[i]) quiet[todo[i]] = 0;
+        std::vector<u32> next;
+        for (size_t i = 0; i < todo.size(); ++i) {
+            if (!back[i]) continue;
+            for (u32 at = waiting[todo[i]]; at; at = chain[at].second)
+                if (const u32 who = chain[at].first; quiet[who] && !queued[who]) { queued[who] = 1; next.push_back(who); }
+        }
+        for (u32 who : next) queued[who] = 0;
+        todo.swap(next);
     }
+    pool_.parallelFor(0, fns.size(), [&](size_t i) { fns.at(i).noreturn = quiet[i] != 0; });
 }
 
-static bool leavesNothing(const std::vector<RaxWay>& ways, const std::function<bool(const RaxWay&)>& empty) {
+template <class F>
+static bool leavesNothing(std::span<const RaxWay> ways, F&& empty) {
     bool nothing = false, used = false, read = false, tested = false, strong = false, untested = false;
     for (const RaxWay& w : ways) {
         if (empty(w)) { nothing = true; continue; }
@@ -1145,132 +1787,188 @@ static bool leavesNothing(const std::vector<RaxWay>& ways, const std::function<b
     return (nothing && (used || !strong)) || (tested && !strong && !read);
 }
 
-void Analyzer::findEmptyReturns(const std::unordered_map<VA, std::vector<RaxWay>>& ways, std::vector<VA>& used) {
-    std::sort(used.begin(), used.end());
-    used.erase(std::unique(used.begin(), used.end()), used.end());
-    for (size_t i = 0, n = used.size(); i < n; ++i)
-        if (const Function* f = prog_.function(used[i]); f && f->thunk && f->insns[0].hasTarget) used.push_back(f->insns[0].target);
-    std::sort(used.begin(), used.end());
+void Analyzer::findEmptyReturns(const Items& items) {
+    FunctionMap& fns = prog_.functions();
+    std::vector<char> used(fns.size(), 0);
+    for (const auto& w : workers_)
+        for (VA va : w->used) if (const size_t i = fns.indexOf(va); i != FunctionMap::kNone) used[i] = 1;
+    std::vector<size_t> behind;
+    for (size_t i = 0; i < fns.size(); ++i)
+        if (used[i] && fns.at(i).thunk && fns.at(i).insns[0].hasTarget)
+            if (const size_t t = fns.indexOf(fns.at(i).insns[0].target); t != FunctionMap::kNone) behind.push_back(t);
+    for (size_t t : behind) used[t] = 1;
 
-    std::vector<std::pair<VA, VA>> by;
-    std::vector<VA> todo;
-    for (const auto& [va, w] : ways) {
-        todo.push_back(va);
-        for (const RaxWay& x : w) if (x.callee) by.push_back({x.callee, va});
-    }
-    std::sort(by.begin(), by.end());
-    std::sort(todo.begin(), todo.end());
+    std::vector<std::span<const RaxWay>> ways(fns.size());
+    std::vector<char> given(fns.size(), 0);
+    for (const auto& [entries, list] : items)
+        for (size_t i = 0; i < list.size(); ++i) {
+            if (entries[i].second.insns.empty()) continue;
+            const size_t f = fns.indexOf(entries[i].first);
+            if (!std::exchange(given[f], 1)) ways[f] = {workers_[list[i].worker]->ways.data() + list[i].ways, list[i].waysCount};
+        }
+
+    std::vector<char> bare(fns.size(), 0);
     const auto empty = [&](const RaxWay& w) {
         if (w.how & RaxWay::kNothing) return true;
         if (!w.callee) return false;
-        const Function* t = prog_.function(w.callee);
-        if (!t) return prog_.importReturn(w.callee) != 0;
-        return t->bareRax && (t->clobbers & 1 || !(w.how & RaxWay::kBehind));
+        const size_t t = fns.indexOf(w.callee);
+        if (t == FunctionMap::kNone) return prog_.importReturn(w.callee) != 0;
+        return bare[t] && (fns.at(t).clobbers & 1 || !(w.how & RaxWay::kBehind));
     };
+    const auto isBare = [&](size_t i) {
+        const Function& f = fns.at(i);
+        return f.slot ? prog_.importReturn(f.slot) != 0 : !ways[i].empty() && std::all_of(ways[i].begin(), ways[i].end(), empty);
+    };
+    std::vector<std::vector<Links::Link>> parts(workers_.size());
+    std::vector<char> first(fns.size(), 0);
+    pool_.parallelWork(0, fns.size(), 1024, [&](size_t i, unsigned w) {
+        first[i] = isBare(i);
+        for (const RaxWay& x : ways[i])
+            if (const size_t t = x.callee ? fns.indexOf(x.callee) : FunctionMap::kNone; t != FunctionMap::kNone) parts[w].push_back({(u32)t, (u32)i, 0, false});
+    });
+    const Links links(fns.size(), parts);
+    std::vector<u32> todo;
+    for (u32 i = 0; i < first.size(); ++i) if (first[i]) { bare[i] = 1; todo.push_back(i); }
     while (!todo.empty()) {
-        const VA va = todo.back();
+        const u32 t = todo.back();
         todo.pop_back();
-        Function* f = prog_.function(va);
-        if (!f || f->bareRax) continue;
-        const auto& w = ways.at(va);
-        const bool bare = f->slot ? prog_.importReturn(f->slot) != 0 :
-            !w.empty() && std::all_of(w.begin(), w.end(), empty);
-        const bool wanted = std::binary_search(used.begin(), used.end(), va);
-        f->emptyRax = bare || (!f->slot && !wanted && leavesNothing(w, empty));
-        if (!bare) continue;
-        f->bareRax = true;
-        for (auto it = std::lower_bound(by.begin(), by.end(), std::make_pair(va, VA(0))); it != by.end() && it->first == va; ++it) todo.push_back(it->second);
+        for (const Links::Link& l : links.to(t)) if (!bare[l.from] && isBare(l.from)) { bare[l.from] = 1; todo.push_back(l.from); }
     }
+    pool_.parallelFor(0, fns.size(), [&](size_t i) {
+        Function& f = fns.at(i);
+        f.bareRax = bare[i] != 0;
+        f.emptyRax = f.bareRax || (!f.slot && !used[i] && leavesNothing(ways[i], empty));
+    });
+}
+
+template <class T, class Less, class Same>
+static RawVector<T> collect(const std::vector<std::vector<T>*>& parts, u32 T::* key, u64 span, ThreadPool& pool, Less&& less, Same&& same) {
+    constexpr size_t kBuckets = 2048;
+    const u32 width = static_cast<u32>(span / kBuckets + 1);
+    std::vector<std::vector<size_t>> at(parts.size());
+    pool.parallelWork(0, parts.size(), 1, [&](size_t p, unsigned) {
+        at[p].assign(kBuckets, 0);
+        for (const T& x : *parts[p]) ++at[p][x.*key / width];
+    });
+    std::vector<size_t> start(kBuckets + 1, 0);
+    size_t n = 0;
+    for (size_t b = 0; b < kBuckets; ++b) {
+        start[b] = n;
+        for (auto& a : at) n += std::exchange(a[b], n);
+    }
+    start[kBuckets] = n;
+    RawVector<T> all(n);
+    pool.parallelWork(0, parts.size(), 1, [&](size_t p, unsigned) { for (const T& x : *parts[p]) all[at[p][x.*key / width]++] = x; });
+    std::vector<size_t> kept(kBuckets + 1, 0);
+    pool.parallelWork(0, kBuckets, 8, [&](size_t b, unsigned) {
+        T* from = all.data() + start[b];
+        T* to = all.data() + start[b + 1];
+        std::sort(from, to, less);
+        T* w = from;
+        for (T* x = from; x != to; ++x) if (w == from || !same(w[-1], *x)) *w++ = *x;
+        kept[b + 1] = static_cast<size_t>(w - from);
+    });
+    for (size_t b = 0; b < kBuckets; ++b) kept[b + 1] += kept[b];
+    RawVector<T> out(kept[kBuckets]);
+    pool.parallelWork(0, kBuckets, 8, [&](size_t b, unsigned) { std::copy_n(all.data() + start[b], kept[b + 1] - kept[b], out.data() + kept[b]); });
+    return out;
+}
+
+void Analyzer::keepRefs() {
+    const u64 size = prog_.image()->imageSize();
+    std::vector<std::vector<XrefRec>*> xrefs;
+    std::vector<std::vector<DataItem>*> data;
+    for (auto& w : workers_) { xrefs.push_back(&w->xrefs); data.push_back(&w->data); }
+    prog_.setXrefs(collect(xrefs, &XrefRec::to, size, pool_, [](const XrefRec& a, const XrefRec& b) {
+        return a.to != b.to ? a.to < b.to : a.from != b.from ? a.from < b.from : a.kind < b.kind;
+    }, [](XrefRec& a, const XrefRec& b) { return a.to == b.to && a.from == b.from && a.kind == b.kind; }));
+    prog_.setDataItems(collect(data, &DataItem::rva, size, pool_, [](const DataItem& a, const DataItem& b) { return a.rva < b.rva; },
+        [](DataItem& a, const DataItem& b) { if (a.rva != b.rva) return false; a.access |= b.access; return true; }));
 }
 
 AnalyzerStats Analyzer::run() {
     using clock = std::chrono::steady_clock;
-    auto t0 = clock::now();
+    const auto t0 = clock::now();
+    const Image& img = *prog_.image();
 
     AnalyzerStats stats;
     stats.threads = pool_.size();
 
-    std::vector<VA> seeds = collectSeeds();
-    std::unordered_set<VA> known(seeds.begin(), seeds.end());
-    std::vector<VA> worklist = seeds;
+    prog_.setRtti(findRtti(img, pool_));
+    stats.classes = prog_.rtti().classes;
+    if (stats.classes) VELOCITY_DISM_INFO("%zu classes and %zu vftables from RTTI", stats.classes, prog_.rtti().tables);
 
-    VELOCITY_DISM_INFO("seeded %zu functions, analyzing on %u threads", seeds.size(),
-              stats.threads);
+    std::vector<std::pair<u64, u64>> spans;
+    for (const Section& s : img.sections()) spans.push_back({s.rva, s.rva + (u64)(s.virtualSize ? s.virtualSize : s.rawSize)});
+    std::sort(spans.begin(), spans.end());
+    for (size_t i = 1; i < spans.size(); ++i) apart_ = apart_ && spans[i - 1].second <= spans[i].first;
+    reach_ = img.imageSize();
+    known_.reset(img.imageBase(), reach_);
+    touched_.assign(reach_ / 64 + 1, 0);
 
-    std::vector<DataItem> data;
-    std::vector<XrefRec> xrefs;
-    std::vector<Pass> passes;
-    std::unordered_map<VA, std::vector<RaxWay>> ways;
-    std::vector<VA> used;
-    prog_.buildCodeMap();
+    std::vector<VA> batch = collectSeeds();
+    guardRanges();
+    for (VA va : batch) known_.add(va);
+    VELOCITY_DISM_INFO("seeded %zu functions, analyzing on %u threads", batch.size(), stats.threads);
 
-    bool pointersDone = false;
+    prog_.addArenas(pool_.size());
+    for (unsigned i = 0; i < pool_.size(); ++i)
+        workers_.push_back(std::make_unique<Worker>(img.bitness(), abiOf(img), prog_.arena(i), img.sections().size(), i));
+    prog_.clearCodeMap();
+
+    Items items;
+    bool pointersDone = false, gapsDone = false;
     size_t gapFound = ~size_t(0);
-    while (!worklist.empty()) {
+    const auto know = [&](const std::vector<VA>& more) { for (VA va : more) known_.add(va); };
+    while (!batch.empty()) {
         ++stats.rounds;
-        std::vector<VA> batch;
-        batch.swap(worklist);
-
-        std::vector<FnResult> results(batch.size());
-        pool_.parallelFor(0, batch.size(), [&](size_t i) {
-            results[i] = analyzeOne(batch[i], known);
+        FunctionMap::Entry* made = prog_.functions().grow(batch.size(), pool_);
+        std::vector<Item> list(batch.size());
+        pool_.parallelWork(0, batch.size(), std::clamp<size_t>(batch.size() / (stats.threads * 32), 1, 128), [&](size_t i, unsigned w) {
+            made[i].first = made[i].second.entry = batch[i];
+            list[i] = analyzeOne(made[i].second, *workers_[w]);
         });
+        batch.clear();
+        for (const Item& it : list)
+            for (u32 k = 0; k < it.freshCount; ++k)
+                if (const VA c = workers_[it.worker]->fresh[it.fresh + k]; known_.add(c)) batch.push_back(c);
+        items.emplace_back(made, std::move(list));
 
-        for (auto& r : results) {
-            if (!r.ok || r.fn.insns.empty()) continue;
-            VA e = r.fn.entry;
-            xrefs.insert(xrefs.end(), r.xrefs.begin(), r.xrefs.end());
-            data.insert(data.end(), r.data.begin(), r.data.end());
-            for (const auto& [to, mask] : r.passes) passes.push_back({e, to, mask});
-            ways.emplace(e, std::move(r.ways));
-            used.insert(used.end(), r.used.begin(), r.used.end());
-            Function& kept = prog_.functions()[e] = std::move(r.fn);
-            prog_.markCode(kept);
-        }
-
-        for (auto& r : results) {
-            for (VA c : r.calls) {
-                if (c == 0 || known.count(c)) continue;
-                if (!prog_.image()->isExecutableVA(c)) continue;
-                known.insert(c);
-                worklist.push_back(c);
-            }
-        }
-
-        if (worklist.empty() && !pointersDone) {
+        if (batch.empty() && !pointersDone) {
             pointersDone = true;
-            worklist = pointerSeeds(data, known);
-            known.insert(worklist.begin(), worklist.end());
-            VELOCITY_DISM_INFO("%zu more functions found through pointers", worklist.size());
+            batch = pointerSeeds(items);
+            know(batch);
+            VELOCITY_DISM_INFO("%zu more functions found through pointers", batch.size());
         }
-        if (worklist.empty() && pointersDone && gapFound >= 10) {
-            worklist = gapSeeds(data, known);
-            known.insert(worklist.begin(), worklist.end());
-            gapFound = worklist.size();
-            VELOCITY_DISM_INFO("%zu more functions found between others", worklist.size());
+        if (batch.empty() && pointersDone && gapFound >= 10) {
+            batch = gapSeeds(!std::exchange(gapsDone, true));
+            know(batch);
+            gapFound = batch.size();
+            VELOCITY_DISM_INFO("%zu more functions found between others", batch.size());
         }
     }
 
-    prog_.setDataItems(std::move(data));
-    sortXrefs(xrefs, static_cast<u32>(prog_.image()->imageSize()), pool_);
-    prog_.setXrefs(std::move(xrefs));
-
-    spreadFacts(passes);
+    FunctionMap& fns = prog_.functions();
+    fns.settle();
+    settleGuards();
+    keepRefs();
+    spreadFacts();
     findNoReturn();
-    findEmptyReturns(ways, used);
-    if (!prog_.image()->is64()) countStackArgs();
+    findEmptyReturns(items);
+    if (!img.is64()) countStackArgs();
 
-    std::vector<Function*> all;
-    for (auto& [va, fn] : prog_.functions()) if (fn.name.empty()) all.push_back(&fn);
-    pool_.parallelFor(0, all.size(), [&](size_t i) {
-        const VA va = all[i]->entry;
-        all[i]->name = prog_.image()->symbolForVA(va) ? prog_.fullName(va) : prog_.defaultName(va);
+    std::atomic<size_t> instructions{0}, blocks{0};
+    pool_.parallelWork(0, fns.size(), 1024, [&](size_t i, unsigned) {
+        Function& fn = fns.at(i);
+        if (fn.name.empty()) fn.name = img.symbolForVA(fn.entry) ? prog_.fullName(fn.entry) : prog_.defaultName(fn.entry);
+        instructions.fetch_add(fn.insns.size(), std::memory_order_relaxed);
+        blocks.fetch_add(fn.blocks.size(), std::memory_order_relaxed);
     });
-    for (auto& [va, fn] : prog_.functions()) {
-        stats.instructions += fn.insns.size();
-        stats.basicBlocks  += fn.blocks.size();
-    }
-    stats.functions = prog_.functionCount();
+    stats.functions = fns.size();
+    stats.instructions = instructions;
+    stats.basicBlocks = blocks;
+    pool_.parallelWork(0, workers_.size(), 1, [&](size_t i, unsigned) { workers_[i].reset(); });
+    workers_.clear();
 
     stats.seconds = std::chrono::duration<double>(clock::now() - t0).count();
     return stats;

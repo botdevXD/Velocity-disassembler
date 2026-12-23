@@ -2,45 +2,68 @@
 #include <algorithm>
 #include <atomic>
 #include <cstring>
-#include <fstream>
+#include <windows.h>
 
 namespace velocity_dism {
 
 static constexpr size_t kMaxFileSize = 1024u * 1024 * 1024;
 
-std::vector<u8> readFile(const std::string& path, std::string& err) {
-    std::ifstream f(path, std::ios::binary | std::ios::ate);
-    if (!f) { err = "cannot open file: " + path; return {}; }
-    std::streamsize sz = f.tellg();
-    if (sz <= 0) { err = "empty or unreadable file"; return {}; }
-    if (static_cast<size_t>(sz) > kMaxFileSize) {
-        err = "file too large (max 1 GB)";
-        return {};
-    }
-    f.seekg(0, std::ios::beg);
-    std::vector<u8> buf(static_cast<size_t>(sz));
-    if (!f.read(reinterpret_cast<char*>(buf.data()), sz)) {
-        err = "read error";
-        return {};
-    }
+namespace {
+
+struct Handle {
+    HANDLE h;
+    explicit Handle(HANDLE handle) : h(handle == INVALID_HANDLE_VALUE ? nullptr : handle) {}
+    ~Handle() { if (h) CloseHandle(h); }
+    Handle(const Handle&) = delete;
+    Handle& operator=(const Handle&) = delete;
+};
+
+}
+
+FileBytes readFile(const std::string& path, std::string& err, ThreadPool* pool) {
+    const Handle file(CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr));
+    if (!file.h) { err = "cannot open file: " + path; return {}; }
+    LARGE_INTEGER size;
+    if (!GetFileSizeEx(file.h, &size) || size.QuadPart <= 0) { err = "empty or unreadable file"; return {}; }
+    if (static_cast<u64>(size.QuadPart) > kMaxFileSize) { err = "file too large (max 1 GB)"; return {}; }
+
+    constexpr size_t kPiece = 4u << 20;
+    FileBytes buf(static_cast<size_t>(size.QuadPart));
+    std::atomic<bool> ok{true};
+    const auto piece = [&](size_t i, unsigned) {
+        const u64 at = static_cast<u64>(i) * kPiece;
+        const DWORD want = static_cast<DWORD>(std::min<u64>(kPiece, buf.size() - at));
+        const Handle event(CreateEventA(nullptr, TRUE, FALSE, nullptr));
+        OVERLAPPED ov{};
+        ov.Offset = static_cast<DWORD>(at);
+        ov.OffsetHigh = static_cast<DWORD>(at >> 32);
+        ov.hEvent = event.h;
+        DWORD got = 0;
+        const bool began = event.h && (ReadFile(file.h, buf.data() + at, want, nullptr, &ov) || GetLastError() == ERROR_IO_PENDING);
+        if (!began || !GetOverlappedResult(file.h, &ov, &got, TRUE) || got != want) ok = false;
+    };
+    const size_t pieces = (buf.size() + kPiece - 1) / kPiece;
+    if (pool) pool->parallelWork(0, pieces, 1, piece);
+    else for (size_t i = 0; i < pieces; ++i) piece(i, 0);
+    if (!ok) { err = "read error"; return {}; }
     return buf;
 }
 
 std::unique_ptr<Image> Image::load(const std::string& path, std::string& err) {
-    std::vector<u8> raw = readFile(path, err);
-    return raw.empty() ? nullptr : fromBytes(std::move(raw), path, err);
+    const FileBytes raw = readFile(path, err);
+    return raw.empty() ? nullptr : fromBytes(raw, path, err);
 }
 
-std::unique_ptr<Image> Image::fromBytes(std::vector<u8> raw, const std::string& path, std::string& err) {
+std::unique_ptr<Image> Image::fromBytes(std::span<const u8> raw, const std::string& path, std::string& err, ThreadPool* pool) {
     if (raw.size() > kMaxFileSize) { err = "file too large (max 1 GB)"; return nullptr; }
     auto img = std::unique_ptr<Image>(new Image());
     img->path_ = path;
-    img->raw_ = std::move(raw);
+    img->raw_ = raw;
     const u8* p = img->raw_.data();
     const u32 magic = img->raw_.size() < 4 ? 0 : p[0] | p[1] << 8 | p[2] << 16 | (u32)p[3] << 24;
     const bool mach = magic == 0xFEEDFACF || magic == 0xFEEDFACE || magic == 0xCFFAEDFE || magic == 0xCEFAEDFE ||
                       magic == 0xBEBAFECA || magic == 0xBFBAFECA;
-    if (mach ? !img->parseMachO(err) : !img->parse(err)) return nullptr;
+    if (mach ? !img->parseMachO(err) : !img->parse(err, pool)) return nullptr;
     img->raw_ = {};
     return img;
 }
@@ -176,7 +199,7 @@ void Image::addSymbols(const std::vector<std::pair<u32, std::string>>& add, bool
     for (u32 i = 0; i < add.size(); ++i)
         if (add[i].first < mapped_.size() && !add[i].second.empty()) { order.push_back({add[i].first, i}); bytes += add[i].second.size() + 1; }
     if (order.empty()) return;
-    std::sort(order.begin(), order.end());
+    if (!std::is_sorted(order.begin(), order.end())) std::sort(order.begin(), order.end());
     pool_.reserve(bytes);
     std::vector<Sym> out;
     out.reserve(syms_.size() + order.size());

@@ -4,6 +4,7 @@
 #include "core/Demangle.h"
 #include "core/Names.h"
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -133,6 +134,11 @@ std::vector<Xref> Program::xrefsTo(VA va) const {
             std::memcpy(&v, mem + r, 4);
             if (v == rva) data(r);
         }
+    for (const RttiField& f : rtti_.fields) {
+        u32 v = 0;
+        if (f.ref) std::memcpy(&v, mem + f.rva, 4);
+        if (f.ref && v == rva) data(f.rva);
+    }
     std::vector<u32> unwind;
     forEachRuntimeFunction(*image_, [&](u32 at, const u32* e, const UnwindRefs& u) {
         if (e[0] == rva || e[1] == rva) data(at);
@@ -180,17 +186,25 @@ std::string escapeC(const std::string& s) {
     return out;
 }
 
-void Program::setDataItems(std::vector<DataItem> items) {
-    std::sort(items.begin(), items.end(),
-              [](const DataItem& a, const DataItem& b) { return a.rva < b.rva; });
-    size_t w = 0;
-    for (size_t i = 0; i < items.size(); ++i) {
-        if (w && items[w - 1].rva == items[i].rva) items[w - 1].access |= items[i].access;
-        else items[w++] = items[i];
-    }
-    items.resize(w);
-    items.shrink_to_fit();
-    data_ = std::move(items);
+void Program::setGuards(std::vector<Guarded> guards) {
+    guards_ = std::move(guards);
+    std::stable_sort(guards_.begin(), guards_.end(), [](const Guarded& a, const Guarded& b) { return a.fn < b.fn; });
+}
+
+const Guarded* Program::guardsOf(const Function& fn) const {
+    const u32 rva = static_cast<u32>(image_->vaToRVA(fn.entry));
+    const auto it = std::lower_bound(guards_.begin(), guards_.end(), rva, [](const Guarded& g, u32 r) { return g.fn < r; });
+    return it != guards_.end() && it->fn == rva && rva ? &*it : nullptr;
+}
+
+void Program::setRtti(Rtti rtti) {
+    rtti_ = std::move(rtti);
+    image_->addSymbols(rtti_.names, false);
+}
+
+const RttiField* Program::rttiAt(u32 rva) const {
+    const auto it = std::lower_bound(rtti_.fields.begin(), rtti_.fields.end(), rva, [](const RttiField& f, u32 r) { return f.rva < r; });
+    return it != rtti_.fields.end() && it->rva == rva ? &*it : nullptr;
 }
 
 u8 Program::accessAt(VA va) const {
@@ -213,16 +227,12 @@ int Program::dataWidth(VA va) const {
     return a & kAcc8 ? 8 : a & kAcc4 ? 4 : a & kAcc2 ? 2 : a & kAcc1 ? 1 : a & kAcc16 ? 16 : 0;
 }
 
-void Program::buildCodeMap() {
-    codeMap_.assign(image_->imageSize() / 64 + 1, 0);
-    for (const auto& [va, fn] : funcs_) markCode(fn);
-}
-
-void Program::markCode(const Function& fn) {
-    for (const auto& in : fn.insns) {
-        RVA r = image_->vaToRVA(in.address);
-        for (u32 i = 0; i < in.length && r + i < image_->imageSize(); ++i)
-            codeMap_[(r + i) >> 6] |= 1ull << ((r + i) & 63);
+void Program::markCode(u32 from, u32 to) {
+    to = static_cast<u32>(std::min<u64>(to, image_->imageSize()));
+    while (from < to) {
+        const u32 n = std::min(64 - (from & 63), to - from);
+        std::atomic_ref<u64>(codeMap_[from >> 6]).fetch_or((n == 64 ? ~0ull : (1ull << n) - 1) << (from & 63), std::memory_order_relaxed);
+        from += n;
     }
 }
 
@@ -264,6 +274,8 @@ std::string Program::refName(VA va, int loadWidth, bool full) const {
         }
     if (hasName(va) || image_->symbolForVA(va) || funcs_.count(va) || isCodeByte(va))
         return full ? fullName(va) : nameForVA(va);
+    if (image_->vaInImage(va))
+        if (const RttiField* f = rttiAt((u32)image_->vaToRVA(va)); f && f->start && f->size == 4) return hexName("stru", va);
     if (!loadWidth) {
         u8 a = accessAt(va);
         if ((a == 0 || (a & kAccAddr)) && stringAt(va)) return hexName("str", va);
@@ -438,45 +450,36 @@ void Program::setNames(const std::map<RVA, std::string>& names) {
         if (rva < image_->imageSize() && validName(name) && !byName_.count(name)) setName(rva, name);
 }
 
-void Program::rebase(VA newBase) {
-    VA oldBase = image_->imageBase();
-    i64 delta = static_cast<i64>(newBase) - static_cast<i64>(oldBase);
+void Program::rebase(VA newBase, ThreadPool* pool) {
+    const u64 delta = newBase - image_->imageBase();
     if (delta == 0) return;
-
     image_->setImageBase(newBase);
 
-    std::map<VA, Function> newFuncs;
-    for (auto& [va, fn] : funcs_) {
-        fn.entry = static_cast<VA>(fn.entry + delta);
-        fn.end   = static_cast<VA>(fn.end + delta);
-        if (fn.name.rfind("sub_", 0) == 0 && !hasName(fn.entry)) {
-            char buf[32];
-            std::snprintf(buf, sizeof(buf), "sub_%llX", (unsigned long long)fn.entry);
-            fn.name = buf;
-        }
+    const auto move = [&](size_t i, unsigned) {
+        Function& fn = funcs_.at(i);
+        fn.entry += delta;
+        fn.end   += delta;
+        if (fn.name.rfind("sub_", 0) == 0 && !hasName(fn.entry)) fn.name = hexName("sub", fn.entry);
         for (auto& insn : fn.insns) {
-            insn.address = static_cast<VA>(insn.address + delta);
-            if (insn.hasTarget)
-                insn.target = static_cast<VA>(insn.target + delta);
+            insn.address += delta;
+            if (insn.hasTarget) insn.target += delta;
         }
         for (auto& b : fn.blocks) {
-            b.start = static_cast<VA>(b.start + delta);
-            b.end   = static_cast<VA>(b.end + delta);
-            for (auto& s : b.succs) s = static_cast<VA>(s + delta);
-            for (auto& p : b.preds) p = static_cast<VA>(p + delta);
+            b.start += delta;
+            b.end   += delta;
+            for (auto& s : b.succs) s += delta;
+            for (auto& p : b.preds) p += delta;
         }
-        fn.blockAt.clear();
-        for (size_t i = 0; i < fn.blocks.size(); ++i)
-            fn.blockAt[fn.blocks[i].start] = i;
         for (auto& sw : fn.switches) {
-            sw.jmp   = static_cast<VA>(sw.jmp + delta);
-            sw.idxAt = static_cast<VA>(sw.idxAt + delta);
-            for (auto& c : sw.cases) c.second = static_cast<VA>(c.second + delta);
+            sw.jmp   += delta;
+            sw.idxAt += delta;
+            for (auto& c : sw.cases) c.second += delta;
         }
-        for (auto& c : fn.callees) c = static_cast<VA>(c + delta);
-        newFuncs[fn.entry] = std::move(fn);
-    }
-    funcs_ = std::move(newFuncs);
+        for (auto& c : fn.callees) c += delta;
+    };
+    if (pool) pool->parallelWork(0, funcs_.size(), 256, move);
+    else for (size_t i = 0; i < funcs_.size(); ++i) move(i, 0);
+    funcs_.shift(static_cast<i64>(delta));
 }
 
 }

@@ -107,8 +107,8 @@ int main(int argc, char** argv) {
         Graph& g = graphs[i];
         for (const auto& b : f.blocks) {
             g.nodes.push_back({130.0f + (float)(b.start % 23) * 12, 34.0f + 18 * (float)b.insnCount});
-            for (velocity_dism::VA s : b.succs) if (auto it = f.blockAt.find(s); it != f.blockAt.end())
-                g.edges.push_back({(int)(&b - f.blocks.data()), (int)it->second, b.term != velocity_dism::disasm::FlowKind::CondJump ? Graph::Always : s == b.end ? Graph::NotTaken : Graph::Taken});
+            for (velocity_dism::VA s : b.succs) if (const size_t to = f.blockIndex(s); to != f.kNoBlock)
+                g.edges.push_back({(int)(&b - f.blocks.data()), (int)to, b.term != velocity_dism::disasm::FlowKind::CondJump ? Graph::Always : s == b.end ? Graph::NotTaken : Graph::Taken});
         }
         const auto t = clock::now();
         const bool ok = g.layout();

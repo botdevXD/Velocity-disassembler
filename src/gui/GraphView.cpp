@@ -62,10 +62,10 @@ void GraphView::build() {
         blocks_.push_back(std::move(box));
         const int from = (int)graph_.nodes.size() - 1;
         for (VA s : b.succs) {
-            auto it = fn_->blockAt.find(s);
-            if (it == fn_->blockAt.end()) continue;
-            const Graph::Kind k = b.term != FlowKind::CondJump ? Graph::Always : s == b.end ? Graph::NotTaken : Graph::Taken;
-            graph_.edges.push_back({from, (int)it->second, k});
+            const size_t to = fn_->blockIndex(s);
+            if (to == analysis::Function::kNoBlock) continue;
+            const Graph::Kind k = b.term != FlowKind::CondJump || (fn_->insns[b.firstInsn + b.insnCount - 1].way & disasm::Instruction::kFake) ? Graph::Always : s == b.end ? Graph::NotTaken : Graph::Taken;
+            graph_.edges.push_back({from, (int)to, k});
         }
     }
     drawn_ = graph_.layout();
@@ -121,8 +121,8 @@ GraphView::Event GraphView::draw(const char* id, VA cursor) {
     width_ = size.x;
     if (fresh_ && fn_ && drawn_) {
         fresh_ = false;
-        const auto e = fn_->blockAt.find(fn_->entry);
-        const Graph::Node& n = graph_.nodes[e == fn_->blockAt.end() ? 0 : e->second];
+        const size_t e = fn_->blockIndex(fn_->entry);
+        const Graph::Node& n = graph_.nodes[e == analysis::Function::kNoBlock ? 0 : e];
         at_ = {n.x + n.w / 2 - size.x / 2 / px(1), n.y - 24, 1};
     }
     if (reveal_ && fn_ && drawn_) {

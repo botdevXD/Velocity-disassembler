@@ -129,6 +129,12 @@ target_link_libraries(search_check PRIVATE velocity_dism_core)
 set_target_properties(search_check PROPERTIES
   RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 
+add_executable(constants_check EXCLUDE_FROM_ALL
+  "${CMAKE_SOURCE_DIR}/tests/constants/check.cpp")
+target_link_libraries(constants_check PRIVATE velocity_dism_core)
+set_target_properties(constants_check PROPERTIES
+  RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+
 add_executable(demangle_check EXCLUDE_FROM_ALL
   "${CMAKE_SOURCE_DIR}/tests/demangle/check.cpp")
 target_link_libraries(demangle_check PRIVATE velocity_dism_core)

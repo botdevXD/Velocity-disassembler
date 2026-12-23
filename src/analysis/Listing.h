@@ -12,7 +12,7 @@ namespace velocity_dism::analysis {
 
 class Listing {
 public:
-    explicit Listing(const Program& prog);
+    explicit Listing(const Program& prog, ThreadPool* pool = nullptr);
 
     i64         rowCount() const { return rows_; }
     std::string row(i64 r) const;
@@ -50,9 +50,14 @@ private:
         BlockKind kind  = BlockKind::Data;
     };
 
-    void addSection(size_t si);
-    void addGap(RVA from, RVA to, const Section& sec);
-    void addData(RVA from, RVA to, const Section& sec);
+    using Part = std::vector<Block>;
+
+    template <class Body>
+    static void spread(ThreadPool* pool, size_t n, size_t step, Body&& body);
+    void addFunctions(size_t from, size_t to, RVA at, RVA end, u32 section, Part& out) const;
+    void addGap(RVA from, RVA to, u32 section, Part& out) const;
+    RVA  addData(RVA from, RVA to, RVA stop, const Section& sec, std::vector<u32>& out, const std::vector<u32>* meet = nullptr) const;
+    void addItems(ThreadPool* pool);
     std::string sectionRow(const Section& s, i64 r) const;
     std::string codeRow(const Function& fn, i64 r) const;
     const Block* blockAt(i64 r) const;
@@ -75,7 +80,7 @@ private:
     AsmPrinter                   asm_;
     std::vector<const Function*> fns_;
     std::vector<Block>           blocks_;
-    std::vector<u32>             items_;
+    RawVector<u32>               items_;
     std::vector<u32>             unwind_;
     std::vector<u32>             parents_;
     std::vector<u32>             handlers_;

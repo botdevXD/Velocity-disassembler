@@ -1,4 +1,6 @@
 #include "decompiler/Printer.h"
+#include "core/Demangle.h"
+#include "disasm/Disassembler.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -561,7 +563,8 @@ Printer::Text Printer::address(const ExprPtr& e) {
     }
     const std::string own = f_.prog.nameForVA(e->imm);
     const bool table = own.find("::`vftable'") != std::string::npos || own.compare(0, 12, "`vtable for'") == 0;
-    if (own.compare(0, 14, "`typeinfo for'") == 0 || own.compare(0, 5, "OBJC_") == 0 || own == "__stack_chk_guard") { t.elem = f_.ptr; return {"&" + ref(e->imm), 15, t}; }
+    const auto* rtti = p.image()->vaInImage(e->imm) ? p.rttiAt((u32)p.image()->vaToRVA(e->imm)) : nullptr;
+    if ((rtti && rtti->start && !table) || own.compare(0, 14, "`typeinfo for'") == 0 || own.compare(0, 5, "OBJC_") == 0 || own == "__stack_chk_guard") { t.elem = f_.ptr; return {"&" + ref(e->imm), 15, t}; }
     if (!table) if (auto x = typedAddress(e, {})) return *x;
     if (table) { t.elem = f_.ptr; return {"&" + ref(e->imm), 15, t}; }
     if (auto s = p.stringAt(e->imm)) {
@@ -638,7 +641,7 @@ static ExprPtr sum(const std::vector<ExprPtr>& t, int w) {
     return r;
 }
 static ExprPtr scaleDown(const ExprPtr& e, int size) {
-    if (size == 1) return e;
+    if (size <= 1) return size == 1 ? e : nullptr;
     std::vector<ExprPtr> t, out;
     terms(e, t);
     for (auto& x : t) {
@@ -705,7 +708,7 @@ Printer::Text Printer::load(const ExprPtr& addr, int w, bool fp, Hint h) {
         }
         const int full = p.dataWidth(addr->imm);
         const std::string n = ref(addr->imm, w);
-        if (p.image()->symbolForVA(addr->imm)) return {n, 16, t};
+        if (const char* sym = p.image()->symbolForVA(addr->imm)) return {std::strncmp(sym, "??_7", 4) == 0 ? n + "[0]" : n, 16, t};
         if ((full == w || !full) && !fp) {
             single_.insert(addr->imm);
             return {tables_.count(addr->imm) ? n + "[0]" : n, 16, t};
@@ -752,8 +755,7 @@ Printer::Text Printer::load(const ExprPtr& addr, int w, bool fp, Hint h) {
             return {base + "[" + expr(n).s + "]", 16, et};
         }
         if (elem && ix->k == EK::Const) {
-            if (signedOf(ix->imm, ix->w) % w == 0) {
-                ExprPtr n = scaleDown(ix, w);
+            if (ExprPtr n = scaleDown(ix, w)) {
                 const i64 k = signedOf(n->imm, n->w);
                 return {"*((" + memName(w, h, fp) + " *)" + base + (k < 0 ? " - " : " + ") + std::to_string(k < 0 ? -k : k) + ")", 15, t};
             }
@@ -1031,13 +1033,16 @@ Printer::Text Printer::call(const ExprPtr& e, bool wantsResult) {
         if (r.w == e->w && r.fp == e->fp && !types_.isUdt(r.ty)) t = r;
     }
     const auto known = [&](const ExprPtr& g) { return g->k == EK::Const && g->isAddr && (f_.prog.isFunctionStart(g->imm) || f_.prog.image()->isExtern(g->imm)); };
-    if (e->target) name = this->name(e->target);
+    const auto* thunk = e->target ? f_.prog.function(e->target) : nullptr;
+    const char* import = thunk && thunk->thunk && thunk->slot && !f_.prog.hasName(e->target) && !f_.prog.image()->symbolForVA(e->target) ? f_.prog.image()->symbolForVA(thunk->slot) : nullptr;
+    if (import) { const char* bang = std::strrchr(import, '!'); name = f_.prog.marked(thunk->slot, bang ? bang + 1 : f_.prog.nameForVA(thunk->slot)); }
+    else if (e->target) name = this->name(e->target);
     else if (e->tgt && known(e->tgt)) name = this->name(e->tgt->imm);
     else if (e->tgt && proto) name = paren(expr(e->tgt), 16);
     else if (e->tgt) {
         const ExprPtr& g = e->tgt;
         const char* sym = g->k == EK::Load && g->a[0]->k == EK::Const ? f_.prog.image()->symbolForVA(g->a[0]->imm) : nullptr;
-        if (sym) {
+        if (sym && std::strncmp(sym, "??_7", 4) != 0) {
             const char* bang = std::strrchr(sym, '!');
             name = f_.prog.marked(g->a[0]->imm, bang ? bang + 1 : f_.prog.nameForVA(g->a[0]->imm));
         } else {
@@ -1272,10 +1277,81 @@ void Printer::line(int depth, const std::string& s) {
         out_.append((size_t)depth * 2, ' ');
         out_.append(s, at, nl == std::string::npos ? std::string::npos : nl - at);
         out_ += '\n';
+        ++row_;
         if (nl == std::string::npos) break;
         at = nl + 1;
     }
 }
+
+std::string Printer::caughtBy(const Stmt& s) {
+    if (s.k == SK::Call) { std::string t = expr(s.e->a[0]).s; return t.rfind('&', 0) == 0 ? t.substr(1) : t; }
+    const std::string t = statement(s);
+    const size_t at = t.find(" = ");
+    return at == std::string::npos ? "" : t.substr(0, at);
+}
+
+std::string Printer::clause(const analysis::Guard& g, const std::string& into) const {
+    const Image& img = *f_.prog.image();
+    if (!g.cpp) {
+        const auto always = [&] {
+            const disasm::Disassembler dis(img.bitness());
+            VA va = img.rvaToVA(g.filter);
+            bool one = false, zero = false;
+            for (int i = 0; i < 14; ++i) {
+                const u8* p = img.ptrFromRVA(img.vaToRVA(va));
+                disasm::Instruction in;
+                ZydisDecodedInstruction d;
+                ZydisDecodedOperand o[ZYDIS_MAX_OPERAND_COUNT];
+                if (!p || !img.isExecutableVA(va + 15) || !dis.decode(va, p, 15, in, d, o)) return false;
+                va += in.length;
+                const auto of = [&](int k) { return o[k].type == ZYDIS_OPERAND_TYPE_REGISTER ? (int)ZydisRegisterGetId(ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64, o[k].reg.value)) : -1; };
+                const bool number = d.operand_count_visible > 1 && o[1].type == ZYDIS_OPERAND_TYPE_IMMEDIATE;
+                switch (d.mnemonic) {
+                    case ZYDIS_MNEMONIC_RET: return one;
+                    case ZYDIS_MNEMONIC_NOP: break;
+                    case ZYDIS_MNEMONIC_PUSH:
+                        if (o[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE && p[2] == 0x58) { one = o[0].imm.value.u == 1; ++va; ++i; }
+                        else if (o[0].type != ZYDIS_OPERAND_TYPE_REGISTER) return false;
+                        break;
+                    case ZYDIS_MNEMONIC_POP: if (of(0) != 5 && of(0) != 1) return false; break;
+                    case ZYDIS_MNEMONIC_XOR: zero = of(0) == 0 && of(1) == 0; one = false; if (!zero) return false; break;
+                    case ZYDIS_MNEMONIC_INC: if (of(0) != 0 || !zero) return false; one = true; zero = false; break;
+                    case ZYDIS_MNEMONIC_ADD: case ZYDIS_MNEMONIC_SUB: if (!number || (of(0) != 4 && of(0) != 5)) return false; break;
+                    case ZYDIS_MNEMONIC_LEA: if (of(0) != 5) return false; break;
+                    case ZYDIS_MNEMONIC_MOV:
+                        if (of(0) == 0 && number) { one = o[1].imm.value.u == 1; zero = false; }
+                        else if (of(0) != 5 && !(o[0].type == ZYDIS_OPERAND_TYPE_MEMORY && o[0].mem.base == ZYDIS_REGISTER_RSP && (of(1) == 1 || of(1) == 2))) return false;
+                        break;
+                    default: return false;
+                }
+            }
+            return false;
+        };
+        if (g.filter <= 1 || always()) return "__except ( EXCEPTION_EXECUTE_HANDLER )";
+        return "__except ( " + this->name(img.rvaToVA(g.filter)) + "(GetExceptionInformation()) )";
+    }
+    if (!g.type || (g.adjectives & 0x40)) return "catch ( ... )";
+    std::string kind;
+    for (u32 r = g.type + 2 * f_.ptr; img.ptrFromRVA(r) && *img.ptrFromRVA(r) && kind.size() < 1024; ++r) kind += (char)*img.ptrFromRVA(r);
+    Demangled d;
+    std::string type = "?";
+    if (kind.size() > 1 && demangle("?x@@3" + (kind[1] == '?' ? kind.substr(std::min<size_t>(3, kind.size())) : kind.substr(1)) + "A", d)) {
+        type = d.full;
+        if (type.size() > 1 && type.back() == 'x') type.pop_back();
+        while (!type.empty() && type.back() == ' ') type.pop_back();
+    }
+    const bool glued = !type.empty() && type.back() == '*';
+    return "catch ( " + std::string(g.adjectives & 1 ? "const " : "") + type + (g.adjectives & 8 ? (glued ? "&" : " &") : into.empty() || glued ? "" : " ") + into + " )";
+}
+
+void Printer::here(const Stmt* s) {
+    if (!s || !s->ea) return;
+    if (s->k == SK::Ret && !s->from.empty()) places_.push_back({*std::min_element(s->from.begin(), s->from.end()), row_});
+    places_.push_back({s->ea, row_});
+    for (VA va : s->from) if (va) places_.push_back({va, row_});
+}
+
+void Printer::here(const std::vector<const Stmt*>& all) { for (const Stmt* s : all) here(s); }
 
 void Printer::print(const Seq& s, int depth) {
     auto lines = [](const Seq& q) {
@@ -1301,7 +1377,7 @@ void Printer::print(const Seq& s, int depth) {
     for (size_t i = 0; i < s.size(); ++i) {
         const Node& n = *s[i];
         switch (n.k) {
-            case NK::Stmt: line(depth, statement(*n.st)); break;
+            case NK::Stmt: if (n.st == caught_) break; here(n.st); line(depth, statement(*n.st)); break;
             case NK::Label:
                 if (str_->refs[n.label]) {
                     line(0, "LABEL_" + std::to_string(n.label) + ":");
@@ -1311,9 +1387,42 @@ void Printer::print(const Seq& s, int depth) {
                 }
                 break;
             case NK::Goto:     line(depth, "goto LABEL_" + std::to_string(n.label) + ";"); break;
+            case NK::Try: {
+                std::vector<const Node*> clauses{&n};
+                const auto of = [&](const Node& t) { return f_.traps[(size_t)t.st->target].guard; };
+                const auto only = [&](const Seq& q) -> const Node* {
+                    const Node* found = nullptr;
+                    for (auto& x : q) { if (x->k == NK::Label && !str_->refs[x->label]) continue; if (found) return nullptr; found = x.get(); }
+                    return found;
+                };
+                for (const Node* in = only(n.body); in && in->k == NK::Try && of(*in)->cpp && of(n)->cpp && of(*in)->block == of(n)->block; in = only(in->body)) clauses.push_back(in);
+                const bool cpp = of(n)->cpp;
+                here(n.st);
+                line(depth, cpp ? "try" : "__try");
+                line(depth, "{");
+                print(clauses.back()->body, depth + 1);
+                line(depth, "}");
+                for (size_t k = clauses.size(); k-- > 0;) {
+                    const Node& c = *clauses[k];
+                    const Stmt* const before = caught_;
+                    std::string into;
+                    for (auto& x : c.other) {
+                        if (x->k == NK::Label) continue;
+                        if (x->k == NK::Stmt && isCaught(*x->st)) { caught_ = x->st; into = caughtBy(*x->st); }
+                        break;
+                    }
+                    line(depth, clause(*of(c), into));
+                    line(depth, "{");
+                    print(c.other, depth + 1);
+                    line(depth, "}");
+                    caught_ = before;
+                }
+                break;
+            }
             case NK::Break:    line(depth, "break;"); break;
             case NK::Continue: line(depth, "continue;"); break;
             case NK::If: {
+                here(n.tests);
                 line(depth, "if ( " + truth(n.cond).s + " )");
                 block(n.body);
                 if (n.other.empty()) break;
@@ -1333,16 +1442,21 @@ void Printer::print(const Seq& s, int depth) {
                 break;
             }
             case NK::While:
+                here(n.tests);
                 line(depth, n.cond ? "while ( " + truth(n.cond).s + " )" : "while ( 1 )");
                 if (lines(n.body)) block(n.body); else line(depth + 1, ";");
                 break;
             case NK::DoWhile:
                 line(depth, "do");
                 block(n.body);
+                here(n.tests);
                 line(depth, "while ( " + truth(n.cond).s + " );");
                 break;
             case NK::For: {
                 std::string a = assign(*n.init), b = assign(*n.st);
+                here(n.init);
+                here(n.tests);
+                here(n.st);
                 line(depth, "for ( " + a + "; " + truth(n.cond).s + "; " + b + " )");
                 if (lines(n.body)) block(n.body); else line(depth + 1, ";");
                 break;
@@ -1357,6 +1471,7 @@ void Printer::print(const Seq& s, int depth) {
                     on = on->a[0];
                 }
                 const ExprPtr raw = on->k == EK::Cast && !on->fp && !on->a[0]->fp && on->a[0]->w == 1 && on->w > 1 ? on->a[0] : nullptr;
+                here(n.st);
                 line(depth, "switch ( " + expr(on, raw && on->sgn ? kSigned : kAny).s + " )");
                 line(depth, "{");
                 for (auto& c : n.cases) {
@@ -1470,9 +1585,12 @@ std::string Printer::run() {
     for (auto& d : decls) out_ += "  " + d.text + "\n";
     if (!decls.empty()) out_ += "\n";
     const std::string head = out_;
+    const u32 top = row_ = (u32)std::count(out_.begin(), out_.end(), '\n');
     print(body, 1);
     if (std::any_of(single_.begin(), single_.end(), [&](u64 a) { return tables_.count(a) != 0; })) {
         out_ = head;
+        row_ = top;
+        places_.clear();
         print(body, 1);
     }
     out_ += "}\n";

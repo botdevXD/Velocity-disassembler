@@ -49,7 +49,21 @@ void CodeView::scrollTo(i64 row) {
 
 void CodeView::show(i64 row) {
     if (rows_ <= 0 || (row >= top_ && row < top_ + page_)) return;
-    top_ = std::clamp<i64>(row - page_ / 3, 0, rows_ - 1);
+    top_ = std::clamp<i64>(row - std::max<i64>(page_ / 3, 8), 0, rows_ - 1);
+}
+
+void CodeView::moveTo(i64 row) {
+    if (rows_ <= 0) return;
+    row = std::clamp<i64>(row, 0, rows_ - 1);
+    show(row);
+    anchor_ = caret_ = pick_ = Pos{row, 0};
+}
+
+float CodeView::gutter() const {
+    if (!numbers_) return 0;
+    int digits = 3;
+    for (i64 n = rows_; n >= 1000; n /= 10) ++digits;
+    return ImFloor(digits * charWidth() + px(18));
 }
 
 void CodeView::select(i64 row, int from, int to) {
@@ -113,18 +127,18 @@ CodeView::Event CodeView::draw(const char* id) {
     Event ev;
     ImGui::PushID(id);
     ImGuiIO& io = ImGui::GetIO();
-    const float cw = charWidth(), lh = rowHeight(), pad = leftPad();
+    const float cw = charWidth(), lh = rowHeight(), pad = leftPad(), side = gutter();
     const float bar = ImGui::GetStyle().ScrollbarSize;
     const ImVec2 p0 = ImGui::GetCursorScreenPos();
     ImVec2 size = ImGui::GetContentRegionAvail();
-    size.x = std::max(size.x, bar + cw * 4);
+    size.x = std::max(size.x, bar + side + cw * 4);
     size.y = std::max(size.y, bar + lh * 2);
     const ImVec2 area(size.x - bar, size.y - bar);
     const i64 page = page_ = std::max<i64>(1, (i64)(area.y / lh));
     const ImS64 maxTop = std::max<i64>(0, rows_ - page);
     if (std::exchange(sideways_, false)) {
         const ImS64 a = (ImS64)(std::min(anchor_.col, caret_.col) * cw), b = (ImS64)(std::max(anchor_.col, caret_.col) * cw + pad);
-        if (b > left_ + (ImS64)area.x) left_ = b - (ImS64)(area.x * 0.7f);
+        if (b > left_ + (ImS64)(area.x - side)) left_ = b - (ImS64)((area.x - side) * 0.7f);
         if (a < left_) left_ = std::max<ImS64>(0, a - (ImS64)(cw * 8));
     }
 
@@ -138,12 +152,12 @@ CodeView::Event CodeView::draw(const char* id) {
         Pos p;
         p.row = std::clamp<i64>(top_ + (i64)ImFloor((m.y - p0.y) / lh), 0, std::max<i64>(rows_ - 1, 0));
         int len = (int)line(p.row).s.size();
-        p.col = std::clamp((int)((m.x - p0.x - pad + (float)left_) / cw + 0.4f), 0, len);
+        p.col = std::clamp((int)((m.x - p0.x - side - pad + (float)left_) / cw + 0.4f), 0, len);
         return p;
     };
     auto under = [&](ImVec2 m) {
         Pos p = hit(m);
-        p.col = std::max(0, (int)((m.x - p0.x - pad + (float)left_) / cw));
+        p.col = std::max(0, (int)((m.x - p0.x - side - pad + (float)left_) / cw));
         return p;
     };
     auto wordUnder = [&](ImVec2 m, int* a, int* b) {
@@ -248,7 +262,7 @@ CodeView::Event CodeView::draw(const char* id) {
     const ImVec2 p1(p0.x + area.x, p0.y + area.y);
     dl->PushClipRect(p0, p1, true);
     const Pos a = std::min(anchor_, caret_), b = std::max(anchor_, caret_);
-    const float x0 = p0.x + pad - (float)left_, down = ImFloor((lh - ImGui::GetFontSize()) / 2);
+    const float x0 = p0.x + side + pad - (float)left_, down = ImFloor((lh - ImGui::GetFontSize()) / 2);
     for (i64 i = 0; i <= page && top_ + i < rows_; ++i) {
         const i64 r = top_ + i;
         const Line row = line(r);
@@ -257,6 +271,11 @@ CodeView::Event CodeView::draw(const char* id) {
         maxCols_ = std::max(maxCols_, (int)s.size());
         if (r == caret_.row)
             dl->AddRectFilled(ImVec2(p0.x, y), ImVec2(p1.x, y + lh), col::rgb(0x352B4D, 150));
+        if (numbers_) {
+            const std::string number = std::to_string(r + 1);
+            dl->AddText(ImVec2(p0.x + side - px(9) - number.size() * cw, y + down), r == caret_.row ? col::kText2 : col::kFaint, number.c_str());
+            dl->PushClipRect(ImVec2(p0.x + side, p0.y), p1, true);
+        }
         drawLit(dl, row, mark_, ImVec2(x0, y), cw, lh);
         if (!(a == b) && r >= a.row && r <= b.row) {
             float from = r == a.row ? a.col * cw : 0.0f;
@@ -267,16 +286,18 @@ CodeView::Event CodeView::draw(const char* id) {
             if (const auto [from, to] = glow_(r); to > from)
                 dl->AddRectFilled(ImVec2(x0 + (from - 0.3f) * cw, y), ImVec2(x0 + (to + 0.3f) * cw, y + lh), col::rgb(0x5B4694), px(2));
         drawRow(dl, ImVec2(x0, y + down), row, cw);
+        if (numbers_) dl->PopClipRect();
     }
+    if (numbers_) dl->AddRectFilled(ImVec2(p0.x + side - 1, p0.y), ImVec2(p0.x + side, p1.y), col::kBorder);
     dl->PopClipRect();
 
     ImGuiWindow* win = ImGui::GetCurrentWindow();
     ImGui::ScrollbarEx(ImRect(ImVec2(p1.x, p0.y), ImVec2(p1.x + bar, p1.y)), win->GetID("##vbar"), ImGuiAxis_Y,
                        &top_, page, std::max<ImS64>(rows_, 1));
     const ImS64 wide = (ImS64)((maxCols_ + 2) * cw + pad);
-    left_ = std::clamp<ImS64>(left_, 0, std::max<ImS64>(0, wide - (ImS64)area.x));
+    left_ = std::clamp<ImS64>(left_, 0, std::max<ImS64>(0, wide - (ImS64)(area.x - side)));
     ImGui::ScrollbarEx(ImRect(ImVec2(p0.x, p1.y), ImVec2(p1.x, p1.y + bar)), win->GetID("##hbar"), ImGuiAxis_X,
-                       &left_, (ImS64)area.x, std::max<ImS64>(wide, 1));
+                       &left_, (ImS64)(area.x - side), std::max<ImS64>(wide, 1));
     ImGui::PopID();
     return ev;
 }

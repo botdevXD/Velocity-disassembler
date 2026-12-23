@@ -2,8 +2,10 @@
 #include "analysis/Program.h"
 #include "core/ThreadPool.h"
 #include "disasm/Disassembler.h"
-#include <unordered_set>
+#include <memory>
+#include <span>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace velocity_dism::analysis {
@@ -13,6 +15,7 @@ struct AnalyzerStats {
     size_t   instructions = 0;
     size_t   basicBlocks  = 0;
     size_t   rounds       = 0;
+    size_t   classes      = 0;
     double   seconds      = 0;
     unsigned threads      = 0;
 };
@@ -27,45 +30,73 @@ struct RaxWay {
 
 class Analyzer {
 public:
-    Analyzer(Program& prog, ThreadPool& pool) : prog_(prog), pool_(pool) {}
+    Analyzer(Program& prog, ThreadPool& pool);
+    ~Analyzer();
 
     AnalyzerStats run();
 
 private:
-    struct FnResult {
-        Function          fn;
-        std::vector<VA>   calls;
-        std::vector<XrefRec> xrefs;
-        std::vector<DataItem> data;
-        std::vector<std::pair<VA, u16>> passes;
-        std::vector<RaxWay> ways;
-        std::vector<VA>   used;
-        bool              ok = false;
+    class Marks {
+    public:
+        void reset(VA base, u64 size) { base_ = base; bits_.assign(size / 64 + 1, 0); size_ = size; }
+        bool has(VA va) const {
+            const u64 at = va - base_;
+            return at < size_ ? bits_[at >> 6] >> (at & 63) & 1 : !far_.empty() && far_.count(va) != 0;
+        }
+        bool add(VA va) {
+            const u64 at = va - base_;
+            if (at >= size_) return far_.insert(va).second;
+            const u64 bit = 1ull << (at & 63);
+            if (bits_[at >> 6] & bit) return false;
+            bits_[at >> 6] |= bit;
+            return true;
+        }
+
+    private:
+        std::vector<u64> bits_;
+        std::unordered_set<VA> far_;
+        VA  base_ = 0;
+        u64 size_ = 0;
     };
 
+    struct Pass { VA from, to; u16 mask; };
+    struct Item {
+        u32 worker = 0;
+        u32 fresh = 0, freshCount = 0;
+        u32 data = 0, dataCount = 0;
+        u32 ways = 0, waysCount = 0;
+    };
+    struct Worker;
+    using Items = std::vector<std::pair<const FunctionMap::Entry*, std::vector<Item>>>;
+
     std::vector<VA> collectSeeds() const;
-    std::vector<VA> pointerSeeds(const std::vector<DataItem>& refs,
-                                 const std::unordered_set<VA>& known);
-    std::vector<VA> gapSeeds(const std::vector<DataItem>& refs, const std::unordered_set<VA>& known) const;
+    std::vector<VA> pointerSeeds(const Items& items);
+    std::vector<VA> gapSeeds(bool first);
     bool            looksLikeCode(VA va, const disasm::Disassembler& dis) const;
     u32             ownerOf(u32 rva) const;
-    static void     sortXrefs(std::vector<XrefRec>& x, u32 imageSize, ThreadPool& pool);
+    void            keepRefs();
     void            findNoReturn();
-    void            findEmptyReturns(const std::unordered_map<VA, std::vector<RaxWay>>& ways, std::vector<VA>& used);
+    void            findEmptyReturns(const Items& items);
     void            countStackArgs();
-    struct Pass { VA from, to; u16 mask; };
-    void            spreadFacts(const std::vector<Pass>& passes);
+    void            spreadFacts();
     void            machoRanges() const;
-    void            collectPdataSeeds(std::vector<VA>& seeds,
-                                      std::unordered_set<VA>& seen) const;
-    FnResult        analyzeOne(VA entry,
-                               const std::unordered_set<VA>& funcStarts) const;
+    void            guardRanges();
+    void            settleGuards();
+    void            collectPdataSeeds(std::vector<VA>& seeds, Marks& seen) const;
+    Item            analyzeOne(Function& fn, Worker& w);
+    void            touch(u32 rva);
 
     struct Range { u32 begin, end, owner; };
     mutable std::vector<Range> ranges_;
     mutable std::unordered_map<VA, std::vector<VA>> extra_;
+    std::unordered_map<u32, u32> anchors_;
     Program&    prog_;
     ThreadPool& pool_;
+    Marks       known_;
+    u64         reach_ = 0;
+    bool        apart_ = true;
+    std::vector<u64> touched_;
+    std::vector<std::unique_ptr<Worker>> workers_;
 };
 
 }

@@ -22,6 +22,23 @@ static bool parse(const std::string& w, Literal& out) {
     return true;
 }
 
+static size_t nameEnd(const std::string& s, size_t i) {
+    if (s[i] != '`' && !(s[i] == '<' && i && word(s[i - 1]))) return i;
+    std::string open;
+    for (size_t k = i; k < s.size(); ++k) {
+        const char c = s[k];
+        if (c == '`' || c == '<') open += c;
+        else if (c == '\'' && !open.empty()) {
+            while (!open.empty() && open.back() != '`') open.pop_back();
+            if (open.empty()) return i;
+            open.pop_back();
+        } else if (c == '>' && !open.empty() && open.back() == '<' && s[k - 1] != '-') open.pop_back();
+        else if (c == ';' || c == '"' || c == '\x01') return i;
+        if (open.empty()) return k + 1;
+    }
+    return i;
+}
+
 std::vector<Literal> literals(const std::string& s, bool asmLine) {
     std::vector<Literal> out;
     size_t i = 0, hidden = 0;
@@ -40,12 +57,14 @@ std::vector<Literal> literals(const std::string& s, bool asmLine) {
             continue;
         }
         if (asmLine ? c == ';' : c == '/' && i + 1 < s.size() && s[i + 1] == '/') break;
+        if (const size_t e = nameEnd(s, i); e != i) { i = e; continue; }
         if (c == '"' || c == '\'') {
             size_t e = i + 1;
             while (e < s.size() && s[e] != c) e += s[e] == '\\' ? 2 : 1;
             i = e + 1;
             continue;
         }
+        if (c == '#') { while (++i < s.size() && word(s[i])) {} continue; }
         if (!word(c)) { ++i; continue; }
         size_t e = i;
         while (e < s.size() && word(s[e])) ++e;

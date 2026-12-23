@@ -1,7 +1,9 @@
 #pragma once
 #include "core/ThreadPool.h"
 #include "core/Types.h"
+#include "image/Image.h"
 #include <map>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -13,8 +15,8 @@ struct PackedFile {
     u64                size = 0;
     std::vector<Block> blocks;
 };
-bool packFile(const std::vector<u8>& raw, PackedFile& out, ThreadPool& pool, std::string& err);
-bool unpackFile(const PackedFile& in, std::vector<u8>& raw, ThreadPool& pool, std::string& err);
+bool packFile(std::span<const u8> raw, PackedFile& out, ThreadPool& pool, std::string& err);
+bool unpackFile(const PackedFile& in, FileBytes& raw, ThreadPool& pool, std::string& err);
 
 struct Database {
     struct Number { u64 at = 0; u32 index = 0; bool hex = false; u64 value = 0; };

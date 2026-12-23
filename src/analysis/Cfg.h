@@ -1,9 +1,10 @@
 #pragma once
 #include "core/Types.h"
 #include "disasm/Instruction.h"
+#include <algorithm>
 #include <cstddef>
+#include <span>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 namespace velocity_dism::analysis {
@@ -33,14 +34,14 @@ struct XrefRec {
 };
 
 struct BasicBlock {
-    VA     start     = 0;
-    VA     end       = 0;
-    size_t firstInsn = 0;
-    size_t insnCount = 0;
+    VA  start     = 0;
+    VA  end       = 0;
+    u32 firstInsn = 0;
+    u32 insnCount = 0;
     disasm::FlowKind term = disasm::FlowKind::Normal;
 
-    std::vector<VA> succs;
-    std::vector<VA> preds;
+    std::span<VA> succs;
+    std::span<VA> preds;
 };
 
 struct SwitchTable {
@@ -55,12 +56,12 @@ struct Function {
     VA          end   = 0;
     std::string name;
 
-    std::vector<disasm::Instruction> insns;
-    std::vector<BasicBlock>          blocks;
-    std::unordered_map<VA, size_t>   blockAt;
+    std::span<disasm::Instruction> insns;
+    std::span<BasicBlock>          blocks;
+    std::span<VA>                  callees;
 
-    std::vector<VA> callees;
     bool hasUnresolvedIndirect = false;
+    bool cut = false;
     bool thunk = false;
     bool noreturn = false;
     bool emptyRax = false;
@@ -81,9 +82,15 @@ struct Function {
     u8 stackArgs = 0;
     u16 retPop = 0;
 
+    static constexpr size_t kNoBlock = ~size_t(0);
+
+    size_t blockIndex(VA start) const {
+        const auto it = std::lower_bound(blocks.begin(), blocks.end(), start, [](const BasicBlock& b, VA v) { return b.start < v; });
+        return it != blocks.end() && it->start == start ? static_cast<size_t>(it - blocks.begin()) : kNoBlock;
+    }
     const BasicBlock* block(VA start) const {
-        auto it = blockAt.find(start);
-        return it == blockAt.end() ? nullptr : &blocks[it->second];
+        const size_t i = blockIndex(start);
+        return i == kNoBlock ? nullptr : &blocks[i];
     }
     size_t instructionCount() const { return insns.size(); }
 };

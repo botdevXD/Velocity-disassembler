@@ -1,6 +1,7 @@
 #include "gui/App.h"
 #include "gui/Window.h"
 #include "debug/DebugInfo.h"
+#include "imgui_internal.h"
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
@@ -16,6 +17,8 @@ namespace velocity_dism::gui {
 
 App g;
 
+static constexpr const char* kNotPacked = "the program could not be compressed";
+
 static bool looksLikeSystemPath(std::string p) {
     std::transform(p.begin(), p.end(), p.begin(),
                    [](unsigned char c) { return (char)std::tolower(c); });
@@ -25,8 +28,12 @@ static bool looksLikeSystemPath(std::string p) {
            p.find("\\windows\\winsxs")   != std::string::npos;
 }
 
+static void waitForPacking() { if (g.bgThread.joinable()) g.bgThread.join(); }
+
 static void clearAll() {
     stopSearch();
+    stopDecompiling();
+    waitForPacking();
     const Change change;
     g.results.reset();
     lit = {};
@@ -76,7 +83,7 @@ static void analyze(Job job) {
     std::string err;
     const auto finish = [&] { r->error = err; g.pendingResult = r; g.analysisDone.store(true); };
     r->pool = std::make_unique<ThreadPool>((unsigned)job.threads);
-    std::vector<u8> raw;
+    FileBytes raw;
     if (job.again || analysis::isDatabase(job.path)) {
         r->restore = true;
         if (job.again) { r->db = std::move(job.db); r->packed = std::move(job.packed); r->packedDebug = std::move(job.packedDebug); }
@@ -85,11 +92,12 @@ static void analyze(Job job) {
         if (looksLikeSystemPath(r->db.source)) { err = "the database was made from a system file"; return finish(); }
     } else {
         r->db.source = job.path;
-        raw = readFile(job.path, err);
-        if (raw.empty() || !analysis::packFile(raw, r->packed, *r->pool, err)) return finish();
+        raw = readFile(job.path, err, r->pool.get());
+        if (raw.empty()) return finish();
     }
-    r->image = Image::fromBytes(std::move(raw), r->db.source, err);
+    r->image = Image::fromBytes(raw, r->db.source, err, r->pool.get());
     if (!r->image) return finish();
+    if (r->restore) raw = {};
     r->program = std::make_unique<analysis::Program>(r->image.get());
     std::shared_ptr<DebugInfo> pdb;
     if (!job.pdb.empty()) {
@@ -106,7 +114,7 @@ static void analyze(Job job) {
     }
     if (pdb) r->program->setDebug(pdb);
     else if (r->packedDebug.size) {
-        std::vector<u8> bytes;
+        FileBytes bytes;
         if (!analysis::unpackFile(r->packedDebug, bytes, *r->pool, err)) return finish();
         const auto debug = DebugInfo::load(bytes, err);
         if (!debug) return finish();
@@ -114,10 +122,10 @@ static void analyze(Job job) {
     }
     r->stats = analysis::Analyzer(*r->program, *r->pool).run();
     if (r->restore) {
-        r->program->rebase(r->db.base);
+        r->program->rebase(r->db.base, r->pool.get());
         r->program->setNames(r->db.names);
     }
-    r->listing = std::make_unique<analysis::Listing>(*r->program);
+    r->listing = std::make_unique<analysis::Listing>(*r->program, r->pool.get());
     const auto& imps = r->image->imports();
     const auto& exps = r->image->exports();
     r->importNames.resize(imps.size());
@@ -127,13 +135,16 @@ static void analyze(Job job) {
         r->importNames[i] = s.dll.substr(0, s.dll.find_last_of('.')) + "!" + (s.byOrdinal ? "#" + std::to_string(s.ordinal) : analysis::Program::shown(s.name));
     });
     r->pool->parallelFor(0, exps.size(), [&](size_t i) { r->exportNames[i] = exps[i].name.empty() ? "#" + std::to_string(exps[i].ordinal) : analysis::Program::shown(exps[i].name); });
+    const bool pack = !r->restore;
+    ThreadPool& pool = *r->pool;
     finish();
+    if (pack) analysis::packFile(raw, g.packed, pool, err);
 }
 
 static void start(Job job) {
     g.status = "Loading and analyzing...";
     g.analyzing.store(true);
-    if (g.bgThread.joinable()) g.bgThread.join();
+    waitForPacking();
     g.bgThread = std::thread(analyze, std::move(job));
 }
 
@@ -156,7 +167,7 @@ void finishAnalysis() {
     g.image   = std::move(r->image);
     g.program = std::move(r->program);
     g.pool    = std::move(r->pool);
-    g.packed  = std::move(r->packed);
+    if (r->restore) g.packed = std::move(r->packed);
     g.packedDebug = std::move(r->packedDebug);
     g.sourcePath = r->db.source;
     g.importNames = std::move(r->importNames);
@@ -222,7 +233,11 @@ void askLoadPdb() {
     ofn.lpstrInitialDir = folder.c_str();
     ofn.Flags       = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
     ofn.lpstrTitle  = "Load PDB File";
-    if (!GetOpenFileNameA(&ofn)) return;
+    if (GetOpenFileNameA(&ofn)) loadPdb(path);
+}
+
+void loadPdb(const std::string& path) {
+    if (g.analyzing.load() || !g.program || !g.listing) return;
     const auto id = pdb::idOf(g.sourcePath);
     if (id && pdb::matches(path, *id)) { reanalyze(path); return; }
     g.pdbPath = path;
@@ -231,6 +246,8 @@ void askLoadPdb() {
 
 void reanalyze(const std::string& pdb) {
     if (g.analyzing.load() || !g.program || !g.listing) return;
+    waitForPacking();
+    if (!g.packed.size) { g.status = "Can't analyze again: " + std::string(kNotPacked); return; }
     Job job;
     job.again  = true;
     job.pdb    = pdb;
@@ -278,6 +295,39 @@ void askOpen() {
         leave(App::Next::Open, path);
 }
 
+std::string pathText(const std::wstring& path) {
+    const bool utf8 = GetACP() == CP_UTF8;
+    bool exact = false;
+    const auto narrow = [&](const std::wstring& w) {
+        std::string s(w.size() * 4 + 1, '\0');
+        BOOL lost = FALSE;
+        const int n = WideCharToMultiByte(CP_ACP, utf8 ? 0 : WC_NO_BEST_FIT_CHARS, w.c_str(), (int)w.size(), s.data(), (int)s.size(), nullptr, utf8 ? nullptr : &lost);
+        s.resize(n > 0 ? n : 0);
+        exact = n > 0 && !lost;
+        return s;
+    };
+    const std::string text = narrow(path);
+    if (exact) return text;
+    std::wstring brief(32768, L'\0');
+    const DWORD n = GetShortPathNameW(path.c_str(), brief.data(), (DWORD)brief.size());
+    if (!n || n >= brief.size()) return text;
+    brief.resize(n);
+    const std::string other = narrow(brief);
+    return exact ? other : text;
+}
+
+void dropFile(const std::string& path) {
+    std::error_code ec;
+    std::string kind = std::filesystem::path(path).extension().string();
+    std::transform(kind.begin(), kind.end(), kind.begin(), [](unsigned char c) { return (char)std::tolower(c); });
+    if (g.analyzing.load()) g.status = "Still analyzing. Drop the file again when it is done.";
+    else if (ImGui::GetTopMostPopupModal()) g.status = "Close the dialog first, then drop the file again.";
+    else if (std::filesystem::is_directory(path, ec)) g.status = "That is a folder. Drop a program or a database.";
+    else if (kind != ".pdb") leave(App::Next::Open, path);
+    else if (g.program) loadPdb(path);
+    else g.status = "Open the program first, then drop its PDB.";
+}
+
 static std::string pseudoLine(i64 r) { return g.pseudocode.substr(g.pseudoRows[r], g.pseudoRows[r + 1] - 1 - g.pseudoRows[r]); }
 
 static void placeNumbers(App::Edits& e) {
@@ -310,17 +360,144 @@ decomp::Tweaks tweaksOf(RVA fn) {
     return it == g.edits.end() ? decomp::Tweaks{} : it->second.tweaks;
 }
 
-static void decompileShown(const analysis::Function& fn) {
-    auto it = g.edits.find(g.image->vaToRVA(fn.entry));
-    decomp::Decompiler dec(*g.program);
-    g.pseudocode = dec.decompile(fn, tweaksOf(g.image->vaToRVA(fn.entry)), &g.details, true);
+struct Decompiling {
+    std::thread                   thread;
+    std::atomic<bool>             stop{false}, done{false};
+    VA                            fn = 0;
+    bool                          again = false;
+    std::string                   text;
+    decomp::Details               details;
+    std::optional<CodeView::Spot> spot;
+    VA                            goal = 0;
+    ~Decompiling() { stop = true; if (thread.joinable()) thread.join(); }
+};
+static std::unique_ptr<Decompiling>              g_decompiling;
+static std::vector<std::unique_ptr<Decompiling>> g_retired;
+
+void interruptDecompiling() {
+    if (g_decompiling) g_decompiling->stop = true;
+    for (auto& d : g_retired) d->stop = true;
+}
+
+void stopDecompiling() {
+    interruptDecompiling();
+    g_decompiling.reset();
+    g_retired.clear();
+}
+
+static void startDecompiling(VA fn, bool again, std::optional<CodeView::Spot> spot = {}) {
+    if (g_decompiling) { g_decompiling->stop = true; g_retired.push_back(std::move(g_decompiling)); }
+    g_decompiling = std::make_unique<Decompiling>();
+    Decompiling& d = *g_decompiling;
+    d.fn = fn;
+    d.again = again;
+    d.spot = std::move(spot);
+    d.thread = std::thread([&d, program = g.program.get(), tweaks = tweaksOf(g.image->vaToRVA(fn))] {
+        readProgram(d.stop, [&] {
+            try {
+                if (const analysis::Function* f = program->function(d.fn)) d.text = decomp::Decompiler(*program, &d.stop).decompile(*f, tweaks, &d.details, true);
+            } catch (const std::bad_alloc&) {
+                d.text = "// There is not enough memory to decompile this function\n";
+            }
+        });
+        d.done = true;
+    });
+}
+
+static void showPseudocode(std::string text, VA fn);
+
+static struct { i64 dis = -1, pseudo = -1; VA fn = 0; } g_synced;
+
+static void synced() { g_synced = {g.disasmView.caretRow(), g.pseudoView.caretRow(), g.selectedFuncVA}; }
+
+static i64 linearRowOf(VA va, bool exact = false) {
+    const analysis::Function* fn = g.program->functionContaining(va);
+    const i64 item = fn && (exact || fn->entry != va) ? g.listing->itemRow(va) : -1;
+    return item >= 0 ? item : g.listing->rowForVA(va);
+}
+
+i64 pseudocodeRowOf(VA va, bool exact) {
+    const analysis::Function* fn = g.pseudocode.empty() ? nullptr : g.program->function(g.selectedFuncVA);
+    const auto& all = g.details.places;
+    if (!fn || all.empty() || (va == fn->entry && !exact)) return -1;
+    const auto at = [&](VA v) { return std::lower_bound(all.begin(), all.end(), v, [](const auto& p, VA x) { return p.first < x; }); };
+    const auto it = at(va);
+    if (it != all.end() && it->first == va) return it->second;
+    auto b = std::upper_bound(fn->blocks.begin(), fn->blocks.end(), va, [](VA v, const analysis::BasicBlock& x) { return v < x.start; });
+    if (b == fn->blocks.begin() || va >= (--b)->end) return -1;
+    if (it != all.end() && it->first < b->end) return it->second;
+    if (it != all.begin() && std::prev(it)->first >= b->start) return std::prev(it)->second;
+    return it != all.end() ? it->second : all.back().second;
+}
+
+static VA addressOfPseudo(i64 row) {
+    const auto& rows = g.details.rows;
+    if (row < 0 || row >= (i64)rows.size()) return 0;
+    for (i64 r = row; r >= 0 && row - r < 4; --r) if (rows[r]) return rows[r];
+    for (i64 r = row; r < (i64)rows.size(); ++r) if (rows[r]) return rows[r];
+    return 0;
+}
+
+static void showInPseudocode(VA va, bool exact = false) {
+    if (g_decompiling && g_decompiling->fn == g.selectedFuncVA && !g_decompiling->again) { g_decompiling->goal = va; return; }
+    if (const i64 row = pseudocodeRowOf(va, exact); row >= 0) g.pseudoView.moveTo(row);
+    else if (va == g.selectedFuncVA) g.pseudoView.moveTo(0);
+}
+
+void syncViews() {
+    if (!g.program || !g.listing || g.pseudocode.empty() || (g_decompiling && !g_decompiling->again)) return;
+    const int mode = g.panes[g.pane];
+    const bool same = g_synced.fn == g.selectedFuncVA;
+    if (mode == kDecompiler && same && g.pseudoView.caretRow() != g_synced.pseudo) {
+        if (const VA va = addressOfPseudo(g.pseudoView.caretRow())) g.disasmView.moveTo(linearRowOf(va));
+    } else if (mode == kLinear && same && g.disasmView.caretRow() != g_synced.dis) {
+        if (const auto va = cursor()) {
+            const analysis::Function* fn = g.program->functionContaining(*va);
+            if (fn && fn->entry == g.selectedFuncVA) showInPseudocode(*va, g.listing->itemRow(*va) == g.disasmView.caretRow());
+        }
+    }
+    synced();
+}
+
+void finishDecompiling() {
+    g_retired.erase(std::remove_if(g_retired.begin(), g_retired.end(), [](const auto& d) { return d->done.load(); }), g_retired.end());
+    if (!g_decompiling || !g_decompiling->done) return;
+    const std::unique_ptr<Decompiling> d = std::move(g_decompiling);
+    if (!g.program || d->fn != g.selectedFuncVA || g.pseudocode.empty()) return;
+    if (d->text.empty()) { startDecompiling(d->fn, d->again, std::move(d->spot)); return; }
+    g.details = std::move(d->details);
+    showPseudocode(std::move(d->text), d->fn);
+    if (d->again) g.pseudoView.refresh((i64)g.pseudoRows.size() - 1);
+    else g.pseudoView.setContent(pseudocodeRows(), pseudocodeRow);
+    if (d->spot) g.pseudoView.restore(*d->spot);
+    else if (d->goal) showInPseudocode(d->goal);
+    synced();
+}
+
+static void decompileShown(const analysis::Function& fn, bool again = false) {
+    if (fn.insns.size() <= decomp::Decompiler::kLarge) {
+        if (g_decompiling) { g_decompiling->stop = true; g_retired.push_back(std::move(g_decompiling)); }
+        std::string text = decomp::Decompiler(*g.program).decompile(fn, tweaksOf(g.image->vaToRVA(fn.entry)), &g.details, true);
+        showPseudocode(std::move(text), fn.entry);
+        return;
+    }
+    again = again && !g.pseudocode.empty() && !(g_decompiling && !g_decompiling->again);
+    startDecompiling(fn.entry, again);
+    if (again) return;
+    g.details = {};
+    showPseudocode("// Decompiling " + std::to_string(fn.insns.size()) + " instructions...\n", fn.entry);
+}
+
+static void showPseudocode(std::string text, VA fn) {
+    auto it = g.edits.find(g.image->vaToRVA(fn));
+    g.pseudocode = std::move(text);
     g.pseudoRows.assign(1, 0);
     for (size_t i = 0; i < g.pseudocode.size(); ++i)
         if (g.pseudocode[i] == '\n') g.pseudoRows.push_back(i + 1);
     g.signature.clear();
     for (i64 r = 0; r + 1 < (i64)g.pseudoRows.size() && g.signature.empty(); ++r)
         if (std::string line = pseudoLine(r); line.compare(0, 2, "//") != 0) g.signature = unmarked(line);
-    if (it != g.edits.end()) placeNumbers(it->second);
+    if (it != g.edits.end() && !(g_decompiling && !g_decompiling->again)) placeNumbers(it->second);
 }
 
 i64 pseudocodeRows() { return g.pseudocode.empty() ? 0 : (i64)g.pseudoRows.size() - 1; }
@@ -370,8 +547,10 @@ static void showPlace(const App::Place& p) {
     if (fn) {
         showFunction(fn);
         g.pseudoView.restore(p.pseudo);
+        if (g_decompiling && g_decompiling->fn == fn->entry && !g_decompiling->again) g_decompiling->spot = p.pseudo;
     }
     g.disasmView.restore(p.dis);
+    synced();
     g.graphReveal = 0;
     g.graphSpot = p.graph;
     if (!showing(p.mode)) g.panes[g.pane] = p.mode;
@@ -401,8 +580,8 @@ static void visit(bool remember, F&& move) {
     g.place = g.places.size() - 1;
 }
 
-static void follow(VA va) {
-    if (const analysis::Function* fn = g.program->functionContaining(va)) { showFunction(fn); g.graphReveal = va; return; }
+static void follow(VA va, bool exact = false) {
+    if (const analysis::Function* fn = g.program->functionContaining(va)) { showFunction(fn); g.graphReveal = va; showInPseudocode(va, exact); return; }
     g.xrefVA = va;
     if (!showing(kLinear)) g.panes[g.pane] = kLinear;
 }
@@ -427,22 +606,23 @@ void jumpToLine(RVA rva, i64 line, int from, int to) {
     });
 }
 
-bool jumpTo(VA va, bool remember) {
+bool jumpTo(VA va, bool remember, bool exact) {
     if (!g.program || !g.listing) return false;
-    i64 row = g.listing->rowForVA(va);
+    i64 row = linearRowOf(va, exact);
     if (row < 0) {
         char buf[96];
         std::snprintf(buf, sizeof(buf), "0x%llX is not in any section", (unsigned long long)va);
         g.status = buf;
         return false;
     }
-    visit(remember, [&] { g.disasmView.scrollTo(row); follow(va); });
+    visit(remember, [&] { g.disasmView.scrollTo(row); follow(va, exact); });
+    synced();
     return true;
 }
 
 void jumpFromXrefs(VA va) {
     const VA of = g.xrefVA;
-    jumpTo(va);
+    jumpTo(va, true, true);
     g.xrefVA = of;
 }
 
@@ -458,7 +638,7 @@ void setMode(size_t pane, int mode) {
     if (!at) return;
     const analysis::Function* fn = g.program->functionContaining(*at);
     if (old == kLinear && fn) {
-        if (fn->entry != g.selectedFuncVA) showFunction(fn);
+        if (fn->entry != g.selectedFuncVA) { showFunction(fn); showInPseudocode(*at); synced(); }
         g.graphReveal = *at;
     } else if (mode == kLinear && g.selectedFunc >= 0 && (!fn || fn->entry != g.selectedFuncVA))
         g.disasmView.scrollTo(g.listing->rowForVA(g.selectedFuncVA));
@@ -535,7 +715,7 @@ void renamed() {
     g.dirty = true;
     g.symbolsDirty = true;
     if (const analysis::Function* fn = g.pseudocode.empty() ? nullptr : g.program->function(g.selectedFuncVA)) {
-        decompileShown(*fn);
+        decompileShown(*fn, true);
         g.pseudoView.refresh((i64)g.pseudoRows.size() - 1);
     }
     if (g.graphFor) g.graph.refresh();
@@ -545,7 +725,7 @@ static void variablesChanged(VA fn) {
     g.dirty = true;
     const analysis::Function* shown = g.pseudocode.empty() || fn != g.selectedFuncVA ? nullptr : g.program->function(fn);
     if (!shown) return;
-    decompileShown(*shown);
+    decompileShown(*shown, true);
     g.pseudoView.refresh((i64)g.pseudoRows.size() - 1);
 }
 
@@ -655,6 +835,7 @@ static void rebuildViews(std::unique_ptr<analysis::Listing> listing) {
     const NameKind kind = nameKind();
     g.disasmView.setNameKind(kind);
     g.pseudoView.setNameKind(kind);
+    g.pseudoView.setLineNumbers(true);
     g.graph.setNameKind(kind);
     g.graph.setRewrite([](VA va, std::string text) {
         static const std::string kPlace = ".:0 ";
@@ -669,8 +850,8 @@ void rebase(VA base) {
     const RVA xref = g.image->vaToRVA(g.xrefVA);
     const Change change;
     g.listing.reset();
-    g.program->rebase(base);
-    rebuildViews(std::make_unique<analysis::Listing>(*g.program));
+    g.program->rebase(base, g.pool.get());
+    rebuildViews(std::make_unique<analysis::Listing>(*g.program, g.pool.get()));
     showPlace(keep);
     g.dirty = true;
     g.xrefVA = g.image->rvaToVA(xref);
@@ -746,6 +927,8 @@ bool saveDatabase(bool as) {
 }
 
 bool saveDatabaseTo(const std::string& path, std::string& err) {
+    waitForPacking();
+    if (!g.packed.size) { err = kNotPacked; return false; }
     if (!analysis::saveDatabase(path, collectEdits(), g.packed, g.packedDebug, err)) return false;
     g.dbPath = path;
     g.dirty  = false;

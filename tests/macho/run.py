@@ -71,7 +71,9 @@ def check(path):
         for l in objdump('--dyld-info'):
             m = re.match(r'(\S+)\s+(\S+)\s+0x([0-9A-Fa-f]+)\s+0x([0-9A-Fa-f]+)\s+(\S+)\s*(.*)$', l)
             if not m: continue
-            if m.group(5) == 'bind': f = m.group(6).split(); imports[int(m.group(3), 16)] = f[2]; dylibs[f[2]] = f[1]
+            f = m.group(6).split()
+            if m.group(5) == 'bind' and f[1] == 'weak' and f[2] in exports: rebased.add((int(m.group(3), 16), exports[f[2]]))
+            elif m.group(5) == 'bind': imports[int(m.group(3), 16)] = f[2]; dylibs[f[2]] = f[1]
             elif m.group(5) == 'rebase': rebased.add((int(m.group(3), 16), int(m.group(6).split()[-1], 16)))
     else:
         for l in objdump('--bind'):

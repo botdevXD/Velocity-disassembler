@@ -223,9 +223,9 @@ int main(int argc, char** argv) {
             const auto& nb = def ? fn.blocks[b].preds : fn.blocks[b].succs;
             if (def ? fn.blocks[b].start == fn.entry : nb.empty()) s.insert(kOpen);
             for (VA v : nb) {
-                const auto it = fn.blockAt.find(v);
-                if (it == fn.blockAt.end()) { if (!def) s.insert(kOpen); }
-                else s.insert(state[it->second].begin(), state[it->second].end());
+                const size_t i = fn.blockIndex(v);
+                if (i == fn.kNoBlock) { if (!def) s.insert(kOpen); }
+                else s.insert(state[i].begin(), state[i].end());
             }
             return s;
         };

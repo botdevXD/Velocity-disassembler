@@ -453,9 +453,10 @@ struct Tools::Impl {
         });
     }
 
-    static std::string pseudocode(const Open& o, const Function& f, Json* refs) {
-        decomp::Decompiler dec(o.program);
+    static std::string pseudocode(const Open& o, const Function& f, Json* refs, Call& c) {
+        decomp::Decompiler dec(o.program, &c.progress.stop);
         const std::string marked = dec.decompile(f, o.tweaks(o.image.vaToRVA(f.entry)), nullptr, true);
+        if (marked.empty()) throw Changed{};
         if (!refs) return unmarked(marked);
         *refs = Json::list();
         std::set<VA> seen{f.entry};
@@ -482,7 +483,7 @@ struct Tools::Impl {
         return reading(c, [&](const Open& o) {
             const Function& f = function(o, addr);
             Json refs;
-            const std::string code = pseudocode(o, f, &refs);
+            const std::string code = pseudocode(o, f, &refs, c);
             return Json().set("addr", hex(f.entry)).set("name", o.program.nameForVA(f.entry)).set("code", code).set("refs", std::move(refs));
         });
     }
@@ -610,7 +611,7 @@ struct Tools::Impl {
                 const Function& f = function(o, q);
                 Json list = Json::list();
                 const size_t from = std::min(offset, f.blocks.size()), to = from + std::min(most, f.blocks.size() - from);
-                const auto addresses = [](const std::vector<VA>& v) { Json l = Json::list(); for (VA x : v) l.add(hex(x)); return l; };
+                const auto addresses = [](std::span<const VA> v) { Json l = Json::list(); for (VA x : v) l.add(hex(x)); return l; };
                 for (size_t i = from; i < to; ++i) {
                     const auto& b = f.blocks[i];
                     const int type = b.term == disasm::FlowKind::Return ? 2 : b.term == disasm::FlowKind::Jump && b.succs.empty() ? 1 : 0;
@@ -628,7 +629,7 @@ struct Tools::Impl {
         return reading(c, [&](const Open& o) {
             const Function& f = function(o, addr);
             Json refs;
-            const std::string code = pseudocode(o, f, &refs);
+            const std::string code = pseudocode(o, f, &refs, c);
             std::string prototype;
             for (size_t at = 0; at < code.size() && prototype.empty();) {
                 const size_t e = std::min(code.find('\n', at), code.size());
@@ -938,7 +939,8 @@ struct Tools::Impl {
                 const u32 at = (u32)o.image.vaToRVA(from);
                 const u8* mem = o.image.imageData();
                 const Section* sec = o.image.sectionForVA(from);
-                const size_t left = sec ? sec->rva + std::max(sec->virtualSize, sec->rawSize) - at : 0;
+                const u64 end = sec ? sec->rva + (sec->virtualSize ? std::min<u64>(sec->virtualSize, sec->rawSize) : sec->rawSize) : 0;
+                const size_t left = end > at ? static_cast<size_t>(end - at) : 0;
                 const disasm::Disassembler dis(o.image.bitness());
                 Query q;
                 q.kind = Query::Kind::Bytes;
@@ -1053,7 +1055,7 @@ struct Tools::Impl {
                         const auto [it, fresh] = variables.try_emplace(f.entry);
                         if (fresh) {
                             decomp::Details d;
-                            decomp::Decompiler(o.program).decompile(f, o.tweaks(o.image.vaToRVA(f.entry)), &d);
+                            if (decomp::Decompiler(o.program, &c.progress.stop).decompile(f, o.tweaks(o.image.vaToRVA(f.entry)), &d).empty()) throw Changed{};
                             it->second = std::move(d.vars);
                         }
                         auto& all = it->second;

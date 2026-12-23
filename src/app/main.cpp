@@ -329,6 +329,7 @@ int main(int argc, char** argv) {
         std::printf("  --rename 0xVA NAME name a function or address (can be repeated, \"\" for the default)\n");
         std::printf("  --save-db FILE     save the names and the file itself as a database\n");
         std::printf("  --xrefs 0xVA       list cross-references to VA (can be repeated)\n");
+        std::printf("  --rtti             list the names that come from RTTI: classes, vftables, thrown types\n");
         std::printf("  --strings TEXT N   print N strings that contain TEXT (\"\" for all)\n");
         std::printf("  --find-text TEXT   search the listing for text (all --find options can be repeated)\n");
         std::printf("  --find-regex RE    the same with a regular expression\n");
@@ -348,6 +349,7 @@ int main(int argc, char** argv) {
     std::vector<VA> xrefVAs;
     std::string strFind;
     size_t   strCount = 0;
+    bool     doRtti = false;
     bool     doStrings = false;
     std::vector<std::pair<VA, i64>> lists;
     std::vector<std::pair<std::string, std::string>> finds;
@@ -372,6 +374,7 @@ int main(int argc, char** argv) {
         else if (a == "--sample" && i + 1 < argc)  sample = std::strtoull(argv[++i], nullptr, 0);
         else if (a == "--sample-out" && i + 1 < argc) sampleOut = argv[++i];
         else if (a == "--xrefs" && i + 1 < argc)   xrefVAs.push_back(std::strtoull(argv[++i], nullptr, 0));
+        else if (a == "--rtti") doRtti = true;
         else if (a == "--strings" && i + 2 < argc) { strFind = argv[++i]; strCount = std::strtoull(argv[++i], nullptr, 0); doStrings = true; }
         else if (a == "--find-stray") finds.push_back({a, ""});
         else if ((a == "--find-text" || a == "--find-regex" || a == "--find-value" || a == "--find-bytes") && i + 1 < argc) { finds.push_back({a, argv[i + 1]}); ++i; }
@@ -401,13 +404,14 @@ int main(int argc, char** argv) {
     const bool isDb = analysis::isDatabase(path);
     analysis::Database   db;
     analysis::PackedFile packed, packedDebug;
-    std::vector<u8>      raw;
+    FileBytes            raw;
     if (isDb ? !analysis::loadDatabase(path, db, packed, packedDebug, err) || !analysis::unpackFile(packed, raw, pool, err)
-             : (raw = readFile(path, err)).empty()) { VELOCITY_DISM_ERR("load failed: %s", err.c_str()); return 3; }
+             : (raw = readFile(path, err, &pool)).empty()) { VELOCITY_DISM_ERR("load failed: %s", err.c_str()); return 3; }
     if (!isDb) db.source = path;
     if (looksLikeSystemPath(db.source) && !force) { VELOCITY_DISM_ERR("refusing to analyze a system file: %s", db.source.c_str()); return 2; }
     if (!isDb && !saveDb.empty() && !analysis::packFile(raw, packed, pool, err)) { VELOCITY_DISM_ERR("%s", err.c_str()); return 3; }
-    auto img = Image::fromBytes(std::move(raw), db.source, err);
+    auto img = Image::fromBytes(raw, db.source, err, &pool);
+    raw = {};
     if (!img) { VELOCITY_DISM_ERR("load failed: %s", err.c_str()); return 3; }
 
     printSummary(*img);
@@ -425,7 +429,7 @@ int main(int argc, char** argv) {
                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), id && pdb::matches(pdbPath, *id) ? "made with this program" : "NOT made with this program");
         if (!saveDb.empty() && !analysis::packFile(debug->save(), packedDebug, pool, err)) { VELOCITY_DISM_ERR("%s", err.c_str()); return 3; }
     } else if (packedDebug.size) {
-        std::vector<u8> bytes;
+        FileBytes bytes;
         if (!analysis::unpackFile(packedDebug, bytes, pool, err) || !(debug = DebugInfo::load(bytes, err))) { VELOCITY_DISM_ERR("load failed: %s", err.c_str()); return 3; }
     }
     prog.setDebug(debug);
@@ -437,17 +441,18 @@ int main(int argc, char** argv) {
     std::printf("  basic blocks : %zu\n", st.basicBlocks);
     std::printf("  instructions : %zu\n", st.instructions);
     std::printf("  rounds       : %zu\n", st.rounds);
+    std::printf("  classes      : %zu\n", st.classes);
     std::printf("  threads      : %u\n", st.threads);
     std::printf("  time         : %.3f s  (%.0f insns/s)\n\n", st.seconds,
                 st.seconds > 0 ? st.instructions / st.seconds : 0.0);
 
     if (isDb) {
-        prog.rebase(db.base);
+        prog.rebase(db.base, &pool);
         prog.setNames(db.names);
         std::printf("== Database: %zu names, %zu changed functions, base 0x%llX, from %s ==\n", prog.names().size(),
                     db.functions.size(), (unsigned long long)db.base, db.source.c_str());
     }
-    if (doRebase) prog.rebase(newBase);
+    if (doRebase) prog.rebase(newBase, &pool);
     for (const auto& [va, name] : renames) {
         const std::string why = prog.rename(va, name);
         std::printf("rename 0x%llX: %s\n", (unsigned long long)va, why.empty() ? prog.refName(va).c_str() : why.c_str());
@@ -463,13 +468,18 @@ int main(int argc, char** argv) {
     if (!exportAsm_.empty()) exportAsm(prog, *img, exportAsm_, pool);
     int rc = 0;
     if (!lists.empty() || check || !xrefVAs.empty() || !finds.empty()) {
-        analysis::Listing list(prog);
+        analysis::Listing list(prog, &pool);
         std::printf("== Listing: %lld rows, index %.1f MB ==\n", (long long)list.rowCount(),
                     list.memoryBytes() / 1048576.0);
         for (auto& [va, n] : lists) printListing(list, va, n);
         if (check) rc = checkListing(prog, list);
         for (VA va : xrefVAs) printXrefs(prog, list, va);
         for (const auto& [how, what] : finds) printFound(prog, list, pool, how, what);
+    }
+    if (doRtti) {
+        std::printf("== RTTI: %zu classes, %zu vftables ==\n", prog.rtti().classes, prog.rtti().tables);
+        for (const auto& [rva, name] : prog.rtti().names)
+            std::printf("  0x%llX %s\t%s\n", (unsigned long long)img->rvaToVA(rva), name.c_str(), prog.fullName(img->rvaToVA(rva)).c_str());
     }
     if (doStrings) printStrings(prog, pool, strFind, strCount);
     if (sample) rc = sampleDecompile(prog, pool, sample, 60, sampleOut);

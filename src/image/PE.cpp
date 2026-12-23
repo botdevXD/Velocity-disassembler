@@ -9,13 +9,13 @@ namespace velocity_dism {
 using namespace pe;
 
 template <class T>
-static bool rawGet(const std::vector<u8>& raw, size_t off, T& out) {
+static bool rawGet(std::span<const u8> raw, size_t off, T& out) {
     if (off + sizeof(T) > raw.size()) return false;
     std::memcpy(&out, raw.data() + off, sizeof(T));
     return true;
 }
 
-bool Image::parse(std::string& err) {
+bool Image::parse(std::string& err, ThreadPool* pool) {
     DosHeader dos;
     if (!rawGet(raw_, 0, dos) || dos.e_magic != kDosMagic) {
         err = "not a PE file (bad DOS magic)";
@@ -103,7 +103,7 @@ bool Image::parse(std::string& err) {
     }
 
     origBase_ = imageBase_;
-    buildMappedImage();
+    buildMappedImage(pool);
     parseImports();
     parseExports();
     parseRelocs();
@@ -114,31 +114,42 @@ bool Image::parse(std::string& err) {
     return true;
 }
 
-void Image::buildMappedImage() {
-    mapped_.assign(sizeOfImage_, 0);
-
-    size_t hdrCopy = std::min<size_t>(sizeOfHeaders_, raw_.size());
-    if (hdrCopy > mapped_.size()) hdrCopy = mapped_.size();
-    std::memcpy(mapped_.data(), raw_.data(), hdrCopy);
+void Image::buildMappedImage(ThreadPool* pool) {
+    struct Part { size_t to, from, size; };
+    std::vector<Part> parts{{0, 0, std::min<size_t>({sizeOfHeaders_, raw_.size(), sizeOfImage_})}};
 
     size_t fhOff  = fileHdrOffset_ + 4;
     FileHeader fh;
-    if (!rawGet(raw_, fhOff, fh)) return;
-    size_t secOff = fhOff + sizeof(FileHeader) + fh.SizeOfOptionalHeader;
-    for (u16 i = 0; i < numSections_; ++i) {
+    const bool known = rawGet(raw_, fhOff, fh);
+    size_t secOff = fhOff + sizeof(FileHeader) + (known ? fh.SizeOfOptionalHeader : 0);
+    for (u16 i = 0; known && i < numSections_; ++i) {
         SectionHeader sh;
         if (!rawGet(raw_, secOff + i * sizeof(SectionHeader), sh)) break;
-        if (sh.VirtualAddress >= mapped_.size()) continue;
+        if (sh.VirtualAddress >= sizeOfImage_) continue;
         size_t copySize = std::min<size_t>(sh.SizeOfRawData, sh.VirtualSize ? sh.VirtualSize : sh.SizeOfRawData);
-        copySize = std::min<size_t>(copySize, mapped_.size() - sh.VirtualAddress);
+        copySize = std::min<size_t>(copySize, sizeOfImage_ - sh.VirtualAddress);
         if (sh.PointerToRawData == 0 || sh.SizeOfRawData == 0) continue;
         if (sh.PointerToRawData + copySize > raw_.size())
             copySize = (sh.PointerToRawData < raw_.size())
                            ? raw_.size() - sh.PointerToRawData : 0;
-        if (copySize)
-            std::memcpy(mapped_.data() + sh.VirtualAddress,
-                        raw_.data() + sh.PointerToRawData, copySize);
+        if (copySize) parts.push_back({sh.VirtualAddress, sh.PointerToRawData, copySize});
     }
+
+    constexpr size_t kPiece = 4u << 20;
+    mapped_.resize(sizeOfImage_);
+    const auto piece = [&](size_t i, unsigned) {
+        const size_t from = i * kPiece, to = std::min<size_t>(from + kPiece, mapped_.size());
+        size_t covered = 0;
+        for (const Part& p : parts) covered = std::max(covered, p.to <= from && p.to + p.size >= to ? to - from : 0);
+        if (!covered) std::memset(mapped_.data() + from, 0, to - from);
+        for (const Part& p : parts) {
+            const size_t a = std::max(from, p.to), b = std::min(to, p.to + p.size);
+            if (a < b) std::memcpy(mapped_.data() + a, raw_.data() + p.from + (a - p.to), b - a);
+        }
+    };
+    const size_t pieces = (mapped_.size() + kPiece - 1) / kPiece;
+    if (pool) pool->parallelWork(0, pieces, 1, piece);
+    else for (size_t i = 0; i < pieces; ++i) piece(i, 0);
 }
 
 void Image::parseImports() {

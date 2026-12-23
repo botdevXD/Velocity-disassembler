@@ -1,5 +1,6 @@
 #pragma once
 #include "analysis/Program.h"
+#include <atomic>
 #include <map>
 #include <set>
 #include <string>
@@ -41,15 +42,20 @@ struct Details {
     std::string           ret, retWhere;
     std::vector<Variable> vars;
     std::vector<Field>    fields;
+    std::vector<std::pair<VA, u32>> places;
+    std::vector<VA>       rows;
 };
 
 class Decompiler {
 public:
-    explicit Decompiler(const analysis::Program& prog) : prog_(prog) {}
+    static constexpr size_t kLarge = 6000;
+
+    explicit Decompiler(const analysis::Program& prog, const std::atomic<bool>* stop = nullptr) : prog_(prog), stop_(stop) {}
     std::string decompile(const analysis::Function& fn, const Tweaks& tweaks = {}, Details* details = nullptr, bool marked = false);
 
 private:
     const analysis::Program& prog_;
+    const std::atomic<bool>* stop_;
 };
 
 }

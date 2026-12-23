@@ -427,7 +427,7 @@ std::vector<u8> DebugInfo::save() const {
     return out;
 }
 
-std::shared_ptr<DebugInfo> DebugInfo::load(const std::vector<u8>& data, std::string& err) {
+std::shared_ptr<DebugInfo> DebugInfo::load(std::span<const u8> data, std::string& err) {
     Cursor c{data.data(), data.data() + data.size()};
     auto d = std::make_shared<DebugInfo>();
     const u32 format = c.get<u32>();

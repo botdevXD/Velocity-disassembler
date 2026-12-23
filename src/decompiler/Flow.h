@@ -6,6 +6,7 @@
 #include "decompiler/Proto.h"
 #include "decompiler/Types.h"
 #include <array>
+#include <atomic>
 #include <functional>
 #include <map>
 #include <set>
@@ -30,7 +31,21 @@ struct Block {
     std::vector<std::pair<i64, int>> cases;
     int                      other = -1;
     bool                     gone = false;
+    bool                     keep = false, apart = false;
+    std::vector<int>         tries;
 };
+
+struct Trap {
+    const analysis::Guard* guard = nullptr;
+    int                    handler = -1;
+    int                    parent = -1;
+    std::vector<int>       around;
+};
+
+bool isTry(const ir::Stmt& s);
+bool isThrow(const ir::Stmt& s);
+bool isCaught(const ir::Stmt& s);
+
 
 enum class DK : u8 { Entry, Stmt, Phi, Undef };
 
@@ -65,7 +80,9 @@ struct Place {
 
 class Flow {
 public:
-    Flow(const analysis::Program& prog, const analysis::Function& fn);
+    struct Stopped {};
+    struct TooBig {};
+    Flow(const analysis::Program& prog, const analysis::Function& fn, const std::atomic<bool>* stop = nullptr);
     void run();
 
     const analysis::Program&  prog;
@@ -81,6 +98,7 @@ public:
     const analysis::Function* callee(const ir::Expr& call) const;
 
     std::vector<Block>    B;
+    std::vector<Trap>     traps;
     std::vector<SsaVar>   V;
     std::map<i64, Slot>   slots;
     i64                   minSp = 0;
@@ -107,11 +125,24 @@ public:
     bool inLoop(int blk, int loop) const;
 
 private:
+    void check() const { if (stop_ && *stop_) throw Stopped{}; }
+    const std::atomic<bool>* stop_;
+
     struct RegState { u8 k = 0; i64 v = 0; };
     using State = std::array<RegState, 16>;
     struct CallInfo { i64 sp = 0; std::vector<Place> args; int stack = 0, fixed = -1; bool known = false, typed = false; std::set<i64> stored; };
 
     void build();
+    void emit(const analysis::Function& f, Lifter& lifter, const std::vector<char>& live, std::unordered_map<VA, int>& at, const std::function<bool(int, VA)>& leave);
+    void addTraps(std::unordered_map<VA, int>& at, const std::vector<int>& back);
+    std::vector<int> closes_;
+    std::vector<char> starts_;
+    void placeGates(std::vector<std::vector<int>>& holds, std::vector<char>& calls, std::vector<char>& faults);
+    void dropThrows();
+    void shape();
+    std::vector<std::vector<int>> ghosts_;
+    struct Carry { int pushes = 0; std::set<i64> stored; std::map<i64, i64> given; };
+    std::vector<Carry> carry_;
     int  newBlock(VA start);
     void link(int from, int to);
     void hoistFlagLoads();

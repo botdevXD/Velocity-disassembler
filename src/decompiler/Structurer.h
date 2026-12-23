@@ -9,12 +9,13 @@ struct Node;
 using Seq = std::vector<std::unique_ptr<Node>>;
 
 struct Node {
-    enum class K : u8 { Stmt, If, While, DoWhile, For, Switch, Goto, Break, Continue, Label };
+    enum class K : u8 { Stmt, If, While, DoWhile, For, Switch, Goto, Break, Continue, Label, Try };
     struct Case { std::vector<i64> values; bool other = false; Seq body; };
 
     K                 k = K::Stmt;
     const ir::Stmt*   st = nullptr;
     const ir::Stmt*   init = nullptr;
+    std::vector<const ir::Stmt*> tests;
     ir::ExprPtr       cond;
     Seq               body, other;
     std::vector<Case> cases;
@@ -41,13 +42,15 @@ private:
 
     void tidy(Seq& s, bool loopEnd);
     void toFor(Seq& s, std::vector<ir::ExprPtr>& known);
-    void shapeLoop(Node& n, Seq& before);
+    bool shapeLoop(Node& n, Seq& in, size_t at);
     void countRefs(const Seq& s);
 
     const Flow&                   f_;
     std::vector<std::vector<int>> kids_;
     std::vector<char>             placed_;
     std::vector<char>             open_;
+    std::vector<char>             alone_;
+    std::vector<int>              size_;
 };
 
 bool leaves(const Seq& s);

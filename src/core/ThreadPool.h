@@ -61,6 +61,11 @@ public:
 
     template <class Body>
     void parallelFor(std::size_t begin, std::size_t end, Body&& body) {
+        parallelWork(begin, end, 0, [&](std::size_t i, unsigned) { body(i); });
+    }
+
+    template <class Body>
+    void parallelWork(std::size_t begin, std::size_t end, std::size_t step, Body&& body) {
         if (end <= begin) return;
         struct State {
             std::atomic<std::size_t> next, remaining;
@@ -72,16 +77,16 @@ public:
         st->next = begin;
         st->remaining = end - begin;
 
-        const std::size_t grain = std::max<std::size_t>(1, (end - begin) / (threads_ * 8));
+        const std::size_t grain = step ? step : std::max<std::size_t>(1, (end - begin) / (threads_ * 8));
         auto* fn = &body;
 
-        auto chunkWorker = [st, fn, end, grain] {
+        auto chunkWorker = [st, fn, end, grain](unsigned worker) {
             for (;;) {
                 const std::size_t start = st->next.fetch_add(grain);
                 if (start >= end) break;
                 const std::size_t stop = std::min(start + grain, end);
                 try {
-                    for (std::size_t i = start; i < stop; ++i) (*fn)(i);
+                    for (std::size_t i = start; i < stop; ++i) (*fn)(i, worker);
                 } catch (...) {
                     std::lock_guard<std::mutex> lk(st->mtx);
                     if (!st->error) st->error = std::current_exception();
@@ -92,7 +97,8 @@ public:
                 }
             }
         };
-        for (unsigned t = 0; t < threads_; ++t) submit(chunkWorker);
+        const std::size_t tasks = std::min<std::size_t>(threads_, (end - begin + grain - 1) / grain);
+        for (unsigned t = 0; t < tasks; ++t) submit(chunkWorker, t);
 
         std::unique_lock<std::mutex> lk(st->mtx);
         st->done.wait(lk, [&] { return st->remaining.load() == 0; });

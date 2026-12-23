@@ -2,7 +2,11 @@
 #include "decompiler/Flow.h"
 #include "decompiler/Printer.h"
 #include "core/Names.h"
+#include <algorithm>
 #include <cctype>
+#include <chrono>
+#include <mutex>
+#include <thread>
 #include <unordered_set>
 
 namespace velocity_dism::decomp {
@@ -34,12 +38,34 @@ std::string variableProblem(const analysis::Program& prog, const std::vector<Var
 }
 
 std::string Decompiler::decompile(const analysis::Function& fn, const Tweaks& tweaks, Details* details, bool marked) {
-    if (fn.blocks.empty() || !fn.blockAt.count(fn.entry)) return "// no code\n";
-    Flow flow(prog_, fn);
-    flow.run();
+    if (fn.blocks.empty() || !fn.block(fn.entry)) return "// no code\n";
+    static std::mutex giants;
+    std::unique_lock<std::mutex> alone(giants, std::defer_lock);
+    while (fn.insns.size() > kLarge * 3 && !alone.try_lock()) {
+        if (stop_ && *stop_) return {};
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    Flow flow(prog_, fn, stop_);
+    try {
+        flow.run();
+    } catch (const Flow::Stopped&) {
+        return {};
+    } catch (const Flow::TooBig&) {
+        return "// This function is too big to decompile (" + std::to_string(fn.insns.size()) + " instructions)\n";
+    }
     Printer printer(flow, tweaks);
     std::string text = printer.run();
-    if (details) *details = {printer.args(), printer.returnType(), printer.returnWhere(), printer.variables(), printer.fields()};
+    u32 skipped = 0;
+    if (fn.cut) { ++skipped; text = "// Only the first " + std::to_string(fn.insns.size()) + " instructions of this function were analyzed\n" + text; }
+    if (details) {
+        *details = {printer.args(), printer.returnType(), printer.returnWhere(), printer.variables(), printer.fields(), printer.places(), {}};
+        details->rows.assign((size_t)std::count(text.begin(), text.end(), '\n') + 1, 0);
+        for (auto& [va, row] : details->places) {
+            row += skipped;
+            if (row < details->rows.size() && !details->rows[row]) details->rows[row] = va;
+        }
+        std::stable_sort(details->places.begin(), details->places.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    }
     return marked ? text : unmarked(text);
 }
 

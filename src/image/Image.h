@@ -1,8 +1,11 @@
 #pragma once
+#include "core/Raw.h"
+#include "core/ThreadPool.h"
 #include "core/Types.h"
 #include "pe/PEFormat.h"
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -39,12 +42,14 @@ struct ExportedSymbol {
     bool isForwarder = false;
 };
 
-std::vector<u8> readFile(const std::string& path, std::string& err);
+using FileBytes = RawVector<u8>;
+
+FileBytes readFile(const std::string& path, std::string& err, ThreadPool* pool = nullptr);
 
 class Image {
 public:
     static std::unique_ptr<Image> load(const std::string& path, std::string& err);
-    static std::unique_ptr<Image> fromBytes(std::vector<u8> raw, const std::string& path, std::string& err);
+    static std::unique_ptr<Image> fromBytes(std::span<const u8> raw, const std::string& path, std::string& err, ThreadPool* pool = nullptr);
 
     Format  format()      const { return format_; }
     bool    sysv()        const { return format_ == Format::MachO && is64(); }
@@ -118,10 +123,10 @@ public:
     const std::vector<std::pair<u32, u32>>& landingPads() const { return pads_; }
 
 private:
-    bool parse(std::string& err);
+    bool parse(std::string& err, ThreadPool* pool);
     bool parseMachO(std::string& err);
     friend struct MachOReader;
-    void buildMappedImage();
+    void buildMappedImage(ThreadPool* pool);
     void parseImports();
     void parseExports();
     void parseRelocs();
@@ -129,8 +134,8 @@ private:
     std::string cstrAtRVA(RVA rva) const;
 
     std::string      path_;
-    std::vector<u8>  raw_;
-    std::vector<u8>  mapped_;
+    std::span<const u8> raw_;
+    RawVector<u8>    mapped_;
 
     Format  format_        = Format::PE;
     Bitness bitness_       = Bitness::Bits64;

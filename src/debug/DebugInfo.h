@@ -3,6 +3,7 @@
 #include "core/Types.h"
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -91,7 +92,7 @@ public:
     std::vector<u32> starts() const;
 
     std::vector<u8> save() const;
-    static std::shared_ptr<DebugInfo> load(const std::vector<u8>& data, std::string& err);
+    static std::shared_ptr<DebugInfo> load(std::span<const u8> data, std::string& err);
 
 private:
     friend class PdbReader;

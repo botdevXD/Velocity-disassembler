@@ -1,6 +1,7 @@
 #pragma once
 #include "imgui.h"
 #include <functional>
+#include <string>
 #include <vector>
 #include <windows.h>
 
@@ -13,6 +14,7 @@ void destroy();
 HWND  handle();
 float scale();
 bool  closeAsked();
+std::wstring dropped();
 bool  maximized();
 void  minimize();
 void  toggleMaximized();

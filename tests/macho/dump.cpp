@@ -8,16 +8,16 @@ int main(int argc, char** argv) {
     if (argc < 3) return 2;
     std::string err;
     if (!std::strcmp(argv[1], "--cut")) {
-        const std::vector<u8> all = readFile(argv[2], err);
+        const FileBytes all = readFile(argv[2], err);
         const int steps = argc > 3 ? std::atoi(argv[3]) : 200;
         u64 seed = 88172645463325252ull;
         const auto rnd = [&] { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; return seed; };
         int loaded = 0;
         for (int i = 0; i < steps; ++i) {
-            std::vector<u8> v = all;
+            FileBytes v = all;
             if (i % 3 == 0) v.resize(1 + rnd() % v.size());
             for (int k = 0; i % 3 && k < 1 + i % 5; ++k) v[rnd() % std::min<size_t>(v.size(), i % 3 == 1 ? 4096 : v.size())] = (u8)rnd();
-            if (Image::fromBytes(std::move(v), "x", err)) ++loaded;
+            if (Image::fromBytes(v, "x", err)) ++loaded;
         }
         std::printf("%d damaged files, %d still load\n", steps, loaded);
         return 0;

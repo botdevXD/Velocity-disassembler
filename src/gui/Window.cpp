@@ -5,11 +5,14 @@
 #include <cmath>
 #include <d3d11.h>
 #include <dwmapi.h>
+#include <shellapi.h>
+#include <utility>
 #include <windowsx.h>
 
 #pragma comment(lib, "d3d11.lib")
 #pragma comment(lib, "dxgi.lib")
 #pragma comment(lib, "dwmapi.lib")
+#pragma comment(lib, "shell32.lib")
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND, UINT, WPARAM, LPARAM);
 
@@ -24,6 +27,7 @@ static ID3D11RenderTargetView* g_rtv = nullptr;
 static UINT                    g_newW = 0, g_newH = 0;
 static float                   g_dpi = 1.0f;
 static bool                    g_close = false, g_maxDown = false, g_inFrame = false;
+static std::wstring            g_dropped;
 static TitleBar                g_bar;
 static std::function<void()>   g_frame;
 static constexpr UINT_PTR      kTimer = 1;
@@ -34,6 +38,7 @@ bool  maximized() { return IsZoomed(g_hwnd) != 0; }
 void  minimize()  { ShowWindow(g_hwnd, SW_MINIMIZE); }
 void  toggleMaximized() { ShowWindow(g_hwnd, maximized() ? SW_RESTORE : SW_MAXIMIZE); }
 bool  closeAsked() { const bool c = g_close; g_close = false; return c; }
+std::wstring dropped() { return std::exchange(g_dropped, {}); }
 void  setTitleBar(TitleBar bar) { g_bar = std::move(bar); }
 
 static void createTarget() {
@@ -170,6 +175,15 @@ static LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM w, LPARAM l) {
     case WM_SYSCOMMAND:
         if ((w & 0xFFF0) == SC_KEYMENU) return 0;
         break;
+    case WM_DROPFILES: {
+        const HDROP drop = reinterpret_cast<HDROP>(w);
+        std::wstring path(DragQueryFileW(drop, 0, nullptr, 0) + 1, L'\0');
+        path.resize(DragQueryFileW(drop, 0, path.data(), (UINT)path.size()));
+        DragFinish(drop);
+        g_dropped = std::move(path);
+        SetForegroundWindow(h);
+        return 0;
+    }
     case WM_CLOSE:
         g_close = true;
         return 0;
@@ -209,6 +223,9 @@ bool create(HINSTANCE inst, int show, const wchar_t* title) {
     DwmExtendFrameIntoClientArea(g_hwnd, &shadow);
     SetWindowPos(g_hwnd, nullptr, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
     if (!createDevice()) { destroy(); return false; }
+    constexpr UINT kCopyGlobalData = 0x0049;
+    for (UINT msg : {(UINT)WM_DROPFILES, (UINT)WM_COPYDATA, kCopyGlobalData}) ChangeWindowMessageFilterEx(g_hwnd, msg, MSGFLT_ALLOW, nullptr);
+    DragAcceptFiles(g_hwnd, TRUE);
 
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();

@@ -117,7 +117,7 @@ bool sameValue(u64 v, u64 held, int bits) {
 
 static bool valueInCode(const Image& img, const disasm::Disassembler& dis, const disasm::Instruction& in, const Query& q, bool address) {
     const u64 v = q.value;
-    if (!address && v != 1 && !std::memchr(in.bytes, (u8)v, in.length)) return false;
+    if (!address && v != 1 && !std::memchr(in.bytes, (u8)v, in.length) && !std::memchr(in.bytes, 0x62, in.length)) return false;
     ZydisDecodedInstruction d;
     ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT];
     if (!dis.reDecode(in, d, ops)) return false;
@@ -419,7 +419,7 @@ RegisterEffect registerEffect(const Program& prog, const Function& fn, const dis
         }
     }
 
-    const bool leaves = (in.isUncondJump() || in.isCondJump()) && (in.hasTarget ? !fn.block(in.target) : !fn.switchAt(in.address));
+    const bool leaves = (in.isUncondJump() || (in.isCondJump() && !in.neverJumps())) && (in.hasTarget ? !fn.block(in.target) : !fn.switchAt(in.address));
     if (!in.isCall() && !leaves) return fx;
     int gpr = -1, vec = -1;
     switch (ZydisRegisterGetClass(w)) {
@@ -463,8 +463,8 @@ RegisterTrace traceRegister(const Program& prog, const Function& fn, VA at, Zydi
         const auto& to = definition ? b.preds : b.succs;
         if (!definition && to.empty()) out.open = true;
         for (VA v : to) {
-            const auto it = fn.blockAt.find(v);
-            if (it != fn.blockAt.end()) { if (!seen[it->second]) todo.push({far, it->second}); }
+            const size_t i = fn.blockIndex(v);
+            if (i != Function::kNoBlock) { if (!seen[i]) todo.push({far, i}); }
             else if (!definition) out.open = true;
         }
     };

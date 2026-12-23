@@ -27,7 +27,7 @@ static u64 hashOf(const void* data, size_t n) {
     return h;
 }
 
-bool packFile(const std::vector<u8>& raw, PackedFile& out, ThreadPool& pool, std::string& err) {
+bool packFile(std::span<const u8> raw, PackedFile& out, ThreadPool& pool, std::string& err) {
     out.size = raw.size();
     out.blocks.assign((raw.size() + PackedFile::kBlock - 1) / PackedFile::kBlock, {});
     std::atomic<bool> ok{true};
@@ -53,7 +53,7 @@ bool packFile(const std::vector<u8>& raw, PackedFile& out, ThreadPool& pool, std
     return ok;
 }
 
-bool unpackFile(const PackedFile& in, std::vector<u8>& raw, ThreadPool& pool, std::string& err) {
+bool unpackFile(const PackedFile& in, FileBytes& raw, ThreadPool& pool, std::string& err) {
     raw.resize(in.size);
     std::atomic<bool> ok{true};
     pool.parallelFor(0, in.blocks.size(), [&](size_t i) {

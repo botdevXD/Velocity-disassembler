@@ -23,24 +23,30 @@ You get two programs:
 - Linear view of the whole image, every section included, not just the current function
 - Control flow graph of a function
 - Pseudocode with typed variables, strings, global names, structure offsets, loops and `switch`
-- Up to three views side by side, with panels you can dock where you like
+- Up to three views side by side, with panels you can dock where you like. The linear view and the pseudocode follow each other's cursor
+- Line numbers in the pseudocode
+- `try`/`catch` and `__try`/`__except` in Windows programs, with the code of the handlers and the type they catch
 - Panels for functions, imports, exports, strings, segments, references, raw bytes and the structures a function uses
 
 **Working in it**
 
 - Rename functions, globals, variables and parameters
-- Double click a name to go to it, with back and forward
+- Double click a name to go to it, with back and forward. A reference takes you to its instruction and to the matching line of the pseudocode
 - Go to any address, RVA or name
 - Rebase the program: addresses and generated names follow
 - Cross-references from code, data and `.pdata`
 - Search for text, regular expressions, constants and byte patterns with `??`
 - Show constants in hex or decimal
 - Reset the pointer type of a variable
+- Fake code in obfuscated programs is found and left out: jumps whose condition always has the same result, jumps over junk bytes, and code that could never run. The junk stays visible as data in the listing
+- Functions with more than 6,000 instructions are decompiled in the background, so the window stays usable
 - C++ names are demangled
+- C++ classes are read from RTTI: vftables, type descriptors, base classes and thrown types get their names without a PDB, and every field is labelled. Mac programs get their type info and vtables named the same way
 - Export all pseudocode to a `.c` file or the whole disassembly to a text file
 
 **Speed**
 
+- A 160 MB program with 365,000 functions and 26 million instructions opens in 1 to 1.5 seconds on a Ryzen 9 5950X with 16 threads
 - Analysis and export run on several threads. The default is half of your logical processors, change it in **Analysis > Threads...**
 
 **MCP server**
@@ -90,11 +96,11 @@ cmake -S . -B build -DFETCHCONTENT_SOURCE_DIR_ZYDIS=C:/src/zydis -DFETCHCONTENT_
 
 ## Use the app
 
-1. Start `velocity_dism.exe` and open a program with **File > Open...**, or pass the file on the command line.
+1. Start `velocity_dism.exe` and drop a program on the window. **File > Open...** and passing the file on the command line work too.
 2. Pick a function on the left. **Space** switches between graph and linear, **F5** shows the pseudocode.
 3. **Ctrl+S** saves your work as a `.veldb`. Open that file, or the program again, to continue.
 
-To add a PDB, use **File > Load PDB file...**. It stays in the database. You get a warning if the PDB belongs to a different build.
+To add a PDB, drop it on the window or use **File > Load PDB file...**. It stays in the database. You get a warning if the PDB belongs to a different build.
 
 | Key | Action |
 | --- | --- |
@@ -129,6 +135,7 @@ velocity_dism_cli.exe program.exe --decompile 0x140001000
 | `--disasm 0xVA` | Disassembly of a function, by block |
 | `--decompile 0xVA` | Pseudocode of a function |
 | `--xrefs 0xVA` | References to an address |
+| `--rtti` | Names that come from RTTI |
 | `--strings TEXT N` | Strings that contain a text |
 | `--find-text`, `--find-regex`, `--find-value`, `--find-bytes` | Search the program |
 | `--pdb FILE` | Use a PDB, `auto` takes the matching one next to the program |
@@ -164,8 +171,11 @@ There are 28 tools:
 - x86 and x86-64 only. Files with nothing but ARM code are refused with a message
 - 32-bit Mac programs are read, but this is not tested
 - No debugger, no patching, no scripting, and types can't be edited by hand
-- Big programs need memory: one of 160 MB takes about 3.5 GB
+- Big programs need memory: one of 160 MB takes about 2.3 GB while it loads
+- A function is analyzed up to 300,000 instructions. The pseudocode says so when the rest is missing
 - Pseudocode is a reconstruction. Check it against the disassembly when a detail matters
+- `try`/`catch` is not shown for Mac programs yet, and `__finally` blocks and the destructors that run while an exception passes are not shown anywhere
+- Code that a compiler moved out of or into a `try` can end up on the wrong side of its brace when the call there cannot throw
 
 ## Source
 
@@ -186,7 +196,7 @@ There are 28 tools:
 The checks are not part of the normal build, so name the ones you want:
 
 ```powershell
-cmake --build build --config Release --target gui_check --target graph_check --target codeview_check --target search_check --target pdb_dump --target macho_dump
+cmake --build build --config Release --target gui_check --target graph_check --target codeview_check --target search_check --target pdb_dump --target macho_dump --target constants_check
 ```
 
 The most useful one decompiles a library, compiles the pseudocode again and compares what both versions do. It needs Python and the Visual Studio compiler:
@@ -201,4 +211,32 @@ This one starts the app and compares the MCP server's answers with the command l
 python tests/mcp/run.py build/bin/Release build/roundtrip/subject.dll
 ```
 
-The scripts in `tests/pdb` and `tests/macho` also need LLVM in `C:\Program Files\LLVM`.
+This one compiles random C code and checks that every block of it shows up in the pseudocode. Run it where `cl` is in the path, the 2 is the number of programs:
+
+```powershell
+python tests/keeps/run.py build/bin/Release/velocity_dism_cli.exe 2 cl.exe
+```
+
+This one does the same as the round trip for functions with `try`/`catch` and `__try`/`__except`. The options at the end go to the compiler, `clang` uses clang-cl instead, and `random=5` tests invented functions instead of the fixed ones:
+
+```powershell
+python tests/exceptions/run.py build/bin/Release/velocity_dism_cli.exe x64 build/exceptions /O2
+```
+
+This one makes large functions with hundreds of fake jumps and compares their pseudocode with the same functions without them:
+
+```powershell
+python tests/fakes/run.py build/bin/Release/velocity_dism_cli.exe
+```
+
+This one builds classes with all kinds of inheritance and compares the names from RTTI with the ones in the PDB:
+
+```powershell
+python tests/rtti/build.py build/rtti
+```
+
+```powershell
+python tests/rtti/run.py build/bin/Release/velocity_dism_cli.exe build/rtti/msvc_x64_O2/msvc_x64_O2.dll build/rtti/msvc_x64_O2/msvc_x64_O2.pdb
+```
+
+The scripts in `tests/pdb`, `tests/macho` and `tests/rtti` also need LLVM in `C:\Program Files\LLVM`.

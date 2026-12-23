@@ -104,6 +104,7 @@ struct Stmt {
     bool    noret = false;
     bool    side  = false;
     int     blk = -1, idx = -1;
+    std::vector<VA> from;
 };
 using StmtPtr = std::unique_ptr<Stmt>;
 

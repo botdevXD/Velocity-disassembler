@@ -322,7 +322,10 @@ struct MachOReader {
         const auto at = [&](u64 off, auto& v) { if (off > n || sizeof v > n - off) return false; std::memcpy(&v, base + off, sizeof v); return true; };
         u32 h[7];
         if (!at(0, h) || h[6]) return;
+        std::unordered_map<std::string, u32> own;
+        for (const auto& e : img.exports_) if (e.va) own.emplace(e.name, (u32)(e.va - img.imageBase_));
         std::vector<std::pair<u32, i64>> imports;
+        std::vector<u32> local;
         for (u32 i = 0; i < h[4]; ++i) {
             u64 name = 0;
             i64 addend = 0;
@@ -341,7 +344,10 @@ struct MachOReader {
                 if (h[5] == 2) { i32 a = 0; at(h[2] + 8ull * i + 4, a); addend = a; }
             }
             const u64 s = h[3] + name;
-            imports.push_back({s < n ? externOf(std::string(reinterpret_cast<const char*>(base + s), strnlen(reinterpret_cast<const char*>(base + s), (size_t)(n - s))), lib) : ~0u, addend});
+            const std::string as = s < n ? std::string(reinterpret_cast<const char*>(base + s), strnlen(reinterpret_cast<const char*>(base + s), (size_t)(n - s))) : "";
+            const auto mine = lib == -3 ? own.find(as) : own.end();
+            local.push_back(mine != own.end() ? mine->second : 0);
+            imports.push_back({s < n && mine == own.end() ? externOf(as, lib) : ~0u, addend});
         }
         u32 count = 0;
         at(h[1], count);
@@ -377,6 +383,10 @@ struct MachOReader {
                         which = (u32)(v & 0xFFFFFF);
                         add = (i64)(v >> 24 & 0xFF);
                         value = (v & 0xFFFFFFFFFull) + (format == 6 ? img.origBase_ : 0) + ((v >> 36 & 0xFF) << 56);
+                    }
+                    if (isBind && which < local.size() && local[which]) {
+                        value = img.origBase_ + local[which] + imports[which].second + add;
+                        isBind = false;
                     }
                     if (isBind) {
                         if (which < imports.size() && imports[which].first != ~0u) bound.push_back({(u32)to, imports[which].first, imports[which].second + add});
@@ -538,7 +548,7 @@ struct MachOReader {
         img.externs_ = {start, (u32)at};
     }
 
-    void exported() {
+    void trie() {
         const auto [base, end] = range(exports);
         struct Node { u64 at; std::string name; };
         std::vector<Node> todo;
@@ -579,6 +589,9 @@ struct MachOReader {
             }
             todo.insert(todo.end(), next.rbegin(), next.rend());
         }
+    }
+
+    void exported() {
         if (!img.exports_.empty() || !(img.characteristics_ & 0x2000)) return;
         for (const Named& s : named) if (s.rank == 0) {
             ExportedSymbol e;
@@ -707,6 +720,7 @@ struct MachOReader {
 
     bool run() {
         if (!pick() || !commands() || !layout()) return false;
+        trie();
         if (chains.size) chained();
         else if (rebase.size || bind.size || lazy.size) { rebases(); binds(bind, false); binds(lazy, true); }
         else classic();

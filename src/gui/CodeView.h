@@ -30,6 +30,9 @@ public:
     void  setGlow(std::function<std::pair<int, int>(i64)> columns) { glow_ = std::move(columns); }
     void  scrollTo(i64 row);
     void  show(i64 row);
+    void  moveTo(i64 row);
+    void  setLineNumbers(bool on) { numbers_ = on; }
+    float gutter() const;
     void  select(i64 row, int from, int to);
     const std::string& mark() const { return mark_; }
     void  setMark(std::string word) { mark_ = std::move(word); }
@@ -79,6 +82,7 @@ private:
     std::function<std::pair<int, int>(i64)> glow_;
     i64                             page_ = 1;
     bool                            sideways_ = false;
+    bool                            numbers_ = false;
 };
 
 }

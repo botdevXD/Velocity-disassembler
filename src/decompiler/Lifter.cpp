@@ -1,6 +1,7 @@
 #include "decompiler/Lifter.h"
 #include "analysis/Abi.h"
 #include "analysis/DataRefs.h"
+#include "analysis/Prologue.h"
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
@@ -254,6 +255,11 @@ void Lifter::one(size_t i) {
         if (res) setFlags(mkFlags(FK::Res, o[0].type == ZYDIS_OPERAND_TYPE_MEMORY ? clone(r) : read(in, o[0])));
     };
 
+    if (in.raw->way) {
+        if (in.raw->alwaysJumps()) push(SK::Jump).target = in.raw->target;
+        return;
+    }
+
     if (in.d.attributes & ZYDIS_ATTRIB_HAS_LOCK) if (lockedOp(in)) return;
 
     CC cc;
@@ -329,6 +335,22 @@ void Lifter::one(size_t i) {
                   ZydisRegisterGetId(o[0].reg.value) == kRsp))
                 assign(kRsp, mkBin(Op::Add, mkVar(kRsp, ptr_), mkConst(ptr_, ptr_), ptr_));
             return;
+        case ZYDIS_MNEMONIC_PUSHFQ: case ZYDIS_MNEMONIC_PUSHFD: {
+            const int t = newTemp_();
+            Stmt& s = push(SK::Call);
+            s.e = mkIntrin("__readeflags", {}, ptr_);
+            s.def = t;
+            assign(kRsp, mkBin(Op::Add, mkVar(kRsp, ptr_), mkConst((u64)-ptr_, ptr_), ptr_));
+            store(mkVar(kRsp, ptr_), mkVar(t, ptr_));
+            return;
+        }
+        case ZYDIS_MNEMONIC_POPFQ: case ZYDIS_MNEMONIC_POPFD: {
+            Stmt& s = push(SK::Call);
+            s.e = mkIntrin("__writeeflags", {mkLoad(mkVar(kRsp, ptr_), ptr_)}, ptr_);
+            assign(kRsp, mkBin(Op::Add, mkVar(kRsp, ptr_), mkConst(ptr_, ptr_), ptr_));
+            setFlags(mkFlags(FK::Res, mkIntrin("__flags_popf", {}, 4)));
+            return;
+        }
         case ZYDIS_MNEMONIC_LEAVE:
             assign(kRsp, mkBin(Op::Add, mkVar(kRbp, ptr_), mkConst(ptr_, ptr_), ptr_));
             assign(kRbp, mkLoad(mkBin(Op::Add, mkVar(kRsp, ptr_), mkConst((u64)-ptr_, ptr_), ptr_), ptr_));
@@ -509,6 +531,19 @@ void Lifter::one(size_t i) {
                 assign(t, mkBin(sh == 1 ? Op::Shl : sh == 2 ? Op::Shr : Op::Sar, mkIntrin("__PAIR64__", {mkVar(kRdx, 4), mkVar(kRax, 4)}, 8), mkVar(kRcx, 1), 8));
                 assign(kRax, mkVar(t, 4));
                 assign(kRdx, mkCast(mkBin(Op::Shr, mkVar(t, 8), mkConst(32, 1), 8), 4, false));
+                return;
+            }
+            if (const auto e = ptr_ == 4 ? analysis::frameEffect(*prog_.image(), &fn_.insns[0], in.raw) : std::nullopt) {
+                const auto by = [](int loc, i32 n) { return mkBin(Op::Add, mkVar(loc, 4), mkConst((u32)n, 4), 4); };
+                if (e->enters) {
+                    store(by(kRsp, e->frame), mkVar(kRbp, 4));
+                    assign(kRbp, by(kRsp, e->frame));
+                    assign(kRsp, by(kRsp, e->stack));
+                    if (e->slot) store(by(kRbp, e->slot), e->saved == e->stack ? mkVar(kRsp, 4) : by(kRsp, e->saved - e->stack));
+                } else {
+                    assign(kRsp, by(kRbp, e->stack));
+                    assign(kRbp, mkLoad(by(kRsp, -e->stack), 4));
+                }
                 return;
             }
             Stmt& s = push(SK::Call);

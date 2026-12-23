@@ -1,5 +1,10 @@
 #pragma once
 #include "analysis/Cfg.h"
+#include "analysis/FunctionMap.h"
+#include "analysis/Guards.h"
+#include "analysis/Rtti.h"
+#include "core/Arena.h"
+#include "core/Raw.h"
 #include "debug/DebugInfo.h"
 #include "image/Image.h"
 #include <map>
@@ -37,8 +42,10 @@ public:
     const DebugInfo* debug() const { return debug_.get(); }
     std::shared_ptr<const DebugInfo> sharedDebug() const { return debug_; }
 
-    std::map<VA, Function>&       functions()       { return funcs_; }
-    const std::map<VA, Function>& functions() const { return funcs_; }
+    FunctionMap&       functions()       { return funcs_; }
+    const FunctionMap& functions() const { return funcs_; }
+    Arena&             arena(size_t i) { return *arenas_[i]; }
+    void               addArenas(size_t n) { for (size_t i = 0; i < n; ++i) arenas_.push_back(std::make_unique<Arena>()); }
 
     Function*       function(VA entry);
     const Function* function(VA entry) const;
@@ -57,16 +64,23 @@ public:
     const std::map<RVA, std::string>& names() const { return names_; }
     void        setNames(const std::map<RVA, std::string>& names);
 
-    void setXrefs(std::vector<XrefRec> sorted) { xrefs_ = std::move(sorted); }
-    const std::vector<XrefRec>& xrefs() const { return xrefs_; }
+    void setXrefs(RawVector<XrefRec> sorted) { xrefs_ = std::move(sorted); }
+    const RawVector<XrefRec>& xrefs() const { return xrefs_; }
     std::vector<Xref> xrefsTo(VA va) const;
     std::string where(VA va) const;
 
-    void setDataItems(std::vector<DataItem> items);
-    const std::vector<DataItem>& dataItems() const { return data_; }
+    void setGuards(std::vector<Guarded> guards);
+    std::vector<Guarded>& guards() { return guards_; }
+    const Guarded* guardsOf(const Function& fn) const;
+    void setRtti(Rtti rtti);
+    const Rtti& rtti() const { return rtti_; }
+    const RttiField* rttiAt(u32 rva) const;
+
+    void setDataItems(RawVector<DataItem> sorted) { data_ = std::move(sorted); }
+    const RawVector<DataItem>& dataItems() const { return data_; }
     u8   accessAt(VA va) const;
-    void buildCodeMap();
-    void markCode(const Function& fn);
+    void clearCodeMap() { codeMap_.assign(image_->imageSize() / 64 + 1, 0); }
+    void markCode(u32 from, u32 to);
     bool isCodeByte(VA va) const;
     const std::vector<u64>& codeMap() const { return codeMap_; }
 
@@ -85,19 +99,22 @@ public:
     const Function* functionContaining(VA va) const;
 
     size_t functionCount() const { return funcs_.size(); }
-    void rebase(VA newBase);
+    void rebase(VA newBase, ThreadPool* pool = nullptr);
 
 private:
     Image*                                image_ = nullptr;
     std::shared_ptr<const DebugInfo>            debug_;
-    std::map<VA, Function>                      funcs_;
+    std::vector<std::unique_ptr<Arena>>         arenas_;
+    FunctionMap                                 funcs_;
     void setName(RVA rva, const std::string& name);
     std::string pretty(const char* symbol, bool full) const;
     std::string plainName(VA va, const char* symbol) const;
     std::map<RVA, std::string>                  names_;
     std::unordered_map<std::string, RVA>        byName_;
-    std::vector<XrefRec>                        xrefs_;
-    std::vector<DataItem>                       data_;
+    RawVector<XrefRec>                          xrefs_;
+    RawVector<DataItem>                         data_;
+    Rtti                                        rtti_;
+    std::vector<Guarded>                        guards_;
     std::vector<u64>                            codeMap_;
 };
 

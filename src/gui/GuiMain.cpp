@@ -54,6 +54,8 @@ static void frame() {
     static bool first = true;
     if (std::exchange(first, false) && mcpSettings.autostart) { std::string why; startMcp(why); }
     finishAnalysis();
+    finishDecompiling();
+    if (const std::wstring path = window::dropped(); !path.empty()) dropFile(pathText(path));
     serveMcp();
     shortcuts();
 
@@ -67,6 +69,7 @@ static void frame() {
     drawTitleBar();
     drawStatusBar();
     drawPanels();
+    syncViews();
     drawDialogs();
 }
 
@@ -80,17 +83,14 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int show) {
 
     int argc = 0;
     if (LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc)) {
-        if (argc > 1) {
-            char path[MAX_PATH * 4] = {0};
-            WideCharToMultiByte(CP_ACP, 0, argv[1], -1, path, sizeof(path) - 1, nullptr, nullptr);
-            openFile(path);
-        }
+        if (argc > 1) openFile(pathText(argv[1]));
         LocalFree(argv);
     }
 
     window::run(frame);
     stopMcp();
     stopSearch();
+    stopDecompiling();
     if (g.bgThread.joinable()) g.bgThread.join();
     window::destroy();
     return 0;
