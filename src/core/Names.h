@@ -42,6 +42,10 @@ inline std::string unmarked(const std::string& s, std::vector<Link>* links = nul
 
 inline bool isMarked(const std::string& name) { return !name.empty() && name[0] == '\x01'; }
 inline u64  markedAt(const std::string& name) { return std::strtoull(name.c_str() + 1, nullptr, 16); }
+inline bool isQuoted(const std::string& name) {
+    const size_t at = isMarked(name) ? name.find('\x02') + 1 : 0;
+    return name.compare(at, 1, "\"") == 0 || name.compare(at, 2, "L\"") == 0;
+}
 
 struct Line {
     std::string       s;

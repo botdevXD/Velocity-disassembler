@@ -406,7 +406,7 @@ static void drawAbout() {
         {"G", "Go to an address, RVA or name"}, {"Esc, Ctrl+Enter", "Back, forward"}, {"Space", "Graph / linear"},
         {"Tab, F5", "Decompiler and back"},     {"N", "Rename, variables too"},                     {"X", "References to a name"},
         {"H", "Constant in hex / decimal"},     {"Double click", "Jump to a name"},  {"Ctrl+C, Ctrl+A", "Copy, select all"},
-        {"Ctrl+F", "Filter names or strings"},  {"Shift+F12", "Strings"},            {"Ctrl+S", "Save the database"},
+        {"Ctrl+F", "Filter names or strings"},  {"Shift+F12, Shift+F4", "Strings, names"},            {"Ctrl+S", "Save the database"},
         {"Ctrl+wheel", "Zoom the graph"},       {"Alt+T, I, B", "Search text, values, bytes"}, {"Ctrl+T, I, B", "Find the next one"},
         {"Alt+Up, Down", "Search the highlighted word"}, {"Alt+Shift+Up, Down", "Where a register is set, used"},
         {"Ctrl+Alt+0", "Keep a word highlighted"},

@@ -28,7 +28,7 @@ static void shortcuts() {
         if (pressed(ImGuiKey_W)) leave(App::Next::Close);
         if (pressed(ImGuiKey_S)) saveDatabase(io.KeyShift);
         if (pressed(ImGuiKey_G) && g.program) g.openGoto = true;
-        if (pressed(ImGuiKey_F) && g.program) { if (g.explorerTab > 1) g.explorerTab = 0; g.focusFilter = true; }
+        if (pressed(ImGuiKey_F) && g.program) { if (g.explorerTab == kSegments) g.explorerTab = kSymbols; g.focusFilter = true; }
         if (pressed(ImGuiKey_X) && !typing && g.selectedFunc >= 0) showXrefs(g.selectedFuncVA);
         if (pressed(ImGuiKey_Enter) && !typing) step(1);
     }
@@ -36,7 +36,8 @@ static void shortcuts() {
     if (ImGui::IsMouseClicked(4)) step(1);
     if (typing || !g.listing) return;
     if (pressed(ImGuiKey_Escape)) step(-1);
-    if (io.KeyShift && pressed(ImGuiKey_F12)) { g.explorerTab = 1; g.focusFilter = true; }
+    if (io.KeyShift && pressed(ImGuiKey_F12)) { g.explorerTab = kStrings; g.focusFilter = true; }
+    if (io.KeyShift && !io.KeyCtrl && !io.KeyAlt && pressed(ImGuiKey_F4)) { g.explorerTab = kNames; g.focusFilter = true; }
     if (io.KeyCtrl || io.KeyAlt) return;
     if (!g.paneFocused && g.selectedFunc >= 0) {
         if (pressed(ImGuiKey_N)) renameFromView("", kDecompiler);

@@ -5,6 +5,7 @@
 #include "analysis/Program.h"
 #include "analysis/Search.h"
 #include "analysis/Strings.h"
+#include "analysis/TypeNames.h"
 #include "core/ThreadPool.h"
 #include "decompiler/Decompiler.h"
 #include "gui/CodeView.h"
@@ -27,6 +28,7 @@ inline constexpr const char* kAppName     = "Velocity Dism";
 inline constexpr const char* kDatabaseExt = "veldb";
 
 enum Mode { kGraph, kLinear, kDecompiler };
+enum Tab { kSymbols, kStrings, kNames, kSegments };
 
 struct AnalysisResult {
     std::unique_ptr<Image>       image;
@@ -98,6 +100,12 @@ struct App {
     char stringsFind[256] = "";
     bool stringsScanned = false;
     bool stringsDirty   = false;
+
+    std::vector<analysis::TypeName> typeNames;
+    std::vector<u32> typeNamesShown;
+    char typeNamesFind[256] = "";
+    bool typeNamesReady = false;
+    bool typeNamesDirty = false;
 
     VA   xrefVA = 0;
     std::vector<analysis::Xref> xrefs;

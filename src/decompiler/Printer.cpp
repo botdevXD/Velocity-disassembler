@@ -1,5 +1,6 @@
 #include "decompiler/Printer.h"
 #include "core/Demangle.h"
+#include "core/Names.h"
 #include "disasm/Disassembler.h"
 #include <algorithm>
 #include <cmath>
@@ -569,7 +570,7 @@ Printer::Text Printer::address(const ExprPtr& e) {
     if (table) { t.elem = f_.ptr; return {"&" + ref(e->imm), 15, t}; }
     if (auto s = p.stringAt(e->imm)) {
         t.elem = s->wide ? 2 : 1;
-        return {(s->wide ? "L\"" : "\"") + analysis::escapeC(s->text) + "\"", 16, t};
+        return {markName(p.image()->vaToRVA(e->imm), (s->wide ? "L\"" : "\"") + analysis::escapeC(s->text) + "\""), 16, t};
     }
     const int w = p.dataWidth(e->imm);
     if (w && w <= 16) { t.elem = w; return {"&" + ref(e->imm), 15, t}; }
@@ -815,7 +816,7 @@ Printer::Text Printer::pointerAdd(const ExprPtr& e, bool& done) {
         Text p;
         if (b->k == EK::Var || b->k == EK::StackAddr || (b->k == EK::Load && quick(b).ptr()) || (b->k == EK::Const && b->isAddr)) p = expr(b);
         if (!p.t.ptr()) continue;
-        if (b->k == EK::Const && p.prec == 16 && p.s[0] != '"' && p.s[0] != 'L' && !f_.prog.dataWidth(b->imm) && f_.prog.image()->symbolForVA(b->imm)) p = {"(char *)" + p.s, 15, CType{f_.ptr, false, false, 0, 1}};
+        if (b->k == EK::Const && p.prec == 16 && !isQuoted(p.s) && !f_.prog.dataWidth(b->imm) && f_.prog.image()->symbolForVA(b->imm)) p = {"(char *)" + p.s, 15, CType{f_.ptr, false, false, 0, 1}};
         std::vector<ExprPtr> rest = t;
         rest.erase(rest.begin() + i);
         ExprPtr ix = sum(rest, f_.ptr);

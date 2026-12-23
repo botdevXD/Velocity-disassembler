@@ -468,7 +468,7 @@ struct Tools::Impl {
             for (int i = 0; i < (int)line.s.size();) {
                 int from = i, to = i;
                 const std::string w = line.wordAt(i, &from, &to);
-                if (!w.empty()) if (const auto va = wordAddress(o, w); va && seen.insert(*va).second) refs->add(reference(o, *va, line.s.substr(from, to - from)));
+                if (!w.empty() && !isQuoted(w)) if (const auto va = wordAddress(o, w); va && seen.insert(*va).second) refs->add(reference(o, *va, line.s.substr(from, to - from)));
                 i = std::max(to, i + 1);
             }
             out += line.s;

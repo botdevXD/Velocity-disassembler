@@ -60,6 +60,9 @@ static void clearAll() {
     g.strings.clear();
     g.stringsShown.clear();
     g.stringsScanned = false;
+    g.typeNames = {};
+    g.typeNamesShown.clear();
+    g.typeNamesReady = false;
     g.edits.clear();
     g.asmNumbers.clear();
     g.selectedFunc = -1;
@@ -713,7 +716,7 @@ void renameFromView(const std::string& word, int mode) {
 
 void renamed() {
     g.dirty = true;
-    g.symbolsDirty = true;
+    g.symbolsDirty = g.typeNamesDirty = true;
     if (const analysis::Function* fn = g.pseudocode.empty() ? nullptr : g.program->function(g.selectedFuncVA)) {
         decompileShown(*fn, true);
         g.pseudoView.refresh((i64)g.pseudoRows.size() - 1);

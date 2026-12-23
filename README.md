@@ -26,7 +26,7 @@ You get two programs:
 - Up to three views side by side, with panels you can dock where you like. The linear view and the pseudocode follow each other's cursor
 - Line numbers in the pseudocode
 - `try`/`catch` and `__try`/`__except` in Windows programs, with the code of the handlers and the type they catch
-- Panels for functions, imports, exports, strings, segments, references, raw bytes and the structures a function uses
+- Panels for functions, imports, exports, strings, C++ class names from RTTI, segments, references, raw bytes and the structures a function uses
 
 **Working in it**
 
@@ -34,7 +34,7 @@ You get two programs:
 - Double click a name to go to it, with back and forward. A reference takes you to its instruction and to the matching line of the pseudocode
 - Go to any address, RVA or name
 - Rebase the program: addresses and generated names follow
-- Cross-references from code, data and `.pdata`
+- Cross-references from code, data and `.pdata`. Click a name or a string in the pseudocode and press X
 - Search for text, regular expressions, constants and byte patterns with `??`
 - Show constants in hex or decimal
 - Reset the pointer type of a variable
@@ -113,6 +113,7 @@ To add a PDB, drop it on the window or use **File > Load PDB file...**. It stays
 | Ctrl+X | References to the function |
 | H | Constant in hex / decimal |
 | Shift+F12 | Strings |
+| Shift+F4 | Names: vftables, type descriptors and the rest of the RTTI |
 | Ctrl+F | Filter names or strings |
 | Alt+T, Alt+I, Alt+B | Search text, a value, bytes |
 | Ctrl+T, Ctrl+I, Ctrl+B | Find the next one |

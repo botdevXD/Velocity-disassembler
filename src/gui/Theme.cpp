@@ -457,7 +457,7 @@ void drawC(const Pen& pen, ImVec2 at, const Line& line, const NameKind& kind) {
         if (ch == '/' && i + 1 < s.size() && s[i + 1] == '/') { put(pen, at, s, i, s.size(), col::kDim); return; }
         size_t e = i;
         ImU32  c = col::kText2;
-        if (const Link* l = line.linkAt((int)i)) { e = (size_t)l->to; c = linkColor(kind ? kind(markName(l->rva, {})) : Name::None); }
+        if (const Link* l = line.linkAt((int)i)) { e = (size_t)l->to; c = isQuoted(s.substr(i, 2)) ? col::kGreen : linkColor(kind ? kind(markName(l->rva, {})) : Name::None); }
         else if (ch == '"' || ch == '\'') { e = quotedEnd(s, i); c = col::kGreen; }
         else if (isWord(ch)) {
             e = wordEnd(line, i);

@@ -40,7 +40,6 @@ int main(int argc, char** argv) {
             if (!ok) ++bad;
         }
     };
-    // Cover positive, negative, zero-base and unchanged-base shifts, and both paths.
     prog.rebase(moved, &pool); verify();
     prog.rebase(original); verify();
     prog.rebase(0, &pool); verify();

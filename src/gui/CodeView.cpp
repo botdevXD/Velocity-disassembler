@@ -242,8 +242,14 @@ CodeView::Event CodeView::draw(const char* id) {
         }
         if (!menuWord_.empty()) {
             ImGui::Separator();
-            const std::string word = unmarked(menuWord_), brief = shortWord(menuWord_);
-            if (ImGui::MenuItem(("Copy \"" + brief + "\"").c_str())) {
+            const bool text = isQuoted(menuWord_);
+            std::string word = unmarked(menuWord_), brief = shortWord(menuWord_);
+            if (text) {
+                const size_t from = word.find('"') + 1;
+                word = word.substr(from, word.size() - from - 1);
+                for (size_t k; (k = brief.find("##")) != std::string::npos;) brief.insert(k + 1, " ");
+            }
+            if (ImGui::MenuItem((text ? "Copy " + brief : "Copy \"" + brief + "\"").c_str())) {
                 ImGui::SetClipboardText(word.c_str());
                 ev.message = "Copied " + word;
             }

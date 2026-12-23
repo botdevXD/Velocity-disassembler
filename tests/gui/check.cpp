@@ -113,7 +113,7 @@ static void tour() {
                 g.resetLayout = true;
                 draw(2);
                 while ((int)g.panes.size() < views) { addPane(); draw(2); }
-                for (int left = 0; left < 3; ++left)
+                for (int left = 0; left < 4; ++left)
                     for (int right = 0; right < 3; ++right)
                         for (int mode = 0; mode < 3; ++mode) {
                             g.explorerTab = left;
@@ -625,6 +625,136 @@ static void following(const std::string& path) {
     draw(2);
 }
 
+static void quotes(const std::string& path) {
+    load(path);
+    if (g.askPdb != App::Pdb::None || !g.program) { draw(3); press(180); ready(); }
+    const auto need = [](bool ok, const std::string& what) { if (!ok) complain(("strings: " + what).c_str()); };
+    g_size = ImVec2(2560, 1392);
+    g.resetLayout = true;
+    while (g.panes.size() > 1) g.panes.pop_back();
+    g.pane = 0;
+    draw(3);
+    const auto rest = [] { for (const double t = ImGui::GetTime(); ImGui::GetTime() - t < 0.4;) draw(); };
+    const auto look = [](const char* words) { key(ImGuiKey_F4, false, true); draw(2); key(ImGuiKey_A, true); type(words); };
+    float top = 0, edge = 0, charWide = 0, rowTall = 0;
+    size_t clicked = 0, right = 0, shown = 0, lines = 0;
+    for (size_t f = 0; f < g.sortedFns.size() && clicked < 150; ++f) {
+        const analysis::Function* fn = g.sortedFns[f];
+        if (fn->insns.size() > 1500 || !g.program->isFunctionStart(fn->entry)) continue;
+        showMode(kDecompiler);
+        jumpTo(fn->entry);
+        const i64 rows = pseudocodeRows();
+        if (rows >= 1000) continue;
+        for (i64 row = 0, here = 0; row < rows && here < 6; ++row) {
+            const Line line(pseudoLine(row));
+            const Link* link = nullptr;
+            for (const Link& l : line.links) if (isQuoted(line.s.substr(l.from, 2)) && l.from < 120) { link = &l; break; }
+            const size_t bare = line.s.find('"');
+            if (bare != std::string::npos && line.s.compare(0, 2, "//") != 0) { ++lines; need(line.linkAt((int)bare) != nullptr, "one without its address: " + line.s); }
+            if (!link) continue;
+            ++here;
+            g.focusPane = 0;
+            g.pseudoView.scrollTo(row);
+            draw(2);
+            if (!top) {
+                const ImGuiWindow* pane = ImGui::FindWindowByName("View 1");
+                { FontScope font(fonts.mono, 13); charWide = CodeView::charWidth(); rowTall = CodeView::rowHeight(); }
+                const float x = pane->Pos.x + 400;
+                float y = pane->Pos.y + 40;
+                const auto rowAt = [&](float at) { click(ImVec2(x, at), 0); return g.pseudoView.caretRow(); };
+                g.pseudoView.scrollTo(0);
+                draw(2);
+                y = pane->Pos.y + 120;
+                const i64 first = rowAt(y);
+                while (rowAt(y) == first && y < pane->Pos.y + 200) y += 1;
+                top = y - (first + 1) * rowTall;
+                edge = pane->Pos.x + g.pseudoView.gutter() + CodeView::leftPad();
+                g.pseudoView.scrollTo(row);
+                draw(2);
+            }
+            const i64 from = g.pseudoView.spot().top;
+            const VA want = g.image->rvaToVA(link->rva);
+            const ImVec2 at(edge + ((link->from + std::min(link->to, 130)) / 2 + 0.5f) * charWide, top + (row - from + 0.5f) * rowTall);
+            g.xrefVA = 0;
+            g.inspectorTab = 1;
+            ImGui::GetIO().AddMousePosEvent(-FLT_MAX, -FLT_MAX);
+            rest();
+            click(at, 0);
+            need(g.pseudoView.mark() == markName(link->rva, line.s.substr(link->from, link->to - link->from)), "another word than the string is marked: " + g.pseudoView.mark());
+            key(ImGuiKey_X);
+            ++clicked;
+            right += g.xrefVA == want && g.inspectorTab == 0;
+            draw(2);
+            for (const analysis::Xref& x : g.xrefs) if (g.program->functionContaining(x.from) == fn) { ++shown; break; }
+            if (clicked % 10) continue;
+            const auto back = g.selectedFuncVA;
+            rest();
+            click(at, 0, 2);
+            draw(2);
+            need(cursor() == want && g.panes[0] == kLinear, "a double click does not go to it");
+            step(-1);
+            draw(2);
+            need(g.selectedFuncVA == back && g.panes[0] == kDecompiler, "back does not return to the pseudocode");
+        }
+    }
+    need(right == clicked, "X showed the references of " + std::to_string(right) + " of " + std::to_string(clicked));
+    need(shown * 100 >= clicked * 90, "only " + std::to_string(shown) + " of " + std::to_string(clicked) + " list the function they are in");
+    std::printf("  %zu lines with a string, %zu clicked, %zu with their references, %zu of them from the function on screen\n", lines, clicked, right, shown);
+
+    showMode(kGraph);
+    g.explorerTab = kSymbols;
+    key(ImGuiKey_F4, false, true);
+    draw(2);
+    need(g.explorerTab == kNames, "Shift+F4 does not open the names");
+    const size_t all = g.typeNames.size();
+    std::set<u32> known;
+    for (const auto& [rva, name] : g.program->rtti().names) known.insert(rva);
+    std::set<u32> listed;
+    for (const auto& t : g.typeNames) listed.insert(t.rva);
+    need(listed == known && g.typeNamesShown.size() == all, "not every name of the RTTI is there");
+    size_t went = 0, rowsHit = 0;
+    if (all) {
+        const ImGuiWindow* list = ImGui::FindWindowByName("Explorer");
+        for (int scroll = 0; scroll < 6; ++scroll) {
+            for (float y = list->Pos.y + 130; y < list->Pos.y + list->Size.y - 20; y += 97) {
+                g.panes[0] = scroll % 3;
+                g.xrefVA = 0;
+                click(ImVec2(list->Pos.x + 60, y), 0);
+                draw(2);
+                const auto at = cursor();
+                if (!g.xrefVA) continue;
+                ++rowsHit;
+                went += at && *at == g.xrefVA && g.panes[0] == kLinear && listed.count((u32)g.image->vaToRVA(*at)) && !g.program->isCodeByte(*at);
+            }
+            ImGui::GetIO().AddMousePosEvent(list->Pos.x + 60, list->Pos.y + 300);
+            for (int k = 0; k < 8; ++k) { ImGui::GetIO().AddMouseWheelEvent(0, -4); draw(); }
+        }
+        need(rowsHit > 10 && went == rowsHit, "a click went to its place " + std::to_string(went) + " of " + std::to_string(rowsHit) + " times");
+        look("vftable");
+        size_t tables = 0;
+        for (const auto& t : g.typeNames) tables += t.kind == analysis::TypeName::Table;
+        need(g.typeNamesShown.size() >= tables && tables == g.program->rtti().tables, "the filter finds " + std::to_string(g.typeNamesShown.size()) + " of " + std::to_string(tables) + " tables");
+        const u32 first = g.typeNames[g.typeNamesShown[0]].rva;
+        need(g.program->rename(g.image->rvaToVA(first), "My::Table").empty(), "no new name for a table");
+        renamed();
+        look("my::table");
+        need(g.typeNamesShown.size() == 1 && g.typeNames[g.typeNamesShown[0]].rva == first, "the new name is not found");
+        rebase(0x20000000);
+        draw(2);
+        const ImGuiWindow* again = ImGui::FindWindowByName("Explorer");
+        for (float y = again->Pos.y + 90; y < again->Pos.y + 140; y += 10) { click(ImVec2(again->Pos.x + 60, y), 0); draw(2); }
+        need(cursor() == g.image->rvaToVA(first), "after a rebase it goes somewhere else");
+        look("nothing has this name");
+        need(g.typeNamesShown.empty(), "the filter keeps names that do not fit");
+        look("");
+        key(ImGuiKey_Backspace);
+        need(g.typeNamesShown.size() == all, "an empty filter hides names");
+    }
+    std::printf("  %zu names from RTTI, %zu clicked, %zu went there\n", all, rowsHit, went);
+    clearAll();
+    draw(2);
+}
+
 static void large(const std::string& path) {
     load(path);
     if (g.askPdb != App::Pdb::None || !g.program) { draw(3); press(180); ready(); }
@@ -959,7 +1089,7 @@ static void monkey(int steps) {
             if (roll(0, 3)) key(kAlt[roll(0, IM_ARRAYSIZE(kAlt) - 1)], false, roll(0, 2) == 0, true);
             else key((ImGuiKey)(ImGuiKey_0 + roll(0, 9)), true, false, true);
         } else if (what < 85) key(kCtrl[roll(0, IM_ARRAYSIZE(kCtrl) - 1)], true, roll(0, 3) == 0);
-        else if (what < 86) key(ImGuiKey_F12, false, true);
+        else if (what < 86) key(roll(0, 1) ? ImGuiKey_F12 : ImGuiKey_F4, false, true);
         else if (what < 88) click(p, roll(3, 4));
         else if (what < 95) {
             static const char* const kWords[] = {"t_s", "start", "180001", "1890", "sub_", "Name::x", "zzz", "0", "%s%n", "10001990", "\"", "vector", "9 9"};
@@ -1017,6 +1147,7 @@ int main(int argc, char** argv) {
         return g_errors.empty() ? 0 : 1;
     };
     if (seed == -2) { g_doing = "following references"; for (int i = 0; i < 2; ++i) following(g_files[i]); return finish(); }
+    if (seed == -3) { g_doing = "strings and names"; for (int i = 0; i < 2; ++i) quotes(g_files[i]); return finish(); }
     if (seed == -1) { g_doing = "large functions"; large(g_files[0]); std::printf("  large functions done, %d complaints\n", (int)g_errors.size()); return finish(); }
     if (seed == 0) { g_doing = "long searches"; load(g_files[0]); draw(2); longSearches(); }
     if (seed == 1) {
@@ -1026,6 +1157,8 @@ int main(int argc, char** argv) {
         for (int i = 0; i < 2; ++i) drops(g_files[i], g_files[1 - i]);
         g_doing = "following references";
         for (int i = 0; i < 2; ++i) following(g_files[i]);
+        g_doing = "strings and names";
+        for (int i = 0; i < 2; ++i) quotes(g_files[i]);
         g_doing = "large functions";
         for (int i = 0; i < 2; ++i) large(g_files[i]);
         g_doing = "variables";

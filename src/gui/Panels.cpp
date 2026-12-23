@@ -105,9 +105,10 @@ static void drawMenus() {
         ImGui::MenuItem("Show tabs to move panels", nullptr, &g.showTabs);
         if (ImGui::MenuItem("Reset layout")) g.resetLayout = true;
         ImGui::Separator();
-        if (ImGui::MenuItem("Symbols", nullptr, g.explorerTab == 0)) g.explorerTab = 0;
-        if (ImGui::MenuItem("Strings", "Shift+F12", g.explorerTab == 1)) g.explorerTab = 1;
-        if (ImGui::MenuItem("Segments", nullptr, g.explorerTab == 2)) g.explorerTab = 2;
+        if (ImGui::MenuItem("Symbols", nullptr, g.explorerTab == kSymbols)) g.explorerTab = kSymbols;
+        if (ImGui::MenuItem("Strings", "Shift+F12", g.explorerTab == kStrings)) g.explorerTab = kStrings;
+        if (ImGui::MenuItem("Names", "Shift+F4", g.explorerTab == kNames)) g.explorerTab = kNames;
+        if (ImGui::MenuItem("Segments", nullptr, g.explorerTab == kSegments)) g.explorerTab = kSegments;
         ImGui::Separator();
         if (ImGui::MenuItem("Xrefs", nullptr, g.inspectorTab == 0)) g.inspectorTab = 0;
         if (ImGui::MenuItem("Hex", nullptr, g.inspectorTab == 1)) g.inspectorTab = 1;
@@ -631,6 +632,75 @@ static void drawStrings() {
     if (g.stringsShown.empty()) textAt(dl, fonts.ui, 13, ImVec2(left + px(26), ImGui::GetItemRectMin().y + px(6)), col::kDim, "No match");
 }
 
+static void drawNames() {
+    static ListState st;
+    ImGui::SetCursorPos(ImVec2(px(8), ImGui::GetCursorPosY() + px(8)));
+    ImGui::BeginChild("find", ImVec2(ImGui::GetContentRegionAvail().x - px(8), px(25)), 0, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoNavInputs);
+    if (searchBox("##find", "Search names...", g.typeNamesFind, sizeof g.typeNamesFind, g.focusFilter)) { g.typeNamesDirty = true; st = {}; }
+    g.focusFilter = false;
+    ImGui::EndChild();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const float left = ImGui::GetWindowPos().x, width = ImGui::GetWindowWidth();
+    const float line = std::floor(ImGui::GetCursorScreenPos().y + px(8));
+    dl->AddRectFilled(ImVec2(left, line), ImVec2(left + width, line + 1), col::kBorder);
+    ImGui::SetCursorScreenPos(ImVec2(left, line + 1));
+    if (!g.program || !g.listing) return;
+    if (!g.typeNamesReady) {
+        g.typeNames = analysis::typeNames(*g.program, *g.pool);
+        g.typeNamesReady = g.typeNamesDirty = true;
+    }
+    if (g.typeNamesDirty) {
+        g.typeNamesShown = analysis::filterTypeNames(*g.program, g.typeNames, g.typeNamesFind, *g.pool);
+        g.typeNamesDirty = false;
+    }
+    bool open = true;
+    const size_t count = g.typeNamesShown.size();
+    groupHead("names", "RTTI", g.typeNamesFind[0] ? counted(count) + " of " + counted(g.typeNames.size()) : counted(count), col::kCyan, open);
+
+    const bool  mac = g.image->format() == Format::MachO;
+    const float row = std::floor(px(40));
+    const auto  now = cursor();
+    const auto  at = [](ImS64 i) -> const analysis::TypeName& { return g.typeNames[g.typeNamesShown[i]]; };
+    const auto  place = [&](ImS64 i) { return g.image->rvaToVA(at(i).rva); };
+    const ListHit hit = list("rows", st, (ImS64)count, row, ImGui::GetContentRegionAvail(), [&](ImS64 i, ImVec2 a, ImVec2 b, bool over) {
+        using Kind = analysis::TypeName::Kind;
+        const analysis::TypeName& t = at(i);
+        const ImVec2 ra(a.x + px(4), a.y), rb(b.x - px(4), b.y - px(2));
+        const bool on = now && *now == place(i);
+        if (on || over) dl->AddRectFilled(ra, rb, col::kHeader, px(3));
+        if (on) dl->AddRect(ra, rb, col::kAccent, px(3));
+        const std::string rva = hex(t.rva, ""), title = g.program->hasName(place(i)) ? g.program->nameForVA(place(i)) : t.type;
+        const float room = b.x - a.x - px(24), aw = textWidth(fonts.mono, 11, rva);
+        const ImU32 color = t.kind == Kind::Table ? col::kCyan : t.kind == Kind::Type || t.kind == Kind::Text ? col::kGreen : t.kind == Kind::Thrown || t.kind == Kind::Catchable ? col::kOrange : col::kDim;
+        textAt(dl, fonts.mono, 12, ImVec2(a.x + px(12), a.y + px(6)), col::kText, fit(fonts.mono, 12, title, room));
+        textAt(dl, fonts.mono, 11, ImVec2(a.x + px(12), a.y + px(21)), color, fit(fonts.mono, 11, kindText(t.kind, mac) + (t.note.empty() ? "" : " " + t.note), room - aw - px(10)));
+        textAt(dl, fonts.mono, 11, ImVec2(b.x - px(12) - aw, a.y + px(21)), col::kDim, rva);
+    });
+    if (ImGui::BeginPopupContextItem("##name")) {
+        if (st.menu >= 0 && st.menu < (ImS64)count) {
+            const VA va = place(st.menu);
+            if (ImGui::MenuItem("Rename...")) askRename(va, g.program->symbolName(va));
+            if (ImGui::MenuItem("Xrefs to")) showXrefs(va);
+            if (ImGui::MenuItem("Copy name")) ImGui::SetClipboardText(g.program->nameForVA(va).c_str());
+            if (ImGui::MenuItem("Copy address")) ImGui::SetClipboardText(hex(va).c_str());
+        }
+        ImGui::EndPopup();
+    } else if (hit.hovered >= 0 && ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal)) {
+        const Section* sec = g.image->sectionForVA(place(hit.hovered));
+        ImGui::BeginTooltip();
+        ImGui::PushFont(fonts.mono, 12);
+        ImGui::TextDisabled("%s:%s  %s", sec ? sectionName(*sec).c_str() : "HEADER", hex(place(hit.hovered)).c_str(), kindText(at(hit.hovered).kind, mac));
+        ImGui::PushTextWrapPos(px(560));
+        ImGui::TextUnformatted(g.program->nameForVA(place(hit.hovered)).c_str());
+        ImGui::PopTextWrapPos();
+        ImGui::PopFont();
+        ImGui::EndTooltip();
+    }
+    const ImS64 go = hit.clicked >= 0 ? hit.clicked : hit.opened;
+    if (go >= 0) jumpTo(place(go));
+    if (!count) textAt(dl, fonts.ui, 13, ImVec2(left + px(26), ImGui::GetItemRectMin().y + px(6)), col::kDim, g.typeNames.empty() ? "No RTTI in this program" : "No match");
+}
+
 static void drawSegments() {
     if (!g.image || !g.listing) return;
     static ListState st;
@@ -658,13 +728,14 @@ static void drawSegments() {
 }
 
 static void drawExplorer() {
-    static const char* const kTabs[] = {"Symbols", "Strings", "Segments"};
+    static const char* const kTabs[] = {"Symbols", "Strings", "Names", "Segments"};
     if (beginPanel("Explorer", col::kPanel)) {
         ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0, 0));
-        tabStrip("tabs", kTabs, 3, g.explorerTab);
+        tabStrip("tabs", kTabs, 4, g.explorerTab);
         ImGui::PushID(g.explorerTab);
-        if (g.explorerTab == 0) drawSymbols();
-        else if (g.explorerTab == 1) drawStrings();
+        if (g.explorerTab == kSymbols) drawSymbols();
+        else if (g.explorerTab == kStrings) drawStrings();
+        else if (g.explorerTab == kNames) drawNames();
         else drawSegments();
         ImGui::PopID();
         ImGui::PopStyleVar();
