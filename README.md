@@ -199,6 +199,13 @@ The checks are not part of the normal build, so name the ones you want:
 cmake --build build --config Release --target gui_check --target graph_check --target codeview_check --target search_check --target pdb_dump --target macho_dump --target constants_check
 ```
 
+This checks that rebasing preserves import thunks and their return types. Pass a program with import thunks, such as the Release CLI built above:
+
+```powershell
+cmake --build build --config Release --target rebase_check
+build/bin/Release/rebase_check.exe build/bin/Release/velocity_dism_cli.exe
+```
+
 The most useful one decompiles a library, compiles the pseudocode again and compares what both versions do. It needs Python and the Visual Studio compiler:
 
 ```powershell

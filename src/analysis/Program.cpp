@@ -459,6 +459,7 @@ void Program::rebase(VA newBase, ThreadPool* pool) {
         Function& fn = funcs_.at(i);
         fn.entry += delta;
         fn.end   += delta;
+        if (fn.slot) fn.slot += delta;
         if (fn.name.rfind("sub_", 0) == 0 && !hasName(fn.entry)) fn.name = hexName("sub", fn.entry);
         for (auto& insn : fn.insns) {
             insn.address += delta;
