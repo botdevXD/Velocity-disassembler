@@ -1200,9 +1200,9 @@ int main(int argc, char** argv) {
     monkey(steps);
     while (g.analyzing.load()) { draw(); Sleep(1); }
     if (roll(0, 1)) clearAll();
-    stopMcp();
-    g_port = 0;
     g_talking = false;
+    g_port = 0;
+    stopMcp();
     for (auto& t : talkers) t.join();
     if (!g_wrong.empty()) complain(("MCP: " + g_wrong).c_str());
     if (g.bgThread.joinable()) g.bgThread.join();

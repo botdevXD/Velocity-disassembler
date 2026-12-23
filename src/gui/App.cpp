@@ -1,5 +1,6 @@
 #include "gui/App.h"
 #include "gui/Window.h"
+#include "core/Failure.h"
 #include "debug/DebugInfo.h"
 #include "imgui_internal.h"
 #include <algorithm>
@@ -81,10 +82,9 @@ struct Job {
     int                  threads = analysisSettings.threads;
 };
 
-static void analyze(Job job) {
-    auto* r = new AnalysisResult;
+static void analyzeInto(Job& job, AnalysisResult* r, bool& handed) {
     std::string err;
-    const auto finish = [&] { r->error = err; g.pendingResult = r; g.analysisDone.store(true); };
+    const auto finish = [&] { r->error = err; g.pendingResult = r; handed = true; g.analysisDone.store(true); };
     r->pool = std::make_unique<ThreadPool>((unsigned)job.threads);
     FileBytes raw;
     if (job.again || analysis::isDatabase(job.path)) {
@@ -144,11 +144,33 @@ static void analyze(Job job) {
     if (pack) analysis::packFile(raw, g.packed, pool, err);
 }
 
+static void analyze(Job job) {
+    auto* r = new AnalysisResult;
+    bool handed = false;
+    try {
+        analyzeInto(job, r, handed);
+    } catch (const std::exception& e) {
+        if (handed) { g.packed = {}; return; }
+        r->listing.reset();
+        r->program.reset();
+        r->image.reset();
+        r->pool.reset();
+        r->error = failureText(e);
+        g.pendingResult = r;
+        g.analysisDone.store(true);
+    }
+}
+
 static void start(Job job) {
     g.status = "Loading and analyzing...";
     g.analyzing.store(true);
     waitForPacking();
-    g.bgThread = std::thread(analyze, std::move(job));
+    try {
+        g.bgThread = std::thread(analyze, std::move(job));
+    } catch (const std::exception& e) {
+        g.analyzing.store(false);
+        g.status = "Load failed: " + failureText(e);
+    }
 }
 
 static void rebuildViews(std::unique_ptr<analysis::Listing> listing);
@@ -363,6 +385,8 @@ decomp::Tweaks tweaksOf(RVA fn) {
     return it == g.edits.end() ? decomp::Tweaks{} : it->second.tweaks;
 }
 
+static const char* const kNoMemory = "// There is not enough memory to decompile this function\n";
+
 struct Decompiling {
     std::thread                   thread;
     std::atomic<bool>             stop{false}, done{false};
@@ -395,16 +419,22 @@ static void startDecompiling(VA fn, bool again, std::optional<CodeView::Spot> sp
     d.fn = fn;
     d.again = again;
     d.spot = std::move(spot);
-    d.thread = std::thread([&d, program = g.program.get(), tweaks = tweaksOf(g.image->vaToRVA(fn))] {
+    const auto work = [&d, program = g.program.get(), tweaks = tweaksOf(g.image->vaToRVA(fn))] {
         readProgram(d.stop, [&] {
             try {
                 if (const analysis::Function* f = program->function(d.fn)) d.text = decomp::Decompiler(*program, &d.stop).decompile(*f, tweaks, &d.details, true);
             } catch (const std::bad_alloc&) {
-                d.text = "// There is not enough memory to decompile this function\n";
+                d.text = kNoMemory;
             }
         });
         d.done = true;
-    });
+    };
+    try {
+        d.thread = std::thread(work);
+    } catch (const std::exception&) {
+        d.text = kNoMemory;
+        d.done = true;
+    }
 }
 
 static void showPseudocode(std::string text, VA fn);
@@ -480,7 +510,13 @@ void finishDecompiling() {
 static void decompileShown(const analysis::Function& fn, bool again = false) {
     if (fn.insns.size() <= decomp::Decompiler::kLarge) {
         if (g_decompiling) { g_decompiling->stop = true; g_retired.push_back(std::move(g_decompiling)); }
-        std::string text = decomp::Decompiler(*g.program).decompile(fn, tweaksOf(g.image->vaToRVA(fn.entry)), &g.details, true);
+        std::string text;
+        try {
+            text = decomp::Decompiler(*g.program).decompile(fn, tweaksOf(g.image->vaToRVA(fn.entry)), &g.details, true);
+        } catch (const std::bad_alloc&) {
+            g.details = {};
+            text = kNoMemory;
+        }
         showPseudocode(std::move(text), fn.entry);
         return;
     }

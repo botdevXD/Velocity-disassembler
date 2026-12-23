@@ -18,8 +18,9 @@ public:
         const size_t bytes = n * sizeof(T);
         size_t at = (used_ + alignof(T) - 1) & ~(alignof(T) - 1);
         if (at + bytes > size_) {
-            size_ = std::max(bytes, kChunk);
-            chunks_.push_back(std::make_unique_for_overwrite<std::byte[]>(size_));
+            const size_t room = std::max(bytes, kChunk);
+            chunks_.push_back(std::make_unique_for_overwrite<std::byte[]>(room));
+            size_ = room;
             at = 0;
         }
         used_ = at + bytes;

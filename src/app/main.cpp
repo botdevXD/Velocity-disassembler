@@ -4,6 +4,7 @@
 #include "analysis/Search.h"
 #include "analysis/Strings.h"
 #include "analysis/Program.h"
+#include "core/Failure.h"
 #include "core/Log.h"
 #include "core/ThreadPool.h"
 #include "core/Types.h"
@@ -310,7 +311,7 @@ static int sampleDecompile(const analysis::Program& prog, ThreadPool& pool, size
     return failed ? 6 : 0;
 }
 
-int main(int argc, char** argv) {
+static int run(int argc, char** argv) {
     if (argc < 2) {
         std::printf("Velocity Dism - static analysis engine\n");
         std::printf("usage: velocity_dism_cli <pe-file or .veldb database> [options]\n");
@@ -513,4 +514,13 @@ int main(int argc, char** argv) {
         exportC_.empty() && exportAsm_.empty()))
         printFunctions(prog, funcList);
     return rc;
+}
+
+int main(int argc, char** argv) {
+    try {
+        return run(argc, argv);
+    } catch (const std::exception& e) {
+        VELOCITY_DISM_ERR("stopped: %s", failureText(e).c_str());
+        return 8;
+    }
 }

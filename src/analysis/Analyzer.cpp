@@ -542,7 +542,7 @@ static bool matchSwitch(const Image& img, const Section& code, const RawInsn& jm
             if (!bound && far) break;
             out.cases.push_back({i, to});
         }
-        return out.cases.size() >= (guessed && !bound && base != img.imageBase() ? 4 : 2);
+        return out.cases.size() >= (guessed && !bound && base != img.imageBase() ? 4u : 2u);
     };
     if (!relative) { if (!fill()) return false; }
     else {

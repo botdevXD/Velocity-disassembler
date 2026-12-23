@@ -1,3 +1,4 @@
+#include "core/Failure.h"
 #include "gui/App.h"
 #include "gui/Window.h"
 #include "imgui_internal.h"
@@ -584,7 +585,7 @@ static void drawStrings() {
     ImGui::SetCursorScreenPos(ImVec2(left, line + 1));
     if (!g.program || !g.listing) return;
     if (!g.stringsScanned) {
-        g.strings = analysis::findStrings(*g.program, *g.pool);
+        try { g.strings = analysis::findStrings(*g.program, *g.pool); } catch (const std::bad_alloc& e) { g.status = "Strings: " + failureText(e); }
         g.stringsScanned = g.stringsDirty = true;
         st = {};
     }
@@ -646,7 +647,7 @@ static void drawNames() {
     ImGui::SetCursorScreenPos(ImVec2(left, line + 1));
     if (!g.program || !g.listing) return;
     if (!g.typeNamesReady) {
-        g.typeNames = analysis::typeNames(*g.program, *g.pool);
+        try { g.typeNames = analysis::typeNames(*g.program, *g.pool); } catch (const std::bad_alloc& e) { g.status = "Names: " + failureText(e); }
         g.typeNamesReady = g.typeNamesDirty = true;
     }
     if (g.typeNamesDirty) {

@@ -89,6 +89,7 @@ public:
         slabs_.push_back(std::make_unique<Slab>(n));
         Entry* at = slabs_.back()->at;
         pool.parallelFor(0, n, [&](size_t i) { ::new (static_cast<void*>(at + i)) Entry(); });
+        slabs_.back()->n = n;
         return at;
     }
 
@@ -119,12 +120,12 @@ public:
 
 private:
     struct Slab {
-        explicit Slab(size_t count) : at(std::allocator<Entry>().allocate(count)), n(count) {}
-        ~Slab() { std::destroy_n(at, n); std::allocator<Entry>().deallocate(at, n); }
+        explicit Slab(size_t count) : at(std::allocator<Entry>().allocate(count)), room(count) {}
+        ~Slab() { std::destroy_n(at, n); std::allocator<Entry>().deallocate(at, room); }
         Slab(const Slab&) = delete;
         Slab& operator=(const Slab&) = delete;
         Entry* at;
-        size_t n;
+        size_t n = 0, room;
     };
     struct Cell { u64 starts = 0; u32 before = 0; };
 

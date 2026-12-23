@@ -59,16 +59,16 @@ You need:
 
 - Windows 10 or 11
 - Visual Studio with the **Desktop development with C++** workload. It is built and tested with Visual Studio 2026
-- CMake 3.20 or newer (Visual Studio brings one)
+- CMake 3.21 or newer (Visual Studio brings one)
 - Git and an internet connection for the first configure. CMake downloads [Zydis](https://github.com/zyantific/zydis) 4.1.1 and the docking branch of [Dear ImGui](https://github.com/ocornut/imgui)
 
 ### Visual Studio
 
 1. **File > Open > Folder...** and pick the folder with `CMakeLists.txt`.
-2. Choose the **x64-release** configuration.
+2. Choose a configuration: **x64 Release** for normal use. There is also **x64 Debug**, **x86 Release** and **x86 Debug**.
 3. Pick `velocity_dism.exe` as the startup item and press F5, or use **Build > Build All**.
 
-The programs end up in `out\build\x64-release\bin`.
+The programs end up in `out\build\x64-release\bin`, or the folder with the name of the configuration you chose.
 
 ### Command line
 
@@ -84,7 +84,7 @@ cmake --build build --config Release --parallel
 
 The programs end up in `build\bin\Release`. They need no other files, so you can copy them anywhere.
 
-A 64-bit build opens 32-bit programs too, so there is no need for a 32-bit build.
+A 64-bit build opens 32-bit programs too. The 32-bit build (add `-A Win32` to the first command) gives the same results, but Windows lets it use 4 GB of memory at most. A program that needs more gives an error message instead of opening.
 
 ### Without internet
 

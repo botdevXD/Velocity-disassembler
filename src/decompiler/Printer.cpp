@@ -1492,7 +1492,7 @@ void Printer::print(const Seq& s, int depth) {
 
 std::vector<Arg> Printer::args() const {
     std::map<int, CType> known;
-    for (auto& [c, n] : names_) if (n.arg >= 0 && n.used) known[n.arg] = n.t;
+    for (int c : order_) if (const auto it = names_.find(c); it != names_.end() && it->second.arg >= 0 && it->second.used) known[it->second.arg] = it->second.t;
     for (auto& [o, n] : slotNames_) if (n.arg >= 0 && n.used) known.try_emplace(n.arg, n.t);
     const auto& places = f_.places();
     const int regs = f_.regArgs();

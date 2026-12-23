@@ -1,3 +1,4 @@
+#include "core/Failure.h"
 #include "gui/App.h"
 #include <algorithm>
 #include <chrono>
@@ -126,7 +127,7 @@ static void take() {
     const std::unique_ptr<Job> j = std::move(g_job);
     try { j->result.get(); }
     catch (const std::regex_error&) { g.status = "Search stopped: the expression is too complex for some of the text"; return; }
-    catch (const std::exception& e) { g.status = std::string("Search stopped: ") + e.what(); return; }
+    catch (const std::exception& e) { g.status = "Search stopped: " + failureText(e); return; }
     const bool  stopped = j->progress.stop.load();
     const Query& q = j->query;
     if (j->all && !j->hits.empty()) {
@@ -161,12 +162,19 @@ static void run(const Query& q, bool all, bool up) {
     j->query = q;
     j->all = all;
     j->up = up;
-    j->result = std::async(std::launch::async, [j, at = startOf(q, up)] {
+    const auto work = [j, at = startOf(q, up)] {
         analysis::Search s(*g.program, *g.listing, *g.pool);
         if (!g.asmNumbers.empty()) s.setRows(listingRow);
         if (j->all) j->hits = s.all(j->query, kMostHits + 1, j->progress);
         else j->hit = s.next(j->query, at, j->up, j->progress, j->wrapped);
-    });
+    };
+    try {
+        j->result = std::async(std::launch::async, work);
+    } catch (const std::exception& e) {
+        g.status = "Search stopped: " + failureText(e);
+        g_job.reset();
+        return;
+    }
     if (j->result.wait_for(std::chrono::milliseconds(80)) == std::future_status::ready) take();
 }
 

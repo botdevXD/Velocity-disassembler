@@ -237,7 +237,12 @@ void HttpServer::listen() {
         const BOOL now = TRUE;
         setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const char*)&now, sizeof now);
         Client& c = clients_.emplace_back();
-        c.thread = std::thread([this, s, &c] { serve(s); c.done = true; });
+        try {
+            c.thread = std::thread([this, s, &c] { serve(s); c.done = true; });
+        } catch (const std::exception&) {
+            closesocket(s);
+            clients_.pop_back();
+        }
     }
     for (Client& c : clients_) c.thread.join();
     clients_.clear();
