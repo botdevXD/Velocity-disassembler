@@ -1,0 +1,166 @@
+#pragma once
+#include "core/Types.h"
+#include "pe/PEFormat.h"
+#include <memory>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace velocity_dism {
+
+enum class Format : u8 { PE, MachO };
+
+struct Section {
+    std::string name;
+    RVA  rva          = 0;
+    u32  virtualSize  = 0;
+    u32  rawSize      = 0;
+    u32  characteristics = 0;
+    bool executable   = false;
+    bool readable     = false;
+    bool writable     = false;
+    bool code         = false;
+};
+
+struct ImportedSymbol {
+    std::string dll;
+    std::string name;
+    u16  ordinal   = 0;
+    bool byOrdinal = false;
+    VA   iatVA     = 0;
+};
+
+struct ExportedSymbol {
+    std::string name;
+    u32  ordinal = 0;
+    VA   va      = 0;
+    std::string forwarder;
+    bool isForwarder = false;
+};
+
+std::vector<u8> readFile(const std::string& path, std::string& err);
+
+class Image {
+public:
+    static std::unique_ptr<Image> load(const std::string& path, std::string& err);
+    static std::unique_ptr<Image> fromBytes(std::vector<u8> raw, const std::string& path, std::string& err);
+
+    Format  format()      const { return format_; }
+    bool    sysv()        const { return format_ == Format::MachO && is64(); }
+    const char* kind()    const;
+    Bitness bitness()     const { return bitness_; }
+    bool    is64()        const { return bitness_ == Bitness::Bits64; }
+    VA      imageBase()   const { return imageBase_; }
+    VA      entryPoint()  const { return entryRVA_ ? imageBase_ + entryRVA_ : 0; }
+    RVA     entryRVA()    const { return entryRVA_; }
+    u16     machine()     const { return machine_; }
+    u16     subsystem()   const { return subsystem_; }
+    bool    isDll()       const { return (characteristics_ & 0x2000) != 0; }
+    u32     sizeOfImage() const { return sizeOfImage_; }
+    const std::string& path() const { return path_; }
+    void setImageBase(VA newBase);
+
+    std::optional<VA> absToVA(RVA at, u64 raw, int size) const;
+
+    u64 storedAddress(VA va) const { return va - imageBase_ + origBase_; }
+    const std::vector<u32>& relocs() const { return relocs_; }
+
+    struct RvaTable {
+        u32  rva = 0, count = 0, stride = 4;
+        bool functions = false;
+        u32  end() const { return rva + count * stride; }
+    };
+    const std::vector<RvaTable>& rvaTables() const { return rvaTables_; }
+
+    int guardSlot(VA slot) const;
+
+    const std::vector<Section>&        sections() const { return sections_; }
+    const std::vector<ImportedSymbol>& imports()  const { return imports_;  }
+    const std::vector<ExportedSymbol>& exports()  const { return exports_;  }
+    const pe::DataDirectory& directory(int i) const { return dirs_[i]; }
+
+    const u8* imageData() const { return mapped_.data(); }
+    size_t    imageSize() const { return mapped_.size(); }
+
+    bool      vaInImage(VA va, size_t n = 1) const;
+    const u8* ptrFromVA(VA va) const;
+    const u8* ptrFromRVA(RVA rva) const;
+    bool      readBytes(VA va, void* out, size_t n) const;
+
+    template <class T>
+    std::optional<T> read(VA va) const {
+        T v{};
+        if (!readBytes(va, &v, sizeof(T))) return std::nullopt;
+        return v;
+    }
+
+    const Section* sectionForVA(VA va) const;
+    bool isExecutableVA(VA va) const;
+    bool isCodeSection(VA va) const;
+
+    RVA vaToRVA(VA va) const { return va - imageBase_; }
+    VA  rvaToVA(RVA rva) const { return imageBase_ + rva; }
+
+    const char* symbolForVA(VA va) const;
+    struct Symbol { u32 rva = 0; const char* name = nullptr; };
+    size_t symbolCount() const { return syms_.size(); }
+    Symbol symbol(size_t i) const { return {syms_[i].rva, pool_.data() + syms_[i].name}; }
+    std::optional<VA> symbolNamed(const std::string& name) const;
+    void addSymbols(const std::vector<std::pair<u32, std::string>>& add, bool replace);
+    u64  symbolsId() const { return symbolsId_; }
+
+    const std::vector<u32>& functionStarts() const { return starts_; }
+    void addFunctionStarts(const std::vector<u32>& more);
+    const char* importAt(VA va, u32* addend = nullptr) const;
+    std::optional<VA> slotValue(VA va) const;
+    bool isExtern(VA va) const { return va - imageBase_ >= externs_.first && va - imageBase_ < externs_.second; }
+    const std::vector<std::pair<u32, u32>>& landingPads() const { return pads_; }
+
+private:
+    bool parse(std::string& err);
+    bool parseMachO(std::string& err);
+    friend struct MachOReader;
+    void buildMappedImage();
+    void parseImports();
+    void parseExports();
+    void parseRelocs();
+    void parseLoadConfig();
+    std::string cstrAtRVA(RVA rva) const;
+
+    std::string      path_;
+    std::vector<u8>  raw_;
+    std::vector<u8>  mapped_;
+
+    Format  format_        = Format::PE;
+    Bitness bitness_       = Bitness::Bits64;
+    VA      imageBase_     = 0;
+    VA      origBase_      = 0;
+    RVA     entryRVA_      = 0;
+    u16     machine_       = 0;
+    u16     subsystem_     = 0;
+    u16     characteristics_ = 0;
+    u32     sizeOfImage_   = 0;
+    u32     sizeOfHeaders_ = 0;
+    u32     fileHdrOffset_ = 0;
+    u16     numSections_   = 0;
+    pe::DataDirectory dirs_[pe::kNumDirectoryEntries]{};
+
+    RVA guardCheck_ = 0, guardCall_ = 0;
+    std::vector<RvaTable> rvaTables_;
+    std::vector<u32>            relocs_;
+    std::vector<Section>        sections_;
+    std::vector<ImportedSymbol> imports_;
+    std::vector<ExportedSymbol> exports_;
+
+    struct Sym { u32 rva, name; };
+    std::vector<Sym>  syms_;
+    std::vector<char> pool_;
+    u64               symbolsId_ = 0;
+    std::vector<u32>  starts_;
+    std::vector<std::pair<u32, u32>> pads_;
+    std::pair<u32, u32> externs_{};
+    int codeSection_ = -1;
+};
+
+}

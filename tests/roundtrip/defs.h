@@ -1,0 +1,44 @@
+#pragma once
+#include <intrin.h>
+#include <math.h>
+#include <string.h>
+#pragma warning(disable : 4047 4024 4022 4133 4700 4701 4703 4090 4244 4018 4101 4312 4311 4305 4309 4245 4146 4102 4152 4028 4029 4113 4057 4100 4127 4189 4293 4307 4340 4142 4267 4456 4702 4706 4310 4210 4702 4740 4715 4716)
+typedef unsigned char _BYTE; typedef unsigned short _WORD; typedef unsigned int _DWORD; typedef unsigned __int64 _QWORD;
+typedef __m128i _OWORD;
+#define bool _Bool
+#define __int128 __m128i
+#define nullptr 0
+#define PART(t, x, i) (((t*)&(x))[i])
+#define LOBYTE(x) PART(_BYTE, x, 0)
+#define BYTE1(x) PART(_BYTE, x, 1)
+#define BYTE2(x) PART(_BYTE, x, 2)
+#define BYTE3(x) PART(_BYTE, x, 3)
+#define BYTE4(x) PART(_BYTE, x, 4)
+#define BYTE5(x) PART(_BYTE, x, 5)
+#define BYTE6(x) PART(_BYTE, x, 6)
+#define HIBYTE(x) PART(_BYTE, x, sizeof(x) - 1)
+#define LOWORD(x) PART(_WORD, x, 0)
+#define WORD1(x) PART(_WORD, x, 1)
+#define WORD2(x) PART(_WORD, x, 2)
+#define HIWORD(x) PART(_WORD, x, sizeof(x) / 2 - 1)
+#define LODWORD(x) PART(_DWORD, x, 0)
+#define HIDWORD(x) PART(_DWORD, x, sizeof(x) / 4 - 1)
+#define LOQWORD(x) PART(_QWORD, x, 0)
+#define HIQWORD(x) PART(_QWORD, x, 1)
+#define __ROL4__(x, n) _rotl((x), (n))
+#define __ROR4__(x, n) _rotr((x), (n))
+#define __ROL8__(x, n) _rotl64((x), (n))
+#define __ROR8__(x, n) _rotr64((x), (n))
+#define __ROL2__(x, n) _rotl16((x), (n))
+#define __ROL1__(x, n) _rotl8((x), (n))
+#define __PAIR64__(h, l) (((_QWORD)(_DWORD)(h) << 32) | (_DWORD)(l))
+#define __SPAIR64__(h, l) ((__int64)__PAIR64__(h, l))
+#define __CFADD__(a, b) ((_DWORD)((_DWORD)(a) + (_DWORD)(b)) < (_DWORD)(a))
+static __inline float COERCE_FLOAT(_DWORD x) { return *(float*)&x; }
+static __inline double COERCE_DOUBLE(_QWORD x) { return *(double*)&x; }
+static __inline _DWORD COERCE_UNSIGNED_INT(float x) { return *(_DWORD*)&x; }
+static __inline _QWORD COERCE_UNSIGNED_INT64(double x) { return *(_QWORD*)&x; }
+#ifndef _M_X64
+static __inline __int64 _mm_cvtsi128_si64(__m128i x) { return *(__int64*)&x; }
+static __inline __m128i _mm_cvtsi64_si128(__int64 x) { return _mm_loadl_epi64((const __m128i*)&x); }
+#endif

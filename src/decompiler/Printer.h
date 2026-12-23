@@ -1,0 +1,145 @@
+#pragma once
+#include "decompiler/Decompiler.h"
+#include "decompiler/Flow.h"
+#include "decompiler/Structurer.h"
+#include <functional>
+#include <map>
+#include <memory>
+#include <set>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace velocity_dism::decomp {
+
+struct CType {
+    int  w = 0;
+    bool fp = false, uns = false;
+    char vec = 0;
+    int  elem = 0;
+    bool elemFp = false;
+    Ty   ty;
+    u64  step = 0;
+    bool ptr() const { return elem != 0; }
+    u64  stride() const { return elem > 0 ? (u64)elem : step; }
+};
+
+class Printer {
+public:
+    Printer(const Flow& f, const Tweaks& tweaks) : f_(f), tweaks_(tweaks) {}
+    std::string run();
+    std::vector<Variable> variables() const;
+    std::vector<Field>    fields() const;
+    std::vector<Arg>      args() const;
+    std::string           returnType() const { return isBool_ ? "bool" : typeName(ret_); }
+    std::string           returnWhere() const;
+
+private:
+    struct Text { std::string s; int prec = 16; CType t; bool lit = false; };
+    enum Hint { kAny, kSigned, kUnsigned, kWiden };
+
+    struct Facts {
+        int  w = 0, fpDef = 0, fpUse = 0, intUse = 0, uns = 0, sgn = 0;
+        int  vecPs = 0, vecPd = 0, vecInt = 0;
+        std::map<int, int> deref;
+        int  derefFp = 0;
+        bool base = false;
+        std::vector<ir::ExprPtr> from;
+        std::vector<Ty> passed;
+    };
+    struct Name { std::string s, key; CType t; std::string note; int order = 0; int arg = -1; bool used = false; int array = 0; bool fixed = false; };
+
+    void study();
+    bool readOnly(const ir::ExprPtr& e) const;
+    void number(const Seq& s);
+    void seen(const ir::ExprPtr& e);
+    void nameAll();
+    void setKeys(const std::vector<int>& cls, const std::unordered_map<int, int>& argOf);
+    void applyNames();
+    void settleTypes(const std::vector<int>& cls);
+    CType typeFrom(const Facts& f, const std::function<CType(const ir::ExprPtr&)>& of) const;
+    CType quick(const ir::ExprPtr& e) const;
+
+    Text expr(const ir::ExprPtr& e, Hint h = kAny, int trunc = 0);
+    Text var(const ir::ExprPtr& e, Hint h, int trunc);
+    Text constant(const ir::ExprPtr& e, Hint h, bool bits = false);
+    Text address(const ir::ExprPtr& e);
+    Text load(const ir::ExprPtr& addr, int w, bool fp, Hint h);
+    Text binary(const ir::ExprPtr& e, Hint h, int trunc);
+    Text compare(const ir::ExprPtr& e, bool asCond);
+    Text truth(const ir::ExprPtr& e);
+    Text vectorArg(const ir::ExprPtr& e, const std::string& fn);
+    Text pointerAdd(const ir::ExprPtr& e, bool& done);
+    Text castExpr(const ir::ExprPtr& e, Hint h, int trunc);
+    Text call(const ir::ExprPtr& e, bool wantsResult);
+    Text cast(Text x, const std::string& type, CType t) const;
+    Text into(const ir::ExprPtr& e, const CType& to);
+    Text stackRef(i64 off);
+    void rebase(std::vector<ir::ExprPtr>& terms) const;
+
+    struct Object {
+        Ty type;
+        ir::ExprPtr base;
+        std::string name;
+        i64 off = 0;
+        i64 index = 0;
+        std::vector<ir::ExprPtr> each;
+        std::vector<ir::ExprPtr> vars;
+        std::vector<u64> scales;
+    };
+    std::optional<Object> object(const ir::ExprPtr& addr, bool names) const;
+    std::vector<Types::Part> parts(const Object& o, const Types::Want& want, bool text);
+    std::string objectText(const Object& o, const std::string& path);
+    std::optional<Text> typedLoad(const ir::ExprPtr& addr, int w, bool fp);
+    std::optional<Text> typedAddress(const ir::ExprPtr& addr, Ty want);
+    CType typedQuick(const ir::ExprPtr& e) const;
+    CType ctype(Ty t) const;
+    bool  same(const CType& a, const CType& b) const;
+    std::string declare(const CType& t, const std::string& name) const;
+    std::string piece(const std::string& whole, int size, i64 off, int w, Hint h) const;
+    std::string enumText(Ty t, const ir::ExprPtr& e) const;
+    const Proto* prototype(const ir::Expr& call) const;
+    Text argument(const ir::ExprPtr& a, const Param& p);
+    bool typedArgs(const ir::ExprPtr& call, const Proto& p, std::string& args);
+
+    std::string ref(VA va, int width = 0) const { return f_.prog.marked(va, f_.prog.refName(va, width)); }
+    std::string name(VA va) const { return f_.prog.marked(va, f_.prog.nameForVA(va)); }
+
+    std::string paren(const Text& t, int prec) const { return t.prec < prec ? "(" + t.s + ")" : t.s; }
+    std::string assign(const ir::Stmt& s);
+    std::string statement(const ir::Stmt& s);
+    std::string signature(const std::string& name);
+    void        print(const Seq& s, int depth);
+    void        line(int depth, const std::string& s);
+
+    std::string typeName(const CType& t) const;
+    static std::string intName(int w, bool uns);
+    static std::string memName(int w, Hint h, bool fp);
+    std::string locName(int loc, int w) const;
+    std::string argName(int i) const;
+    std::string ownArgName(int i) const;
+    std::set<u64> tables_, single_;
+    std::string stackNote(i64 off) const;
+
+    const Flow&                       f_;
+    const Types&                      types_ = f_.types;
+    mutable std::unordered_map<u64, std::optional<Proto>> protos_;
+    const Tweaks&                     tweaks_;
+    std::vector<Variable>             vars_;
+    std::vector<std::string>          argNames_;
+    std::unique_ptr<Structurer>       str_;
+    std::unordered_map<int, Facts>    facts_;
+    std::map<i64, Facts>              slotFacts_;
+    std::map<std::pair<bool, i64>, std::map<std::pair<i64, int>, Field>> fields_;
+    std::unordered_map<int, Name>     names_;
+    std::map<i64, Name>               slotNames_;
+    std::unordered_map<int, int>      firstSeen_;
+    std::vector<int>                  order_;
+    std::unordered_map<int, std::string> loopNames_;
+    int                               nArgs_ = 0;
+    CType                             ret_;
+    bool                              isBool_ = false;
+    std::string                       out_;
+};
+
+}

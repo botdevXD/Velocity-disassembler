@@ -1,0 +1,147 @@
+cmake_minimum_required(VERSION 3.20)
+project(VelocityDism LANGUAGES C CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_C_STANDARD 11)
+
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+  set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+endif()
+
+if(MSVC)
+  add_compile_options(/MP /utf-8 /EHsc /W3 /Zc:__cplusplus /permissive-)
+  add_compile_definitions(_CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
+  add_link_options(/STACK:33554432)
+  set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+endif()
+
+include(FetchContent)
+set(ZYDIS_BUILD_TOOLS    OFF CACHE BOOL "" FORCE)
+set(ZYDIS_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+set(ZYDIS_BUILD_DOXYGEN  OFF CACHE BOOL "" FORCE)
+set(ZYAN_ZYCORE_FORCE_SHARED_CRT OFF CACHE BOOL "" FORCE)
+
+FetchContent_Declare(
+  zydis
+  GIT_REPOSITORY https://github.com/zyantific/zydis.git
+  GIT_TAG        v4.1.1
+  GIT_SHALLOW    TRUE
+)
+FetchContent_MakeAvailable(zydis)
+
+FetchContent_Declare(
+  imgui
+  GIT_REPOSITORY https://github.com/ocornut/imgui.git
+  GIT_TAG        docking
+  GIT_SHALLOW    TRUE
+)
+FetchContent_GetProperties(imgui)
+if(NOT imgui_POPULATED)
+  FetchContent_Populate(imgui)
+endif()
+
+set(IMGUI_DIR "${imgui_SOURCE_DIR}")
+add_library(imgui STATIC
+  ${IMGUI_DIR}/imgui.cpp
+  ${IMGUI_DIR}/imgui_demo.cpp
+  ${IMGUI_DIR}/imgui_draw.cpp
+  ${IMGUI_DIR}/imgui_tables.cpp
+  ${IMGUI_DIR}/imgui_widgets.cpp
+  ${IMGUI_DIR}/backends/imgui_impl_win32.cpp
+  ${IMGUI_DIR}/backends/imgui_impl_dx11.cpp
+)
+target_include_directories(imgui PUBLIC ${IMGUI_DIR} ${IMGUI_DIR}/backends)
+target_link_libraries(imgui PUBLIC d3d11 dxgi)
+
+file(GLOB_RECURSE VELOCITY_DISM_CORE_SOURCES CONFIGURE_DEPENDS
+  "${CMAKE_SOURCE_DIR}/src/*.cpp")
+list(FILTER VELOCITY_DISM_CORE_SOURCES EXCLUDE REGEX ".*/app/.*")
+list(FILTER VELOCITY_DISM_CORE_SOURCES EXCLUDE REGEX ".*/gui/.*")
+
+add_library(velocity_dism_core STATIC ${VELOCITY_DISM_CORE_SOURCES})
+target_include_directories(velocity_dism_core PUBLIC "${CMAKE_SOURCE_DIR}/src")
+target_link_libraries(velocity_dism_core PUBLIC Zydis cabinet ws2_32)
+
+find_package(Threads REQUIRED)
+target_link_libraries(velocity_dism_core PUBLIC Threads::Threads)
+
+add_executable(velocity_dism_cli "${CMAKE_SOURCE_DIR}/src/app/main.cpp")
+target_link_libraries(velocity_dism_cli PRIVATE velocity_dism_core)
+
+set_target_properties(velocity_dism_cli PROPERTIES
+  RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+
+add_executable(velocity_dism WIN32
+  "${CMAKE_SOURCE_DIR}/src/gui/GuiMain.cpp"
+  "${CMAKE_SOURCE_DIR}/src/gui/App.cpp"
+  "${CMAKE_SOURCE_DIR}/src/gui/Dialogs.cpp"
+  "${CMAKE_SOURCE_DIR}/src/gui/Mcp.cpp"
+  "${CMAKE_SOURCE_DIR}/src/gui/Panels.cpp"
+  "${CMAKE_SOURCE_DIR}/src/gui/Search.cpp"
+  "${CMAKE_SOURCE_DIR}/src/gui/Window.cpp"
+  "${CMAKE_SOURCE_DIR}/src/gui/CodeView.cpp"
+  "${CMAKE_SOURCE_DIR}/src/gui/Graph.cpp"
+  "${CMAKE_SOURCE_DIR}/src/gui/GraphView.cpp"
+  "${CMAKE_SOURCE_DIR}/src/gui/Numbers.cpp"
+  "${CMAKE_SOURCE_DIR}/src/gui/Theme.cpp"
+  "${CMAKE_SOURCE_DIR}/assets/velocity.rc")
+target_link_libraries(velocity_dism PRIVATE velocity_dism_core imgui dwmapi)
+
+set_target_properties(velocity_dism PROPERTIES
+  RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+
+add_executable(graph_check EXCLUDE_FROM_ALL
+  "${CMAKE_SOURCE_DIR}/tests/graph/check.cpp"
+  "${CMAKE_SOURCE_DIR}/src/gui/Graph.cpp")
+target_link_libraries(graph_check PRIVATE velocity_dism_core)
+set_target_properties(graph_check PROPERTIES
+  RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+
+add_executable(codeview_check EXCLUDE_FROM_ALL
+  "${CMAKE_SOURCE_DIR}/tests/codeview/check.cpp"
+  "${CMAKE_SOURCE_DIR}/src/gui/CodeView.cpp"
+  "${CMAKE_SOURCE_DIR}/src/gui/Numbers.cpp"
+  "${CMAKE_SOURCE_DIR}/src/gui/Theme.cpp")
+target_link_libraries(codeview_check PRIVATE velocity_dism_core imgui)
+set_target_properties(codeview_check PROPERTIES
+  RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+
+add_executable(gui_check EXCLUDE_FROM_ALL
+  "${CMAKE_SOURCE_DIR}/tests/gui/check.cpp"
+  "${CMAKE_SOURCE_DIR}/src/gui/Dialogs.cpp"
+  "${CMAKE_SOURCE_DIR}/src/gui/Mcp.cpp"
+  "${CMAKE_SOURCE_DIR}/src/gui/Panels.cpp"
+  "${CMAKE_SOURCE_DIR}/src/gui/Search.cpp"
+  "${CMAKE_SOURCE_DIR}/src/gui/CodeView.cpp"
+  "${CMAKE_SOURCE_DIR}/src/gui/Graph.cpp"
+  "${CMAKE_SOURCE_DIR}/src/gui/GraphView.cpp"
+  "${CMAKE_SOURCE_DIR}/src/gui/Numbers.cpp"
+  "${CMAKE_SOURCE_DIR}/src/gui/Theme.cpp")
+target_link_libraries(gui_check PRIVATE velocity_dism_core imgui)
+set_target_properties(gui_check PROPERTIES
+  RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+
+add_executable(search_check EXCLUDE_FROM_ALL
+  "${CMAKE_SOURCE_DIR}/tests/search/check.cpp"
+  "${CMAKE_SOURCE_DIR}/src/gui/Numbers.cpp")
+target_link_libraries(search_check PRIVATE velocity_dism_core)
+set_target_properties(search_check PROPERTIES
+  RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+
+add_executable(demangle_check EXCLUDE_FROM_ALL
+  "${CMAKE_SOURCE_DIR}/tests/demangle/check.cpp")
+target_link_libraries(demangle_check PRIVATE velocity_dism_core)
+set_target_properties(demangle_check PROPERTIES
+  RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+
+add_executable(macho_dump EXCLUDE_FROM_ALL
+  "${CMAKE_SOURCE_DIR}/tests/macho/dump.cpp")
+target_link_libraries(macho_dump PRIVATE velocity_dism_core)
+set_target_properties(macho_dump PROPERTIES
+  RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+add_executable(pdb_dump EXCLUDE_FROM_ALL
+  "${CMAKE_SOURCE_DIR}/tests/pdb/dump.cpp")
+target_link_libraries(pdb_dump PRIVATE velocity_dism_core)
+set_target_properties(pdb_dump PROPERTIES
+  RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")

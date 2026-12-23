@@ -1,0 +1,11 @@
+--target=x86_64-pc-windows-msvc
+-fms-compatibility
+-fms-extensions
+-std=c++20
+-xc++
+-D_CRT_SECURE_NO_WARNINGS
+-DNOMINMAX
+-Isrc
+-Ibuild/_deps/zydis-src/include
+-Ibuild/_deps/zydis-src/dependencies/zycore/include
+-Ibuild/_deps/zydis-build

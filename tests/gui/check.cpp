@@ -1,0 +1,881 @@
+#include <winsock2.h>
+#include <windows.h>
+#include <commdlg.h>
+#include <atomic>
+#include <filesystem>
+#include <map>
+#include <mutex>
+#include <random>
+#include <thread>
+
+static std::mt19937 g_rng(1);
+static int roll(int a, int b) { return a + (int)(g_rng() % (unsigned)(b - a + 1)); }
+static std::string g_dir;
+static std::vector<std::string> g_files;
+static std::string g_pick;
+
+static BOOL pickOpen(OPENFILENAMEA* o) {
+    if (!g_pick.empty()) { std::snprintf(o->lpstrFile, o->nMaxFile, "%s", std::exchange(g_pick, {}).c_str()); return TRUE; }
+    if (roll(0, 3) == 0) return FALSE;
+    std::snprintf(o->lpstrFile, o->nMaxFile, "%s", g_files[roll(0, (int)g_files.size() - 1)].c_str());
+    return TRUE;
+}
+static BOOL pickSave(OPENFILENAMEA* o) {
+    if (roll(0, 2) == 0) return FALSE;
+    std::snprintf(o->lpstrFile, o->nMaxFile, "%s\\saved%d", g_dir.c_str(), roll(0, 2));
+    return TRUE;
+}
+static HWND stubWindow() { return nullptr; }
+#undef GetOpenFileNameA
+#undef GetSaveFileNameA
+#define GetOpenFileNameA pickOpen
+#define GetSaveFileNameA pickSave
+#define PostQuitMessage(x) ((void)0)
+#define WinMain VelocityMain
+#include "gui/App.cpp"
+#include "gui/GuiMain.cpp"
+#include "core/Json.h"
+#undef WinMain
+
+static float g_scale = 1;
+static bool  g_close = false, g_max = false;
+namespace velocity_dism::gui::window {
+bool  create(HINSTANCE, int, const wchar_t*) { return true; }
+void  run(const std::function<void()>&) {}
+void  destroy() {}
+HWND  handle() { return stubWindow(); }
+float scale() { return g_scale; }
+bool  closeAsked() { return std::exchange(g_close, false); }
+bool  maximized() { return g_max; }
+void  minimize() {}
+void  toggleMaximized() { g_max = !g_max; }
+void  setTitleBar(TitleBar) {}
+ImTextureRef logo(int) { return ImTextureRef((ImTextureID)1); }
+}
+
+static std::map<std::string, int> g_errors;
+static std::string g_doing;
+static ImVec2 g_size(1424, 1012);
+static long g_frames = 0;
+
+static std::string state() {
+    std::string s = g_doing + " | " + (g.analyzing.load() ? "analyzing" : g.program ? "loaded" : "empty") + ", left " + std::to_string(g.explorerTab) + ", right " + std::to_string(g.inspectorTab) + ", views";
+    for (int m : g.panes) s += " " + std::to_string(m);
+    return s + (g.showTabs ? ", tabs" : "") + ", " + std::to_string((int)g_size.x) + "x" + std::to_string((int)g_size.y);
+}
+
+static void complain(const char* msg) {
+    if (++g_errors[msg] == 1) std::printf("  FAILED: %s\n          %s\n", msg, state().c_str());
+}
+
+static std::set<VA> g_shown;
+static long g_loaded = 0, g_popups = 0;
+static size_t g_places = 0, g_named = 0;
+
+static std::atomic<int> g_port{0}, g_starts{0};
+
+static void draw(int n = 1) {
+    ImGuiIO& io = ImGui::GetIO();
+    while (n--) {
+        io.DisplaySize = g_size;
+        io.DeltaTime = roll(4, 34) / 1000.0f;
+        ImGui::NewFrame();
+        frame();
+        ImGui::Render();
+        ++g_frames;
+        if (ImGui::GetCurrentContext()->DebugDrawIdConflictsId) complain("two items with the same ID below the mouse");
+        if (std::set<int>(g.panes.begin(), g.panes.end()).size() != g.panes.size()) complain("two views show the same thing");
+        if (g.program) { ++g_loaded; g_shown.insert(g.selectedFuncVA); g_named = std::max(g_named, g.program->names().size()); }
+        g_popups += ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup);
+        g_places = std::max(g_places, g.places.size());
+        if (const int port = mcpPort(); port != g_port) { g_port = port; ++g_starts; }
+    }
+}
+
+static void load(const std::string& path) {
+    g.dirty = false;
+    openWith(path);
+    while (g.analyzing.load()) { draw(); Sleep(1); }
+    draw(2);
+}
+
+static void ready() { while (g.analyzing.load()) { draw(); Sleep(1); } draw(2); }
+
+static void tour() {
+    static const ImVec2 kSizes[] = {{1424, 1012}, {2560, 1392}, {860, 560}, {320, 200}};
+    for (const ImVec2 size : kSizes)
+        for (int tabs = 0; tabs < 2; ++tabs)
+            for (int views = 1; views <= 3; ++views) {
+                g_size = size;
+                g.showTabs = tabs != 0;
+                g.resetLayout = true;
+                draw(2);
+                while ((int)g.panes.size() < views) { addPane(); draw(2); }
+                for (int left = 0; left < 3; ++left)
+                    for (int right = 0; right < 3; ++right)
+                        for (int mode = 0; mode < 3; ++mode) {
+                            g.explorerTab = left;
+                            g.inspectorTab = right;
+                            setMode(0, mode);
+                            draw(2);
+                        }
+            }
+    g_size = kSizes[0];
+    g.showTabs = false;
+    g.resetLayout = true;
+    draw(2);
+}
+
+static void key(ImGuiKey k, bool ctrl = false, bool shift = false, bool alt = false) {
+    ImGuiIO& io = ImGui::GetIO();
+    if (alt) io.AddKeyEvent(ImGuiMod_Alt, true);
+    if (ctrl) io.AddKeyEvent(ImGuiMod_Ctrl, true);
+    if (shift) io.AddKeyEvent(ImGuiMod_Shift, true);
+    io.AddKeyEvent(k, true);
+    draw(roll(1, 3));
+    io.AddKeyEvent(k, false);
+    if (shift) io.AddKeyEvent(ImGuiMod_Shift, false);
+    if (ctrl) io.AddKeyEvent(ImGuiMod_Ctrl, false);
+    if (alt) io.AddKeyEvent(ImGuiMod_Alt, false);
+    draw(roll(1, 2));
+}
+
+static void click(ImVec2 p, int button, int times = 1) {
+    ImGuiIO& io = ImGui::GetIO();
+    io.AddMousePosEvent(p.x, p.y);
+    if (roll(0, 1)) draw();
+    while (times--) { io.AddMouseButtonEvent(button, true); draw(); io.AddMouseButtonEvent(button, false); draw(); }
+}
+
+static void type(const std::string& text) {
+    for (char c : text) ImGui::GetIO().AddInputCharacter((unsigned char)c);
+    draw(2);
+}
+
+static void expect(bool ok, const std::string& what) { if (!ok) complain(("search: " + what + " [" + g.status + "]").c_str()); }
+
+static void settle() {
+    draw(2);
+    while (searchProgress() >= 0) { draw(); Sleep(1); }
+    draw(2);
+}
+
+static void ask(ImGuiKey dialog, const std::string& text, bool all) {
+    key(dialog, false, false, true);
+    draw(2);
+    expect(ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup), "no dialog for Alt+" + std::string(ImGui::GetKeyName(dialog)));
+    key(ImGuiKey_A, true);
+    type(text);
+    if (all) {
+        ImGuiWindow* w = ImGui::GetTopMostPopupModal();
+        const float y = w->Pos.y + w->Size.y - w->WindowPadding.y - px(12);
+        click(ImVec2(w->Pos.x + w->WindowPadding.x + px(100 + 8 + 45), y), 0);
+    } else key(ImGuiKey_Enter);
+    settle();
+    expect(!ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup), "the dialog is still open after " + text);
+}
+
+static void searches() {
+    using Kind = analysis::Query::Kind;
+    const auto caretText = [] { return listingRow(g.disasmView.caretRow()); };
+    const auto before = [](const std::string& s, const char* w) { return s.find(w, analysis::Listing::textFrom(s)) != std::string::npos; };
+    for (int mode : {kLinear, kGraph}) {
+        g.panes.assign(1, mode);
+        g.pane = 0;
+        g.searchUp = false;
+        jumpTo(g.sortedFns[3]->entry);
+        g.focusPane = 0;
+        draw(3);
+        i64 row = g.disasmView.caretRow();
+        ask(ImGuiKey_T, "call", false);
+        expect(g.disasmView.caretRow() > row && before(caretText(), "call"), "text went to " + caretText());
+        row = g.disasmView.caretRow();
+        key(ImGuiKey_T, true); settle();
+        expect(g.disasmView.caretRow() > row && before(caretText(), "call"), "next text went to " + caretText());
+        const i64 third = g.disasmView.caretRow();
+        g.searchUp = true;
+        key(ImGuiKey_T, true); settle();
+        expect(g.disasmView.caretRow() == row, "searching up is not the way back");
+        g.searchUp = false;
+        key(ImGuiKey_DownArrow, false, false, true); settle();
+        expect(highlighted() == "call" && g.disasmView.caretRow() == third, "next highlighted word went to " + caretText());
+        key(ImGuiKey_UpArrow, false, false, true); settle();
+        expect(g.disasmView.caretRow() == row, "previous highlighted word went to " + caretText());
+        step(-1);
+        draw(2);
+        expect(g.disasmView.caretRow() == third, "back does not lead to the match before");
+
+        ask(ImGuiKey_T, "call", true);
+        expect(g.results && g.results->hits.size() > 20, "too few results");
+        if (g.results) {
+            const auto hits = g.results->hits;
+            for (size_t i : {size_t(0), size_t(5), hits.size() - 1}) {
+                openResult(i);
+                draw(2);
+                expect(g.disasmView.caretRow() == hits[i].row, "result " + std::to_string(i) + " leads to " + caretText());
+            }
+            const ImGuiWindow* w = ImGui::FindWindowByName("Results");
+            expect(w && w->DockNode && w->Active, "the results are not docked");
+            g.resultsList.top = 0;
+            draw(2);
+            click(ImVec2(w->Pos.x + px(300), w->Pos.y + px(29 + 21 * 2 + 10)), 0);
+            draw(2);
+            expect(g.disasmView.caretRow() == hits[2].row, "a click on the third result leads to " + caretText());
+            key(ImGuiKey_DownArrow);
+            key(ImGuiKey_Enter);
+            draw(2);
+            expect(g.disasmView.caretRow() == hits[3].row, "Enter on the fourth result leads to " + caretText());
+            copyResults(0, hits.size());
+        }
+
+        ask(ImGuiKey_I, "10", false);
+        expect(before(caretText(), "10"), "value went to " + caretText());
+        row = g.disasmView.caretRow();
+        key(ImGuiKey_I, true); settle();
+        expect(g.disasmView.caretRow() != row, "next value stays");
+        ask(ImGuiKey_I, "8", true);
+        expect(g.results && g.results->query.kind == Kind::Value && g.results->hits.size() > 5, "too few values");
+
+        const u32 rva = (u32)g.image->vaToRVA(g.sortedFns[5]->insns[0].address);
+        std::string bytes;
+        for (int i = 0; i < 9; ++i) { char b[8]; std::snprintf(b, sizeof b, i == 1 ? "?? " : "%02X ", g.image->imageData()[rva + i]); bytes += b; }
+        jumpTo(g.sortedFns[4]->entry);
+        ask(ImGuiKey_B, bytes, false);
+        expect(before(g.status, " at "), "bytes " + bytes);
+        ask(ImGuiKey_B, bytes, true);
+        expect(g.results && g.results->hits[0].rva <= rva && g.results->hits.back().rva >= rva, "bytes are not in the list");
+
+        for (Kind k : {Kind::Code, Kind::Data, Kind::Unexplored, Kind::Explored, Kind::NoFunction}) {
+            jumpTo(g.image->rvaToVA(g.image->sections()[0].rva));
+            const i64 from = g.disasmView.caretRow();
+            findNext(k);
+            settle();
+            const auto i = g.listing->info(g.disasmView.caretRow());
+            const bool right = k == Kind::Code ? i.insn != nullptr : k == Kind::Data ? i.item && i.explored : k == Kind::Unexplored ? i.item && !i.explored : k == Kind::Explored ? i.insn || i.explored : i.stray;
+            const bool none = k == Kind::NoFunction && g.image->format() == Format::MachO && before(g.status, "No more");
+            expect(none || (g.disasmView.caretRow() > from && right), "next of kind " + std::to_string((int)k) + " went to " + caretText());
+        }
+    }
+
+    g.panes.assign(1, kLinear);
+    size_t sets = 0, uses = 0;
+    for (const auto* fn : g.sortedFns)
+        for (const auto& in : fn->insns) {
+            if (sets + uses > 60) break;
+            const std::string s = listingRow(g.listing->itemRow(in.address));
+            const std::string reg = g.image->is64() ? "rcx" : "ecx";
+            if (g.program->functionContaining(in.address) != fn || !before(s, reg.c_str())) continue;
+            jumpToRow(g.listing->itemRow(in.address), 0, 0);
+            g.disasmView.setMark(reg);
+            const bool def = (sets + uses) % 2 == 0;
+            const auto t = analysis::traceRegister(*g.program, *fn, in.address, analysis::registerNamed(reg), def);
+            findRegister(def);
+            draw();
+            (def ? sets : uses)++;
+            expect(*cursor() == (t.at.empty() ? in.address : t.at[0]) && g.status.compare(0, reg.size(), reg) == 0 || t.at.empty(), "register went to " + caretText());
+        }
+    expect(sets > 5 && uses > 5, "no registers to follow");
+
+    for (const auto* fn : g.sortedFns) {
+        if (fn->blocks.size() < 6 || decomp::Decompiler(*g.program).decompile(*fn).find("if (") == std::string::npos) continue;
+        jumpTo(fn->entry);
+        g.panes.assign(1, kDecompiler);
+        g.focusPane = 0;
+        draw(3);
+        const i64 listing = g.disasmView.caretRow();
+        ask(ImGuiKey_T, "if (", false);
+        const i64 line = g.pseudoView.caretRow();
+        expect(pseudocodeRow(line).find("if (") != std::string::npos && g.disasmView.caretRow() == listing, "text in the pseudocode went to line " + std::to_string(line));
+        ask(ImGuiKey_T, "if (", true);
+        expect(g.results && g.results->pseudo, "no results from the pseudocode");
+        jumpTo(g.sortedFns[0]->entry);
+        draw(2);
+        openResult(0);
+        draw(2);
+        expect(g.selectedFuncVA == fn->entry && pseudocodeRow(g.pseudoView.caretRow()).find("if (") != std::string::npos, "a result does not lead back into the pseudocode");
+        break;
+    }
+
+    g.panes.assign(1, kLinear);
+    g.disasmView.setMark("mov");
+    draw(2);
+    key(ImGuiKey_0, true, false, true);
+    expect(lit.find("mov") == 0, "the word is not locked");
+    key(ImGuiKey_3, true, false, true);
+    expect(lit.find("mov") == 2, "the word did not move to the third colour");
+    key(ImGuiKey_0, true, false, true);
+    expect(lit.find("mov") < 0, "the word is still locked");
+    const auto press = [](float x) {
+        const ImGuiWindow* w = ImGui::GetTopMostPopupModal();
+        if (w) click(ImVec2(w->Pos.x + w->WindowPadding.x + px(x), w->Pos.y + w->Size.y - w->WindowPadding.y - px(12)), 0);
+    };
+    key(ImGuiKey_T, false, false, true);
+    draw(4);
+    for (int i = 0; i < 3; ++i) key(ImGuiKey_Tab);
+    key(ImGuiKey_Space);
+    key(ImGuiKey_Escape);
+    draw(2);
+    const i64 was = g.disasmView.caretRow();
+    for (const char* bad : {"[", "(a"}) {
+        key(ImGuiKey_T, false, false, true);
+        draw(4);
+        key(ImGuiKey_A, true);
+        type(bad);
+        press(40);
+        settle();
+        expect(ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup) && g.disasmView.caretRow() == was, std::string("a bad expression is taken: ") + bad);
+        key(ImGuiKey_Escape);
+        draw(2);
+        expect(!ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup) && g.panes[0] == kLinear, "Esc does not just close the dialog");
+    }
+    ask(ImGuiKey_T, "^ *mov +[er]?.x, *[er]?.x$", false);
+    expect(before(caretText(), "mov") && g.disasmView.caretRow() != was, "the expression went to " + caretText());
+    key(ImGuiKey_T, false, false, true);
+    draw(4);
+    for (int i = 0; i < 3; ++i) key(ImGuiKey_Tab);
+    key(ImGuiKey_Space);
+    key(ImGuiKey_Escape);
+    draw(2);
+    const std::string never = "nowhere" + std::to_string(g.image->imageSize());
+    ask(ImGuiKey_T, never, false);
+    expect(before(g.status, "not found"), "nothing found is not reported");
+    ask(ImGuiKey_T, never, true);
+    expect(before(g.status, "not found"), "nothing found is not reported for all");
+    const size_t n = g.results ? g.results->hits.size() : 0;
+    rebase(g.image->imageBase() + 0x10000);
+    for (size_t i = 0; i < std::min<size_t>(n, 20); ++i) { openResult(i); draw(); }
+    g.results.reset();
+    g.panes.assign(1, kGraph);
+    draw(2);
+}
+
+static void longSearches() {
+    analysis::Query q;
+    q.kind = analysis::Query::Kind::Text;
+    q.text = "(a|b|c)+[0-9]+ there is no such text";
+    q.regex = true;
+    g.panes.assign(1, kLinear);
+    draw(2);
+    for (int i = 0; i < 2; ++i) {
+        if (i) findAll(q); else findNext(q, false);
+        if (searchProgress() < 0) { std::printf("  the file is too small for a long search\n"); return; }
+        draw(2);
+        expect(ImGui::IsPopupOpen("Searching", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel), "no progress to see");
+        const i64 row = g.disasmView.caretRow();
+        key(ImGuiKey_T, true);
+        key(ImGuiKey_Escape);
+        settle();
+        expect(g.status == "Search cancelled" && g.disasmView.caretRow() == row, "Esc does not cancel");
+        expect(!ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup), "the progress stays open");
+    }
+    findAll(q);
+    draw(2);
+    settle();
+    expect(g.status.find("was not found") != std::string::npos, "a long search does not end by itself");
+    findAll(q);
+    draw(2);
+    g.dirty = false;
+    proceed(App::Next::Close, "");
+    draw(3);
+    expect(!g.program && !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup), "closing the file does not end the search");
+}
+
+static void work() {
+    if (!g.program || g.sortedFns.empty()) return;
+    const int what = roll(0, 13);
+    key(ImGuiKey_Escape);
+    if (what > 9) {
+        static const char* const kText[] = {"mov", "rcx", "sub_", "10", "1F4", "48 8B", "\"a\"", "[", "", "-8", "ret", "e", "FF ?5", "nothing"};
+        const ImGuiKey dialogs[] = {ImGuiKey_T, ImGuiKey_I, ImGuiKey_B};
+        key(dialogs[roll(0, 2)], false, false, true);
+        type(kText[roll(0, IM_ARRAYSIZE(kText) - 1)]);
+        if (const ImGuiWindow* w = ImGui::GetTopMostPopupModal())
+            for (int k = roll(0, 3); k--;) click(ImVec2(w->Pos.x + roll(10, (int)w->Size.x), w->Pos.y + roll(50, (int)w->Size.y)), 0);
+        if (roll(0, 1)) key(ImGuiKey_Enter);
+        if (roll(0, 3) == 0) key(ImGuiKey_Escape);
+        if (g.results && !g.results->hits.empty() && roll(0, 1)) { openResult((size_t)roll(0, (int)g.results->hits.size() - 1)); draw(2); }
+        return;
+    }
+    if (what < 5) {
+        key(ImGuiKey_G, true);
+        const auto* fn = g.sortedFns[roll(0, (int)g.sortedFns.size() - 1)];
+        char at[32];
+        std::snprintf(at, sizeof at, "%llX", (unsigned long long)(roll(0, 1) ? fn->entry : g.image->vaToRVA(fn->entry)));
+        type(roll(0, 1) ? fn->name : at);
+        key(ImGuiKey_Enter);
+    } else if (what < 6) {
+        key(ImGuiKey_N);
+        type("Name" + std::to_string(roll(0, 60)));
+        key(ImGuiKey_Enter);
+    } else {
+        g.inspectorTab = 0;
+        draw();
+        click(ImVec2(g_size.x - px(200), px(35 + 28 + 60 + 24 * (float)roll(0, 5))), 0);
+    }
+}
+
+static bool press(float x) {
+    const auto& open = ImGui::GetCurrentContext()->OpenPopupStack;
+    if (open.empty() || !open.back().Window) return false;
+    const ImGuiWindow* w = open.back().Window;
+    click(ImVec2(w->Pos.x + x, w->Pos.y + w->Size.y - 14 - 12), 0);
+    draw(2);
+    return true;
+}
+
+static void pdbs(const std::string& program, const std::string& other) {
+    const std::string pdb = pdb::findFor(program), db = g_dir + "\\withpdb.veldb";
+    if (pdb.empty()) return;
+    const auto need = [](bool ok, const char* what) { if (!ok) complain((std::string("pdb: ") + what + " [" + g.status + "]").c_str()); };
+    const auto known = [] { return g.program && g.program->debug() ? g.program->debug()->functions().size() : 0; };
+    g_size = ImVec2(1424, 1012);
+    g.dirty = false;
+    openFile(program, false);
+    draw(3);
+    need(!g.analyzing.load() && ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup), "nobody was asked");
+    need(press(60), "no dialog");
+    ready();
+    const size_t all = known();
+    need(all > 0, "Load PDB did not load it");
+    need(!g.dirty, "opening with a PDB is no change");
+    g.dbPath = db;
+    need(saveDatabase(false), "not saved");
+    openFile(db, false);
+    ready();
+    need(known() == all, "the database lost it");
+    need(saveDatabase(false), "not saved again");
+    openFile(db, false);
+    ready();
+    need(known() == all, "the database lost it the second time");
+
+    openFile(program, false);
+    draw(3);
+    press(180);
+    ready();
+    need(g.program && !known(), "Without it loaded it");
+    g_pick = pdb;
+    askLoadPdb();
+    ready();
+    need(known() == all && g.dirty, "File > Load PDB did not load it");
+    reanalyze();
+    ready();
+    need(known() == all, "Reanalyze lost it");
+    g_pick = g_dir + "\\broken.dll";
+    askLoadPdb();
+    draw(3);
+    press(60);
+    ready();
+    need(known() == all && g.status.find("PDB not loaded") == 0, "a broken PDB");
+
+    g.dirty = false;
+    g_pick = other;
+    click(ImVec2(156, 18), 0);
+    draw(2);
+    need(ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup), "no File menu");
+    click(ImVec2(160, 48), 0);
+    draw(3);
+    need(g_pick.empty(), "File > Open did not ask for a file");
+    ready();
+
+    load(other);
+    if (g.askPdb != App::Pdb::None || !g.program) { draw(3); press(180); ready(); }
+    g_pick = pdb;
+    askLoadPdb();
+    draw(3);
+    need(!g.analyzing.load() && !known(), "a PDB of another program was taken");
+    press(200);
+    draw(2);
+    need(!g.analyzing.load() && !known() && !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup), "Cancel did something");
+    g_pick = pdb;
+    askLoadPdb();
+    draw(3);
+    press(60);
+    ready();
+    need(known() > 0, "Load anyway");
+    tour();
+    std::error_code ignored;
+    std::filesystem::remove(db, ignored);
+}
+
+static std::string post(int port, const std::string& body) {
+    const SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    sockaddr_in at{};
+    at.sin_family = AF_INET;
+    at.sin_port = htons((u_short)port);
+    at.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    std::string out;
+    const std::string all = "POST /mcp HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
+    if (!connect(s, (const sockaddr*)&at, sizeof at) && send(s, all.data(), (int)all.size(), 0) == (int)all.size()) {
+        char b[4096];
+        for (int n; (n = recv(s, b, sizeof b, 0)) > 0;) out.append(b, n);
+    }
+    closesocket(s);
+    const size_t head = out.find("\r\n\r\n");
+    return out.compare(0, 12, "HTTP/1.1 200") || head == std::string::npos ? std::string() : out.substr(head + 4);
+}
+
+static std::atomic<bool> g_talking{false};
+static std::atomic<long> g_answers{0}, g_refused{0};
+static std::mutex        g_wrongMtx;
+static std::string       g_wrong;
+static void talk(unsigned seed) {
+    std::mt19937 rng(seed);
+    const auto any = [&](int n) { return (int)(rng() % (unsigned)n); };
+    while (g_talking) {
+        const int port = g_port, starts = g_starts;
+        if (!port) { Sleep(1); continue; }
+        char at[24];
+        std::snprintf(at, sizeof at, "0x%X", 0x1000 + any(0x9000));
+        const std::string where = any(4) ? at : any(2) ? "start" : "t_switch", a = "\"" + where + "\"";
+        const std::string calls[] = {
+            "\"decompile\",\"arguments\":{\"addr\":" + a + "}", "\"analyze_function\",\"arguments\":{\"include_asm\":true,\"addr\":" + a + "}", "\"disasm\",\"arguments\":{\"addr\":" + a + "}",
+            "\"xrefs_to\",\"arguments\":{\"addrs\":" + a + "}", "\"make_signature\",\"arguments\":{\"addrs\":" + a + "}", "\"survey_binary\"", "\"server_health\"", "\"get_cursor\"",
+            "\"list_funcs\",\"arguments\":{\"queries\":{\"filter\":\"*1*\"}}", "\"list_globals\"", "\"search_text\",\"arguments\":{\"pattern\":\"rcx\",\"limit\":500}", "\"find_regex\",\"arguments\":{\"pattern\":\"e.*r\"}",
+            "\"find\",\"arguments\":{\"type\":\"immediate\",\"targets\":\"16\"}", "\"callgraph\",\"arguments\":{\"roots\":" + a + "}", "\"basic_blocks\",\"arguments\":{\"addrs\":" + a + "}",
+            "\"rename\",\"arguments\":{\"batch\":{\"func\":[{\"addr\":" + a + ",\"name\":\"Mcp" + std::to_string(any(40)) + "\"}]}}",
+            "\"rename\",\"arguments\":{\"batch\":{\"local\":[{\"func_addr\":" + a + ",\"old\":\"" + (any(2) ? "a1" : "v" + std::to_string(3 + any(9))) + "\",\"new\":\"" + (any(4) ? "mine" + std::to_string(any(9)) : "") + "\"}]}}", "\"jump_to\",\"arguments\":{\"addr\":" + a + "}",
+            "\"idb_save\",\"arguments\":{\"path\":" + Json(g_dir + "\\mcp" + std::to_string(any(3)) + ".veldb").dump() + "}"};
+        const std::string& call = calls[any((int)std::size(calls))];
+        const std::string got = post(port, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":" + call + "}}");
+        std::string err;
+        const auto j = Json::parse(got, err);
+        const Json* r = j ? j->get("result") : nullptr;
+        if (r && r->get("isError")) { ++(r->get("isError")->flag().value_or(true) ? g_refused : g_answers); continue; }
+        if (got.empty() && (g_port != port || g_starts != starts || !g_talking)) continue;
+        if (got.empty()) { Sleep(50); if (g_port != port || g_starts != starts) continue; }
+        const std::lock_guard lock(g_wrongMtx);
+        if (g_wrong.empty()) g_wrong = call.substr(0, 90) + " got \"" + got.substr(0, 90) + "\"";
+    }
+}
+
+static SOCKET take(int& port, bool everywhere) {
+    for (;; ++port) {
+        const SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        sockaddr_in at{};
+        at.sin_family = AF_INET;
+        at.sin_port = htons((u_short)port);
+        at.sin_addr.s_addr = htonl(everywhere ? INADDR_ANY : INADDR_LOOPBACK);
+        if (!bind(s, (const sockaddr*)&at, sizeof at) && !listen(s, 5)) return s;
+        closesocket(s);
+    }
+}
+
+static std::string swapped(const std::string& marked, const std::string& from, const std::string& to) {
+    std::string out;
+    for (size_t i = 0; i < marked.size();) {
+        size_t e = i + 1;
+        if (marked[i] == '\x01') e = marked.find('\x03', i) + 1;
+        else if (marked[i] == '"') { while (e < marked.size() && marked[e] != '"') e += marked[e] == '\\' ? 2 : 1; ++e; }
+        else if (isWord(marked[i])) while (e < marked.size() && isWord(marked[e])) ++e;
+        const std::string w = marked.substr(i, e - i);
+        out += w == from ? to : w;
+        i = e;
+    }
+    return out;
+}
+
+static void variables(const std::string& file) {
+    load(file);
+    showMode(kDecompiler);
+    draw(3);
+    std::vector<VA> fns;
+    for (const auto& [va, fn] : g.program->functions()) if (fn.blocks.size() > 3 && fn.blocks.size() < 400) fns.push_back(va);
+    std::vector<std::pair<RVA, std::string>> kept;
+    size_t count = 0, pointers = 0;
+    for (size_t i = 0; i < 60 && !fns.empty(); ++i) {
+        const VA at = fns[(size_t)roll(0, (int)fns.size() - 1)];
+        jumpTo(at);
+        draw(2);
+        if (g.selectedFuncVA != at || g.pseudocode.empty()) continue;
+        if (std::any_of(kept.begin(), kept.end(), [&](auto& k) { return k.first == g.image->vaToRVA(at); })) continue;
+        const std::string before = g.pseudocode;
+        std::string want = before;
+        std::set<std::string> keys;
+        const auto vars = g.details.vars;
+        for (size_t k = 0; k < vars.size(); ++k) {
+            const auto& v = vars[k];
+            if (!keys.insert(v.key).second) expect(false, "variables: two with the key " + v.key);
+            const std::string name = "my_" + std::to_string(k) + (k % 3 ? "x" : "");
+            if (k < 2) {
+                key(ImGuiKey_Escape);
+                jumpTo(at);
+                renameFromView(v.shown, kDecompiler);
+                draw(3);
+                type(name);
+                key(ImGuiKey_Enter);
+                draw(2);
+            } else expect(renameVariable(at, v.key, name).empty(), "variables: " + v.shown + " to " + name);
+            want = swapped(want, v.shown, name);
+            if (g.pseudocode != want) { expect(false, "variables: more changed than " + v.shown + " in " + g.program->nameForVA(at)); break; }
+            ++count;
+            const auto* now = variableNamed(name);
+            expect(now && now->key == v.key && now->own == v.own && !variableNamed(v.shown), "variables: found under the new name");
+            if (v.pointer && now) {
+                switchType(name);
+                expect(variableNamed(name) && !variableNamed(name)->pointer, "variables: no pointer any more");
+                switchType(name);
+                expect(g.pseudocode == want, "variables: a pointer again");
+                ++pointers;
+            }
+        }
+        if (vars.size() > 1) {
+            const std::string own = vars[0].own, was = g.pseudocode;
+            for (const std::string& bad : {std::string("my_1x"), std::string("int"), std::string("3x"), std::string("a b"), std::string("LABEL_2"), g.program->nameForVA(at)})
+                expect(!renameVariable(at, vars[0].key, bad).empty() && g.pseudocode == was, "variables: " + bad + " is no name for one");
+            expect(renameVariable(at, vars[1].key, own).empty() && variableNamed(own) && variableNamed(own)->key == vars[1].key, "variables: a name that is free");
+            expect(renameVariable(at, vars[0].key, "").empty() && variableNamed(own)->key == vars[1].key && variableNamed(own + "_1"), "variables: its own name is taken, so it gets another");
+            expect(renameVariable(at, vars[1].key, "my_1x").empty() && renameVariable(at, vars[0].key, "my_0").empty() && g.pseudocode == was, "variables: and back");
+        }
+        if (i % 2) for (const auto& v : vars) renameVariable(at, v.key, "");
+        if (i % 2) expect(g.pseudocode == before, "variables: all as before");
+        kept.push_back({g.image->vaToRVA(at), g.pseudocode});
+    }
+    std::string err;
+    const std::string db = g_dir + "/variables.veldb";
+    expect(saveDatabaseTo(db, err), "variables: saved " + err);
+    load(db);
+    showMode(kDecompiler);
+    expect(!g.edits.empty() && !g.dirty, "variables: the database has them");
+    const VA base = g.image->imageBase();
+    for (int round = 0; round < 2; ++round) {
+        for (const auto& [rva, text] : kept) {
+            jumpTo(g.image->rvaToVA(rva));
+            draw();
+            if (!round) expect(g.pseudocode == text, "variables: the same after opening the database");
+            else expect(tweaksOf(rva).names.empty() || variableNamed("my_0"), "variables: still there after a rebase");
+        }
+        if (!round) rebase(base + 0x10000000);
+    }
+    std::error_code ec;
+    clearAll();
+    std::filesystem::remove(db, ec);
+    std::printf("  %zu variables renamed in %zu functions, %zu of them pointers\n", count, kept.size(), pointers);
+}
+
+static void threadsDialog() {
+    const auto open = [](const std::string& n) { key(ImGuiKey_Escape); draw(2); g.openThreads = true; draw(3); type(n); key(ImGuiKey_Enter); draw(2); };
+    const int all = threadsHere();
+    const auto used = [] { load(g_files[0]); return (int)g.pool->size(); };
+    expect(analysisSettings.threads == 0 && used() == std::max(2, all / 2), "threads: half of them");
+    open("1");
+    expect(analysisSettings.threads == 1 && used() == 1, "threads: one");
+    open(std::to_string(all));
+    expect(analysisSettings.threads == all && used() == all, "threads: all");
+    for (const std::string& bad : {std::string("0"), std::to_string(all + 1), std::string("-3")}) {
+        open(bad);
+        expect(analysisSettings.threads == all && ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup), "threads: " + bad + " is too many or none");
+    }
+    size_t size = 0;
+    const std::string ini = ImGui::SaveIniSettingsToMemory(&size);
+    expect(ini.find("[Velocity][Analysis]\nThreads=" + std::to_string(all) + "\n") != std::string::npos, "threads: kept");
+    analysisSettings.threads = 3;
+    ImGui::LoadIniSettingsFromMemory(ini.c_str(), ini.size());
+    expect(analysisSettings.threads == all, "threads: and read again");
+    open(std::to_string(std::max(2, all / 2)));
+    expect(analysisSettings.threads == 0, "threads: half again");
+    key(ImGuiKey_Escape);
+    draw(2);
+}
+
+static void mcpDialog() {
+    WSADATA d;
+    WSAStartup(MAKEWORD(2, 2), &d);
+    const auto open = [](const std::string& port) { key(ImGuiKey_Escape); draw(2); g.openMcp = true; draw(3); type(port); };
+    const auto ask = [](const std::string& method) {
+        std::atomic<bool> done{false};
+        std::string got;
+        const int port = mcpPort();
+        std::thread t([&] { got = post(port, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":" + method + "}"); done = true; });
+        while (!done) { draw(); Sleep(1); }
+        t.join();
+        return got;
+    };
+    int first = 21000 + (int)(GetCurrentProcessId() % 4000) * 8, second;
+    const SOCKET one = take(first, false);
+    second = first + 1;
+    const SOCKET two = take(second, true);
+    expect(!mcpPort(), "MCP: off until it is wanted");
+    open(std::to_string(first));
+    press(60);
+    expect(mcpSettings.port == first && mcpPort() > first && (second != first + 1 || mcpPort() > second), "MCP: the next free port");
+    expect(ask("\"ping\"").find("\"result\":{}") != std::string::npos, "MCP: ping");
+    expect(ask("\"tools/call\",\"params\":{\"name\":\"server_health\"}").find("\\\"status\\\":\\\"ok\\\"") != std::string::npos, "MCP: health");
+    press(60);
+    expect(!mcpPort(), "MCP: Stop");
+    closesocket(one);
+    closesocket(two);
+    for (int i = 0; i < 3; ++i) {
+        press(60);
+        expect(mcpPort() == first && !ask("\"tools/list\"").empty(), "MCP: Start again at the same port");
+        press(60);
+    }
+    press(60);
+    open(std::to_string(first + 1));
+    press(60);
+    expect(mcpPort() >= first + 1 && mcpSettings.port == first + 1, "MCP: Restart at another port");
+    const int now = mcpPort();
+    for (const char* bad : {"70000", "0", "-5", ""}) {
+        open(bad);
+        if (!*bad) key(ImGuiKey_Delete);
+        press(60);
+        expect(mcpPort() == now && mcpSettings.port == first + 1, std::string("MCP: \"") + bad + "\" is no port");
+    }
+    key(ImGuiKey_Escape);
+    draw(2);
+    expect(!ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup), "MCP: Escape closes the dialog");
+    mcpSettings.autostart = true;
+    const std::string kept = ImGui::SaveIniSettingsToMemory();
+    mcpSettings = {};
+    ImGui::LoadIniSettingsFromMemory(kept.c_str(), kept.size());
+    expect(mcpSettings.port == first + 1 && mcpSettings.autostart, "MCP: settings are kept");
+    mcpSettings.autostart = false;
+    draw(2);
+    clearAll();
+    draw(2);
+    expect(ask("\"tools/call\",\"params\":{\"name\":\"survey_binary\"}").find("No program is open") != std::string::npos, "MCP: nothing is open");
+    stopMcp();
+    draw();
+}
+
+static void monkey(int steps) {
+    static const ImGuiKey kPlain[] = {ImGuiKey_Escape, ImGuiKey_Enter, ImGuiKey_Space, ImGuiKey_Tab, ImGuiKey_F5, ImGuiKey_G, ImGuiKey_N, ImGuiKey_X, ImGuiKey_H, ImGuiKey_DownArrow,
+                                      ImGuiKey_UpArrow, ImGuiKey_LeftArrow, ImGuiKey_RightArrow, ImGuiKey_PageDown, ImGuiKey_PageUp, ImGuiKey_Home, ImGuiKey_End, ImGuiKey_Backspace, ImGuiKey_Delete};
+    static const ImGuiKey kCtrl[] = {ImGuiKey_A, ImGuiKey_C, ImGuiKey_S, ImGuiKey_G, ImGuiKey_F, ImGuiKey_X, ImGuiKey_O, ImGuiKey_W, ImGuiKey_Enter,
+                                     ImGuiKey_T, ImGuiKey_I, ImGuiKey_B, ImGuiKey_D, ImGuiKey_U};
+    static const ImGuiKey kAlt[] = {ImGuiKey_T, ImGuiKey_I, ImGuiKey_B, ImGuiKey_C, ImGuiKey_UpArrow, ImGuiKey_DownArrow, ImGuiKey_UpArrow, ImGuiKey_DownArrow};
+    ImGuiIO& io = ImGui::GetIO();
+    ImVec2 at(500, 500);
+    int menu = 0;
+    for (int i = 0; i < steps; ++i) {
+        const int what = roll(0, 119);
+        g_doing = "step " + std::to_string(i) + " action " + std::to_string(what);
+        if (what >= 100) { work(); continue; }
+        ImVec2 p((float)roll(0, (int)g_size.x - 1), (float)roll(0, (int)g_size.y - 1));
+        if (roll(0, 5) == 0) p.y = (float)roll(0, 60);
+        if (menu > 0) { --menu; p = ImVec2(at.x + roll(5, 160), at.y + roll(3, 130)); }
+        if (what < 40) { click(p, 0, roll(0, 4) == 0 ? 2 : 1); if (p.y < 30) { at = p; menu = 1; } }
+        else if (what < 52) { click(p, 1); at = p; menu = 2; }
+        else if (what < 58) {
+            io.AddMousePosEvent(p.x, p.y);
+            draw();
+            io.AddMouseButtonEvent(0, true);
+            for (int k = 0; k < 5; ++k) { io.AddMousePosEvent(p.x + roll(-300, 300), p.y + roll(-300, 300)); draw(); }
+            io.AddMouseButtonEvent(0, false);
+            draw();
+        } else if (what < 64) {
+            io.AddMousePosEvent(p.x, p.y);
+            const ImGuiKey mod = roll(0, 1) ? ImGuiMod_Ctrl : ImGuiMod_Shift;
+            const bool held = roll(0, 2) == 0;
+            if (held) io.AddKeyEvent(mod, true);
+            for (int k = roll(1, 6); k--;) { io.AddMouseWheelEvent(0, (float)roll(-3, 3)); draw(); }
+            if (held) io.AddKeyEvent(mod, false);
+            draw();
+        } else if (what < 80) key(kPlain[roll(0, IM_ARRAYSIZE(kPlain) - 1)]);
+        else if (what < 82) {
+            if (roll(0, 3)) key(kAlt[roll(0, IM_ARRAYSIZE(kAlt) - 1)], false, roll(0, 2) == 0, true);
+            else key((ImGuiKey)(ImGuiKey_0 + roll(0, 9)), true, false, true);
+        } else if (what < 85) key(kCtrl[roll(0, IM_ARRAYSIZE(kCtrl) - 1)], true, roll(0, 3) == 0);
+        else if (what < 86) key(ImGuiKey_F12, false, true);
+        else if (what < 88) click(p, roll(3, 4));
+        else if (what < 95) {
+            static const char* const kWords[] = {"t_s", "start", "180001", "1890", "sub_", "Name::x", "zzz", "0", "%s%n", "10001990", "\"", "vector", "9 9"};
+            for (const char* c = kWords[roll(0, IM_ARRAYSIZE(kWords) - 1)]; *c; ++c) { io.AddInputCharacter(*c); if (roll(0, 2) == 0) draw(); }
+            draw(2);
+        } else if (what < 96) { g_size = ImVec2((float)roll(200, 2600), (float)roll(120, 1500)); draw(2); }
+        else if (what < 97) { static const float kScales[] = {1, 1.25f, 1.5f, 2}; g_scale = kScales[roll(0, 3)]; draw(2); }
+        else if (what < 98) { io.AddMousePosEvent(-FLT_MAX, -FLT_MAX); draw(roll(1, 60)); }
+        else if (what < 99) { g_close = true; draw(2); }
+        else reanalyze();
+        if (!g.program && !g.analyzing.load() && roll(0, 6) == 0) openFile(g_files[roll(0, (int)g_files.size() - 1)], roll(0, 1) != 0);
+        if (g.analyzing.load() && roll(0, 3)) while (g.analyzing.load()) { draw(); Sleep(1); }
+    }
+}
+
+int main(int argc, char** argv) {
+    if (argc < 3) { std::printf("usage: gui_check a.dll b.dll [seed] [steps]\n"); return 2; }
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    const int seed = argc > 3 ? std::atoi(argv[3]) : 1, steps = argc > 4 ? std::atoi(argv[4]) : 3000;
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / ("velocity_gui_check_" + std::to_string(GetCurrentProcessId()));
+    fs::create_directories(dir);
+    g_dir = dir.string();
+    for (int i = 1; i <= 2; ++i) {
+        const fs::path to = dir / ("file" + std::to_string(i) + ".dll");
+        fs::copy_file(argv[i], to, fs::copy_options::overwrite_existing);
+        g_files.push_back(to.string());
+    }
+    for (int i = 0; i < 2; ++i) if (const std::string pdb = velocity_dism::pdb::findFor(g_files[i]); !pdb.empty()) g_files.push_back(pdb);
+    if (FILE* f = std::fopen((dir / "broken.dll").string().c_str(), "wb")) { std::fputs("MZ not a program", f); std::fclose(f); }
+    g_files.push_back((dir / "broken.dll").string());
+
+    ImGui::CreateContext();
+    ImGuiIO& io = ImGui::GetIO();
+    io.IniFilename = nullptr;
+    io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_DockingEnable;
+    io.ConfigWindowsMoveFromTitleBarOnly = true;
+    io.ConfigErrorRecoveryEnableAssert = false;
+    io.BackendFlags |= ImGuiBackendFlags_RendererHasTextures | ImGuiBackendFlags_RendererHasVtxOffset;
+    ImGui::GetPlatformIO().Platform_SetClipboardTextFn = [](ImGuiContext*, const char*) {};
+    ImGui::GetPlatformIO().Platform_GetClipboardTextFn = [](ImGuiContext*) { return "start"; };
+    ImGui::GetCurrentContext()->ErrorCallback = [](ImGuiContext*, void*, const char* msg) { complain(msg); };
+    setupTheme(1);
+    addSettings();
+
+    if (seed == 0) { g_doing = "long searches"; load(g_files[0]); draw(2); longSearches(); }
+    if (seed == 1) {
+        g_doing = "PDB";
+        for (int i = 0; i < 2; ++i) pdbs(g_files[i], g_files[1 - i]);
+        g_doing = "variables";
+        for (int i = 0; i < 2; ++i) variables(g_files[i]);
+        g_doing = "threads";
+        threadsDialog();
+        g_doing = "MCP server";
+        mcpDialog();
+        clearAll();
+        g_doing = "empty";
+        tour();
+        g_doing = "analyzing";
+        g.analyzing.store(true);
+        tour();
+        g.analyzing.store(false);
+        for (int i = 0; i < 2; ++i) {
+            load(g_files[i]);
+            g_doing = "file " + std::to_string(i + 1);
+            tour();
+            g_doing = "searches in file " + std::to_string(i + 1);
+            searches();
+            if (g.listing->rowCount() > 1000000) { longSearches(); load(g_files[i]); }
+            for (const char* where : {"t_item", "t_switch"}) if (auto va = parseTarget(where)) { jumpTo(*va); tour(); }
+            for (const auto& s : g.image->sections()) { g_doing = "section " + s.name; jumpTo(g.image->rvaToVA(s.rva)); tour(); }
+        }
+    }
+    const long toured = g_frames;
+    if (seed == 1) std::printf("  toured, %d complaints\n", (int)g_errors.size());
+    g_shown.clear();
+    g_loaded = g_popups = 0;
+    g_places = g_named = 0;
+    g_rng.seed(seed);
+    mcpSettings.port = 25000 + (int)(GetCurrentProcessId() % 4000) * 8;
+    std::string why;
+    if (!startMcp(why)) complain(("MCP: " + why).c_str());
+    g_talking = true;
+    std::vector<std::thread> talkers;
+    for (unsigned i = 0; i < 3; ++i) talkers.emplace_back(talk, (unsigned)seed * 10 + i);
+    monkey(steps);
+    while (g.analyzing.load()) { draw(); Sleep(1); }
+    if (roll(0, 1)) clearAll();
+    stopMcp();
+    g_port = 0;
+    g_talking = false;
+    for (auto& t : talkers) t.join();
+    if (!g_wrong.empty()) complain(("MCP: " + g_wrong).c_str());
+    if (g.bgThread.joinable()) g.bgThread.join();
+    int bad = 0;
+    for (const auto& [msg, n] : g_errors) bad += n;
+    std::error_code ignored;
+    fs::remove_all(dir, ignored);
+    std::printf("  %ld frames with a program, %ld with a menu or dialog, %zu functions seen, %zu places, %zu names\n", g_loaded, g_popups, g_shown.size(), g_places, g_named);
+    std::printf("  %ld answers through MCP, %ld times no\n", g_answers.load(), g_refused.load());
+    std::printf("gui check: seed %d, %ld frames toured, %ld frames of random input, %d complaints\n", seed, toured, g_frames - toured, bad);
+    return bad ? 1 : 0;
+}

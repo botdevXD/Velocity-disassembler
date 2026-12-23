@@ -1,0 +1,559 @@
+#include "analysis/Listing.h"
+#include "core/Names.h"
+#include "analysis/Unwind.h"
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+#include <ostream>
+
+namespace velocity_dism::analysis {
+
+static constexpr u32 kRvaMask    = (1u << 29) - 1;
+static constexpr i64 kHeaderRows = 6;
+static constexpr i64 kSectionRows = 4;
+
+static std::string sectionName(const Program& prog, const Section* s) {
+    if (!s) return "HEADER";
+    if (!s->name.empty()) return s->name;
+    char buf[16];
+    std::snprintf(buf, sizeof(buf), "seg%03zu", (size_t)(s - prog.image()->sections().data()));
+    return buf;
+}
+
+Listing::Listing(const Program& prog) : prog_(prog), asm_(prog) {
+    fns_.reserve(prog.functions().size());
+    for (const auto& [va, fn] : prog.functions()) fns_.push_back(&fn);
+    findRuntimeFunctions();
+    std::vector<size_t> order(prog.image()->sections().size());
+    for (size_t i = 0; i < order.size(); ++i) order[i] = i;
+    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+        return prog.image()->sections()[a].rva < prog.image()->sections()[b].rva;
+    });
+    for (size_t i : order) addSection(i);
+    items_.shrink_to_fit();
+    blocks_.shrink_to_fit();
+}
+
+size_t Listing::memoryBytes() const {
+    return (unwind_.capacity() + parents_.capacity() + handlers_.capacity()) * sizeof(u32) + blocks_.capacity() * sizeof(Block) + items_.capacity() * sizeof(u32) +
+           fns_.capacity() * sizeof(void*);
+}
+
+void Listing::findRuntimeFunctions() {
+    const Image& img = *prog_.image();
+    const auto& dir = img.directory(pe::DIR_EXCEPTION);
+    if (!img.is64() || !dir.VirtualAddress || dir.Size < 12 || (u64)dir.VirtualAddress + dir.Size > img.imageSize()) return;
+    rtFrom_ = dir.VirtualAddress;
+    rtTo_ = rtFrom_ + dir.Size / 12 * 12;
+    forEachRuntimeFunction(img, [&](u32, const u32* e, const UnwindRefs& u) {
+        if (!(e[2] & 1) && e[2] < img.imageSize()) unwind_.push_back(e[2]);
+        if (u.parent) parents_.push_back(u.parent);
+        if (u.handler) handlers_.push_back(u.handler);
+    });
+    for (auto* v : {&unwind_, &parents_, &handlers_}) {
+        std::sort(v->begin(), v->end());
+        v->erase(std::unique(v->begin(), v->end()), v->end());
+        v->shrink_to_fit();
+    }
+}
+
+bool Listing::isRuntimeFunction(u32 rva) const {
+    if (rva >= rtFrom_ && rva < rtTo_) return (rva - rtFrom_) % 12 == 0;
+    return std::binary_search(parents_.begin(), parents_.end(), rva);
+}
+
+bool Listing::inUnwindInfo(u32 rva) const {
+    const auto it = std::upper_bound(unwind_.begin(), unwind_.end(), rva);
+    if (it == unwind_.begin()) return false;
+    const u32 at = *std::prev(it);
+    const Image& img = *prog_.image();
+    if (at + 4ull > img.imageSize()) return false;
+    const u8* u = img.imageData() + at;
+    return rva < at + 4 + 2 * ((u[2] + 1u) & ~1u) + (u[0] >> 3 & 4 ? 12u : u[0] >> 3 & 3 ? 4u : 0u);
+}
+
+const Image::RvaTable* Listing::rvaTableAt(u32 rva) const {
+    for (const auto& t : prog_.image()->rvaTables()) if (rva >= t.rva && rva < t.end()) return &t;
+    return nullptr;
+}
+
+bool Listing::isCodeRva(u32 rva) const {
+    if (const auto* t = rvaTableAt(rva)) return (rva - t->rva) % t->stride == 0;
+    return std::binary_search(handlers_.begin(), handlers_.end(), rva);
+}
+
+std::string Listing::runtimeFunction(const u8* p) const {
+    const Image& img = *prog_.image();
+    u32 e[3];
+    std::memcpy(e, p, 12);
+    char end[32], info[32];
+    const VA stop = img.rvaToVA(e[1]);
+    const u8 c = e[1] < img.imageSize() ? img.imageData()[e[1]] : 0;
+    std::snprintf(end, sizeof end, c == 0xCC || c == 0x90 ? "algn_%llX" : "byte_%llX", (unsigned long long)stop);
+    std::snprintf(info, sizeof info, "stru_%llX", (unsigned long long)img.rvaToVA(e[2] & ~1u));
+    const VA inf = img.rvaToVA(e[2] & ~1u);
+    return "RUNTIME_FUNCTION <rva " + name(img.rvaToVA(e[0])) + ", rva " +
+           (prog_.isCodeByte(stop) || prog_.hasName(stop) ? name(stop) : std::string(end)) + ", rva " +
+           (prog_.hasName(inf) ? name(inf) : std::string(info)) + (e[2] & 1 ? "+1>" : ">");
+}
+
+void Listing::addSection(size_t si) {
+    const Image& img = *prog_.image();
+    const Section& sec = img.sections()[si];
+    RVA end = std::min<RVA>(sec.rva + (sec.virtualSize ? sec.virtualSize : sec.rawSize), img.imageSize());
+    if (end <= sec.rva) return;
+
+    blocks_.push_back({rows_, (u32)sec.rva, 0, (u32)si, 0, BlockKind::Section});
+    rows_ += kSectionRows;
+
+    auto it = std::lower_bound(fns_.begin(), fns_.end(), img.rvaToVA(sec.rva),
+                               [](const Function* f, VA v) { return f->entry < v; });
+    RVA at = sec.rva;
+    for (; it != fns_.end() && img.vaToRVA((*it)->entry) < end; ++it) {
+        const Function& fn = **it;
+        RVA entry = img.vaToRVA(fn.entry);
+        addGap(at, entry, sec);
+        blocks_.push_back({rows_, (u32)entry, 0, (u32)(it - fns_.begin()), 0, BlockKind::Code});
+        rows_ += kHeaderRows + (i64)fn.insns.size() + (i64)fn.blocks.size();
+        at = entry;
+    }
+    addGap(at, end, sec);
+}
+
+void Listing::addGap(RVA from, RVA to, const Section& sec) {
+    const auto& map = prog_.codeMap();
+    auto next = [&](RVA r, bool code) {
+        while (r < to) {
+            u64 w = map[r >> 6];
+            if (!code) w = ~w;
+            w >>= (r & 63);
+            if (w) {
+                while (!(w & 1)) { w >>= 1; ++r; }
+                return std::min(r, to);
+            }
+            r = (r | 63) + 1;
+        }
+        return to;
+    };
+    while (from < to) {
+        RVA a = next(from, false);
+        RVA b = next(a, true);
+        if (a < b) addData(a, b, sec);
+        from = b;
+    }
+}
+
+static size_t nopAt(const u8* p, size_t n) {
+    size_t i = 0;
+    while (i < n && (p[i] == 0x66 || p[i] == 0x2E)) ++i;
+    if (i < n && p[i] == 0x90) return i + 1;
+    if (i + 2 >= n || p[i] != 0x0F || p[i + 1] != 0x1F) return 0;
+    const u8 mod = p[i + 2] >> 6, rm = p[i + 2] & 7;
+    const size_t len = i + 3 + (rm == 4 && mod != 3) + (mod == 1 ? 1 : mod == 2 ? 4 : 0);
+    return len <= n && mod != 3 ? len : 0;
+}
+
+void Listing::addData(RVA from, RVA to, const Section& sec) {
+    const Image& img = *prog_.image();
+    const u8* mem = img.imageData();
+    const auto& refs = prog_.dataItems();
+    auto ref = std::lower_bound(refs.begin(), refs.end(), (u32)from,
+                                [](const DataItem& d, u32 r) { return d.rva < r; });
+    const RVA initEnd = sec.rva + sec.rawSize;
+    const int ptr = img.is64() ? 8 : 4;
+
+    Block b{rows_, (u32)from, (u32)to, (u32)items_.size(), 0, BlockKind::Data};
+    auto put = [&](RVA r, Item k) { items_.push_back((u32)r | ((u32)k << 29)); };
+    auto text = [](u8 c) { return (c >= 0x20 && c < 0x7F) || c == '\n' || c == '\r' || c == '\t'; };
+    RVA noText = from;
+    auto strAt = [&](RVA r, size_t minLen) -> size_t {
+        if (r < noText) return 0;
+        RVA e = r;
+        while (e < to && text(mem[e])) ++e;
+        if (e < to && mem[e] == 0) return e - r >= minLen ? e - r + 1 : 0;
+        noText = e;
+        return 0;
+    };
+    auto wideAt = [&](RVA r, size_t minLen) -> size_t {
+        size_t n = 0;
+        while (r + 2 * n + 1 < to && text(mem[r + 2 * n]) && mem[r + 2 * n + 1] == 0) ++n;
+        bool ended = r + 2 * n + 1 < to && mem[r + 2 * n] == 0 && mem[r + 2 * n + 1] == 0;
+        return ended && n >= minLen ? 2 * n + 2 : 0;
+    };
+
+    auto uw = std::lower_bound(unwind_.begin(), unwind_.end(), (u32)from);
+    auto pa = std::lower_bound(parents_.begin(), parents_.end(), (u32)from);
+    auto ha = std::lower_bound(handlers_.begin(), handlers_.end(), (u32)from);
+    std::vector<const Image::RvaTable*> tables;
+    for (const auto& t : img.rvaTables()) if (t.rva < to && t.end() > from) tables.push_back(&t);
+    for (RVA p = from; p < to;) {
+        while (ref != refs.end() && ref->rva < p) ++ref;
+        while (uw != unwind_.end() && *uw < p) ++uw;
+        while (pa != parents_.end() && *pa < p) ++pa;
+        while (ha != handlers_.end() && *ha < p) ++ha;
+        RVA fixed = to;
+        if (pa != parents_.end()) fixed = std::min<RVA>(fixed, *pa);
+        if (ha != handlers_.end()) fixed = std::min<RVA>(fixed, *ha);
+        const Image::RvaTable* table = nullptr;
+        for (const auto* t : tables) {
+            if (p >= t->rva && p < t->end()) table = t;
+            else if (t->rva > p) fixed = std::min<RVA>(fixed, t->rva);
+        }
+        if (table) {
+            const u32 in = (u32)(p - table->rva) % table->stride;
+            const bool rva = in == 0 && p + 4 <= to;
+            put(p, rva ? Item::D : Item::B);
+            p += rva ? 4 : 1;
+            continue;
+        }
+        if (ha != handlers_.end() && *ha == p && p + 4 <= to) { put(p, Item::D); p += 4; continue; }
+        const bool info = uw != unwind_.end() && *uw == p;
+        u8 acc = 0;
+        auto nx = ref;
+        if (nx != refs.end() && nx->rva == p) { acc = nx->access; ++nx; }
+        RVA stop = nx != refs.end() ? std::min<RVA>(nx->rva, fixed) : fixed;
+        if (auto n = uw + (info ? 1 : 0); n != unwind_.end()) stop = std::min<RVA>(stop, *n);
+        if (isRuntimeFunction((u32)p) && p + 12 <= to) {
+            u32 e[2];
+            std::memcpy(e, mem + p, 8);
+            if (e[0] && e[0] < e[1] && e[1] <= img.imageSize()) { put(p, Item::X); p += 12; continue; }
+        }
+
+        if (p < initEnd && !info && (acc == 0 || (acc & kAccAddr))) {
+            size_t minLen = acc ? 4 : 5;
+            if (size_t n = strAt(p, minLen); n && p + n <= fixed)  { put(p, Item::Str);  p += n; continue; }
+            if (size_t n = wideAt(p, minLen); n && p + n <= fixed) { put(p, Item::WStr); p += n; continue; }
+        }
+        int w = acc & kAcc8 ? 8 : acc & kAcc4 ? 4 : acc & kAcc2 ? 2 : acc & kAcc1 ? 1 : acc & kAcc16 ? 16 : 0;
+        if (w == 16 && isRuntimeFunction((u32)p)) w = 8;
+        if (w && p + w <= fixed) {
+            put(p, w == 16 ? Item::X : w == 8 ? Item::Q : w == 4 ? Item::D : w == 2 ? Item::W : Item::B);
+            p += w;
+            continue;
+        }
+        if (p % ptr == 0 && p + ptr <= stop) {
+            u64 v = 0;
+            std::memcpy(&v, mem + p, ptr);
+            if (v && img.absToVA(p, v, ptr)) { put(p, ptr == 8 ? Item::Q : Item::D); p += ptr; continue; }
+        }
+        if (sec.executable && p % 16) {
+            const RVA next = (p + 15) & ~(RVA)15;
+            RVA q = p;
+            while (q < next && next <= stop) { const size_t n = nopAt(mem + q, next - q); if (!n) break; q += n; }
+            if (q == next && next <= stop) { put(p, Item::Fill); p = next; continue; }
+        }
+        RVA run = p + 1;
+        while (run < stop && mem[run] == mem[p]) ++run;
+        bool pad = mem[p] == 0 || mem[p] == 0xCC || mem[p] == 0x90;
+        bool toText = mem[p] == 0 && run < stop && run - p < 8 && strAt(run, 5);
+        if (pad && (run - p >= 16 || run == to || (run - p > 1 && run == stop) || toText)) {
+            put(p, Item::Fill);
+            p = run;
+            continue;
+        }
+        if (p % 8 == 0 && p + 8 <= stop)      { put(p, Item::Q); p += 8; }
+        else if (p % 4 == 0 && p + 4 <= stop) { put(p, Item::D); p += 4; }
+        else                                  { put(p, Item::B); p += 1; }
+    }
+    b.count = (u32)(items_.size() - b.index);
+    rows_ += b.count;
+    blocks_.push_back(b);
+}
+
+size_t Listing::itemSize(const Block& b, size_t i) const {
+    u32 r = items_[b.index + i] & kRvaMask;
+    switch (static_cast<Item>(items_[b.index + i] >> 29)) {
+        case Item::Q: return 8;
+        case Item::D: return 4;
+        case Item::W: return 2;
+        case Item::B: return 1;
+        case Item::X: return isRuntimeFunction(r) ? 12 : 16;
+        default: return (i + 1 < b.count ? items_[b.index + i + 1] & kRvaMask : b.end) - r;
+    }
+}
+
+void Listing::write(std::ostream& out, ThreadPool& pool) const {
+    constexpr i64 kChunk = 4096;
+    std::vector<std::string> parts(pool.size() * 4);
+    for (i64 r = 0; r < rows_; r += kChunk * (i64)parts.size()) {
+        pool.parallelFor(0, parts.size(), [&](size_t p) {
+            parts[p].clear();
+            i64 from = r + (i64)p * kChunk, to = std::min(from + kChunk, rows_);
+            for (i64 k = from; k < to; ++k) { parts[p] += row(k); parts[p] += '\n'; }
+        });
+        for (auto& p : parts) out << p;
+    }
+}
+
+std::string Listing::prefix(VA va) const {
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), prog_.image()->is64() ? "%s:%016llX " : "%s:%08llX ",
+                  sectionName(prog_, prog_.image()->sectionForVA(va)).c_str(), (unsigned long long)va);
+    return buf;
+}
+
+std::string Listing::name(VA va) const { return prog_.marked(va, prog_.fullName(va)); }
+std::string Listing::ref(VA va) const { return prog_.marked(va, prog_.refName(va, 0, true)); }
+
+std::string Listing::row(i64 r) const { return unmarked(markedRow(r)); }
+
+std::string Listing::markedRow(i64 r) const {
+    if (r < 0 || r >= rows_) return {};
+    auto it = std::upper_bound(blocks_.begin(), blocks_.end(), r,
+                               [](i64 v, const Block& b) { return v < b.row; });
+    const Block& b = *std::prev(it);
+    r -= b.row;
+    switch (b.kind) {
+        case BlockKind::Section: return sectionRow(prog_.image()->sections()[b.index], r);
+        case BlockKind::Code:    return codeRow(*fns_[b.index], r);
+        default:                 return dataRow(b, r);
+    }
+}
+
+std::string Listing::sectionRow(const Section& s, i64 r) const {
+    char buf[256];
+    switch (r) {
+        case 1:
+            return "; ===========================================================================";
+        case 2:
+            std::snprintf(buf, sizeof(buf), "; Section %s   VA %llX   size %X   flags %s%s%s (%08X)",
+                          sectionName(prog_, &s).c_str(), (unsigned long long)prog_.image()->rvaToVA(s.rva),
+                          s.virtualSize, s.readable ? "R" : "", s.writable ? "W" : "",
+                          s.executable ? "X" : "", s.characteristics);
+            return buf;
+        case 3:
+            return "; ===========================================================================";
+        default: return {};
+    }
+}
+
+std::string Listing::codeRow(const Function& fn, i64 r) const {
+    switch (r) {
+        case 0: case 5: return {};
+        case 1: return "; =============== S U B R O U T I N E =======================================";
+        case 2: case 4: return ";";
+        case 3: return "; " + prog_.marked(fn.entry, fn.name);
+    }
+    r -= kHeaderRows;
+    if (r == (i64)(fn.insns.size() + fn.blocks.size()) - 1) return "; end of " + prog_.marked(fn.entry, fn.name);
+
+    const auto [bb, k] = insnAt(fn, r);
+    const BasicBlock& b = *bb;
+    if (k < 0) {
+        std::string s = prefix(b.start) + name(b.start) + ":";
+        if (!b.preds.empty()) {
+            s += "        ; CODE XREF:";
+            for (size_t i = 0; i < b.preds.size() && i < 4; ++i) s += " " + name(b.preds[i]);
+            if (b.preds.size() > 4) s += " ...";
+        }
+        return s;
+    }
+    const disasm::Instruction& in = fn.insns[b.firstInsn + k];
+    std::string s = prefix(in.address) + "    " + asm_.text(in);
+    std::string c = asm_.comment(in);
+    if (!c.empty()) s += "    ; " + c;
+    return s;
+}
+
+std::pair<const BasicBlock*, i64> Listing::insnAt(const Function& fn, i64 r) {
+    auto it = std::upper_bound(fn.blocks.begin(), fn.blocks.end(), r, [&](i64 v, const BasicBlock& b) {
+        i64 i = &b - fn.blocks.data();
+        return v < (i64)b.firstInsn + std::max<i64>(i - 1, 0);
+    });
+    const BasicBlock& b = *std::prev(it);
+    i64 bi = &b - fn.blocks.data();
+    return {&b, r - ((i64)b.firstInsn + std::max<i64>(bi - 1, 0)) - (bi > 0)};
+}
+
+const Listing::Block* Listing::blockAt(i64 r) const {
+    if (r < 0 || r >= rows_) return nullptr;
+    auto it = std::upper_bound(blocks_.begin(), blocks_.end(), r, [](i64 v, const Block& b) { return v < b.row; });
+    return it == blocks_.begin() ? nullptr : &*std::prev(it);
+}
+
+std::optional<VA> Listing::addressOf(i64 r) const {
+    const Block* b = blockAt(r);
+    if (!b) return std::nullopt;
+    const Image& img = *prog_.image();
+    r -= b->row;
+    if (b->kind == BlockKind::Data) return img.rvaToVA(items_[b->index + r] & kRvaMask);
+    if (b->kind == BlockKind::Section) return img.rvaToVA(b->rva);
+    const Function& fn = *fns_[b->index];
+    r = std::min<i64>(r - kHeaderRows, (i64)(fn.insns.size() + fn.blocks.size()) - 2);
+    if (r < 0) return fn.entry;
+    const auto [bb, k] = insnAt(fn, r);
+    return k < 0 ? bb->start : fn.insns[bb->firstInsn + k].address;
+}
+
+size_t Listing::textFrom(const std::string& row) {
+    if (row.empty() || row[0] == ';') return 0;
+    const size_t colon = row.find(':'), space = colon == std::string::npos ? colon : row.find(' ', colon);
+    return space == std::string::npos ? 0 : space + 1;
+}
+
+Listing::RowInfo Listing::info(i64 r) const {
+    RowInfo i;
+    const Block* b = blockAt(r);
+    if (!b || b->kind == BlockKind::Section) return i;
+    const Image& img = *prog_.image();
+    r -= b->row;
+    if (b->kind == BlockKind::Code) {
+        const Function& fn = *fns_[b->index];
+        r -= kHeaderRows;
+        if (r < 0 || r >= (i64)(fn.insns.size() + fn.blocks.size()) - 1) return i;
+        const auto [bb, k] = insnAt(fn, r);
+        if (k < 0) return i;
+        i.insn = &fn.insns[bb->firstInsn + k];
+        i.rva  = (u32)img.vaToRVA(i.insn->address);
+        i.size = i.insn->length;
+        return i;
+    }
+    const auto kindAt = [&](i64 k) { return static_cast<Item>(items_[b->index + k] >> 29); };
+    const Item kind = kindAt(r);
+    i.item = true;
+    i.rva  = items_[b->index + r] & kRvaMask;
+    i.size = (u32)itemSize(*b, (size_t)r);
+    const VA va = img.rvaToVA(i.rva);
+    const Section* sec = img.sectionForVA(va);
+    const bool file = sec && i.rva < sec->rva + sec->rawSize;
+    i.number = file && i.size <= 16 && (kind == Item::Q || kind == Item::D || kind == Item::W || kind == Item::B || (kind == Item::X && i.size == 16));
+    i.explored = !(kind == Item::Q || kind == Item::D || kind == Item::B) || prog_.accessAt(va) || prog_.hasName(va) || img.symbolForVA(va) ||
+                 rvaTableAt(i.rva) || isCodeRva(i.rva) || inUnwindInfo(i.rva);
+    if (!i.explored && file && i.size == (img.is64() ? 8u : 4u)) {
+        u64 v = 0;
+        std::memcpy(&v, img.imageData() + i.rva, i.size);
+        i.explored = v && img.absToVA(i.rva, v, (int)i.size);
+    }
+    if (!i.explored && file && sec->executable) {
+        const u8* mem = img.imageData();
+        const auto padding = [&](i64 k) { const u8 c = mem[items_[b->index + k] & kRvaMask]; return kindAt(k) == Item::B && (c == 0xCC || c == 0x90); };
+        i64 k = r;
+        while (k > 0 && r - k < 16 && padding(k - 1)) --k;
+        if (!padding(r) && (k == 0 || kindAt(k - 1) == Item::Fill)) { i.stray = true; i.end = b->end; }
+    }
+    return i;
+}
+
+static std::string hexDigits(u64 v) {
+    char buf[24];
+    std::snprintf(buf, sizeof(buf), "%llX", (unsigned long long)v);
+    return buf;
+}
+
+static std::string hexImm(u64 v) {
+    char buf[24];
+    std::snprintf(buf, sizeof(buf), v < 10 ? "%llu" : "0x%llX", (unsigned long long)v);
+    return buf;
+}
+
+std::string Listing::dataRow(const Block& b, i64 r) const {
+    const Image& img = *prog_.image();
+    u32 rva = items_[b.index + r] & kRvaMask;
+    VA  va  = img.rvaToVA(rva);
+
+    std::string s;
+    if (prog_.hasName(va) || prog_.accessAt(va) || img.symbolForVA(va)) s = prog_.refName(va, 0, true);
+    else if (std::binary_search(unwind_.begin(), unwind_.end(), rva)) s = "stru_" + hexDigits(va);
+    const std::string pad(s.size() < 24 ? 24 - s.size() : 0, ' ');
+    return prefix(va) + (s.empty() ? s : prog_.marked(va, s)) + pad + " " + dataText(b, r);
+}
+
+std::string Listing::dataText(const Block& b, i64 r) const {
+    const Image& img = *prog_.image();
+    u32  rva  = items_[b.index + r] & kRvaMask;
+    Item kind = static_cast<Item>(items_[b.index + r] >> 29);
+    size_t size = itemSize(b, (size_t)r);
+    VA va = img.rvaToVA(rva);
+    const u8* p = img.imageData() + rva;
+    const Section* sec = img.sectionForVA(va);
+    bool uninit = sec && rva >= sec->rva + sec->rawSize;
+    std::string s;
+
+    switch (kind) {
+        case Item::Str: case Item::WStr: {
+            auto lit = prog_.stringAt(va, 1);
+            std::string t = lit ? lit->text : std::string();
+            if (t.size() > 512) t = t.substr(0, 512) + "...";
+            return s + (kind == Item::WStr ? "text \"UTF-16LE\", \"" : "db \"") + escapeC(t) + "\",0";
+        }
+        case Item::Fill:
+            if (uninit) return s + "db " + hexImm(size) + " dup(?)";
+            if (*p) {
+                const u64 to = rva + size, align = std::min<u64>(to & (0 - to), 32);
+                if (size < align) return s + "align " + (align > 9 ? hexDigits(align) + "h" : std::to_string(align));
+            }
+            return s + "db " + hexImm(size) + " dup(" + (*p ? hexImm(*p) : "0") + ")";
+        case Item::X: {
+            if (isRuntimeFunction(rva)) return s + runtimeFunction(p);
+            if (uninit) return s + "xmmword ?";
+            char buf[48];
+            u64 lo, hi;
+            std::memcpy(&lo, p, 8);
+            std::memcpy(&hi, p + 8, 8);
+            std::snprintf(buf, sizeof(buf), "xmmword 0x%016llX%016llX", (unsigned long long)hi, (unsigned long long)lo);
+            return s + buf;
+        }
+        default: break;
+    }
+    const char* dir = size == 8 ? "dq " : size == 4 ? "dd " : size == 2 ? "dw " : "db ";
+    if (uninit) return s + dir + "?";
+    u64 v = 0;
+    std::memcpy(&v, p, size);
+    if (v && size == 4 && v < img.imageSize() && isCodeRva(rva)) return s + "dd rva " + name(img.rvaToVA(v));
+    if (v && size == (img.is64() ? 8u : 4u))
+        if (auto to = img.absToVA(rva, v, (int)size)) return s + dir + "offset " + ref(*to);
+    s += dir + hexImm(v);
+    if (size == 1 && v >= 0x20 && v < 0x7F) { s += "    ; '"; s += (char)v; s += "'"; }
+    return s;
+}
+
+std::string Listing::textAt(VA va) const {
+    if (const Function* fn = prog_.functionContaining(va)) {
+        auto in = std::upper_bound(fn->insns.begin(), fn->insns.end(), va,
+                                   [](VA v, const disasm::Instruction& x) { return v < x.address; });
+        return in == fn->insns.begin() ? std::string() : unmarked(asm_.text(*std::prev(in)));
+    }
+    const i64 r = rowForVA(va);
+    if (r < 0) return {};
+    auto it = std::prev(std::upper_bound(blocks_.begin(), blocks_.end(), r, [](i64 v, const Block& b) { return v < b.row; }));
+    return it->kind == BlockKind::Data ? unmarked(dataText(*it, r - it->row)) : std::string();
+}
+
+i64 Listing::itemRow(VA va) const { return findRow(va, false); }
+i64 Listing::rowForVA(VA va) const { return findRow(va, true); }
+
+i64 Listing::findRow(VA va, bool heading) const {
+    const Image& img = *prog_.image();
+    if (!img.vaInImage(va)) return -1;
+    if (const Function* fn = prog_.functionContaining(va)) {
+        auto fi = std::lower_bound(fns_.begin(), fns_.end(), fn->entry,
+                                   [](const Function* f, VA v) { return f->entry < v; });
+        u32 idx = (u32)(fi - fns_.begin());
+        auto b = std::lower_bound(blocks_.begin(), blocks_.end(), (u32)img.vaToRVA(fn->entry),
+                                  [](const Block& x, u32 v) { return x.rva < v; });
+        while (b != blocks_.end() && !(b->kind == BlockKind::Code && b->index == idx)) ++b;
+        if (b == blocks_.end()) return -1;
+        if (heading && va == fn->entry) return b->row;
+        auto in = std::upper_bound(fn->insns.begin(), fn->insns.end(), va,
+                                   [](VA v, const disasm::Instruction& x) { return v < x.address; });
+        size_t k = (size_t)(in - fn->insns.begin()) - 1;
+        auto bb = std::upper_bound(fn->blocks.begin(), fn->blocks.end(), k,
+                                   [](size_t v, const BasicBlock& x) { return v < x.firstInsn; });
+        return b->row + kHeaderRows + (i64)k + (bb - fn->blocks.begin()) - 1;
+    }
+    u32 rva = (u32)img.vaToRVA(va);
+    auto b = std::upper_bound(blocks_.begin(), blocks_.end(), rva,
+                              [](u32 v, const Block& x) { return v < x.rva; });
+    while (b != blocks_.begin()) {
+        --b;
+        if (b->kind != BlockKind::Data) { if (b->kind == BlockKind::Section) return -1; continue; }
+        if (rva >= b->end) return -1;
+        auto first = items_.begin() + b->index;
+        auto it = std::upper_bound(first, first + b->count, rva,
+                                   [](u32 v, u32 x) { return v < (x & kRvaMask); });
+        return b->row + (it - first) - 1;
+    }
+    return -1;
+}
+
+}

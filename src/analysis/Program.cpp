@@ -1,0 +1,482 @@
+#include "analysis/Program.h"
+#include "analysis/Signature.h"
+#include "analysis/Unwind.h"
+#include "core/Demangle.h"
+#include "core/Names.h"
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <unordered_set>
+
+namespace velocity_dism::analysis {
+
+Function* Program::function(VA entry) {
+    auto it = funcs_.find(entry);
+    return it == funcs_.end() ? nullptr : &it->second;
+}
+
+const Function* Program::function(VA entry) const {
+    auto it = funcs_.find(entry);
+    return it == funcs_.end() ? nullptr : &it->second;
+}
+
+static std::string hexName(const char* prefix, VA va) {
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "%s_%llX", prefix, (unsigned long long)va);
+    return buf;
+}
+
+std::string Program::pretty(const char* symbol, bool full) const {
+    if (!isMangled(symbol)) return symbol;
+    struct Entry { u64 id = 0; const char* symbol = nullptr; std::string name, full; };
+    static thread_local std::vector<Entry> cache(4096);
+    Entry& e = cache[(reinterpret_cast<uintptr_t>(symbol) * 0x9E3779B97F4A7C15ull) >> 52];
+    if (e.id != image_->symbolsId() || e.symbol != symbol) {
+        Demangled d;
+        if (!demangle(symbol, d)) d.name = d.full = symbol;
+        e = {image_->symbolsId(), symbol, std::move(d.name), std::move(d.full)};
+    }
+    return full ? e.full : e.name;
+}
+
+static std::string ownName(const Program& prog, const char* what, VA va, const std::string& name) {
+    return prog.isFunctionStart(va) ? name.empty() ? hexName("sub", va) : name : hexName(what, va);
+}
+
+void Program::setDebug(std::shared_ptr<const DebugInfo> debug) {
+    debug_ = std::move(debug);
+    if (!debug_) return;
+    image_->addSymbols(debug_->symbols(), true);
+    image_->addFunctionStarts(debug_->starts());
+}
+
+std::string Program::plainName(VA va, const char* symbol) const {
+    if (image_->format() == Format::MachO) {
+        if (std::strncmp(symbol, "__imp_", 6) == 0 && image_->isExtern(va)) symbol += 6;
+        if (isMangled(symbol)) return pretty(symbol, false);
+        std::string s = symbol + (symbol[0] == '_' && symbol[1]);
+        if (s.compare(0, 5, "OBJC_") == 0) std::replace(s.begin(), s.end(), '$', '_');
+        return s;
+    }
+    if (image_->is64() || !debug_ || !image_->vaInImage(va)) return symbol;
+    const u32 rva = static_cast<u32>(image_->vaToRVA(va));
+    if (const auto* f = debug_->functionAt(rva)) return debug_->text(f->name);
+    if (const auto* g = debug_->globalAt(rva)) return debug_->text(g->name);
+    std::string s = symbol;
+    const size_t at = s.rfind('@');
+    if (at != std::string::npos && at > 0 && at + 1 < s.size() && s.find_first_not_of("0123456789", at + 1) == std::string::npos) s.resize(at);
+    return (s[0] == '_' || s[0] == '@') && s.size() > 1 ? s.substr(1) : s;
+}
+
+std::string Program::nameForVA(VA va) const {
+    if (auto it = names_.find(image_->vaToRVA(va)); it != names_.end()) return it->second;
+    if (const char* s = image_->symbolForVA(va)) return isMangled(s) ? pretty(s, false) : plainName(va, s);
+    const Function* f = function(va);
+    return ownName(*this, "loc", va, f ? f->name : std::string());
+}
+
+std::string Program::fullName(VA va) const {
+    if (auto it = names_.find(image_->vaToRVA(va)); it != names_.end()) return it->second;
+    if (const char* s = image_->symbolForVA(va)) return pretty(s, true);
+    return nameForVA(va);
+}
+
+std::string Program::shown(const std::string& symbol) {
+    Demangled d;
+    return demangle(symbol, d) ? d.full : symbol;
+}
+
+std::string Program::symbolName(VA va) const {
+    if (hasName(va)) return nameForVA(va);
+    const char* s = image_->symbolForVA(va);
+    return s ? s : refName(va);
+}
+
+std::string Program::marked(VA va, std::string name) const {
+    return !hasName(va) && image_->symbolForVA(va) ? markName(image_->vaToRVA(va), name) : name;
+}
+
+std::vector<Xref> Program::xrefsTo(VA va) const {
+    std::vector<Xref> out;
+    if (!image_->vaInImage(va)) return out;
+    const u32 rva = static_cast<u32>(image_->vaToRVA(va));
+    auto it = std::lower_bound(xrefs_.begin(), xrefs_.end(), rva, [](const XrefRec& x, u32 v) { return x.to < v; });
+    for (; it != xrefs_.end() && it->to == rva; ++it) out.push_back({image_->rvaToVA(it->from), va, it->kind});
+
+    const u8* mem = image_->imageData();
+    const u64 size = image_->imageSize();
+    auto data = [&](u64 at) { out.push_back({image_->rvaToVA(at), va, XrefKind::Offset}); };
+
+    const u64 stored = image_->storedAddress(va);
+    if (!image_->is64() && !image_->relocs().empty()) {
+        for (u32 r : image_->relocs()) {
+            u32 v;
+            if (r + 4ull > size) break;
+            std::memcpy(&v, mem + r, 4);
+            if (v == stored && !isCodeByte(image_->rvaToVA(r))) data(r);
+        }
+    } else {
+        const size_t ptr = image_->is64() ? 8 : 4;
+        for (const auto& s : image_->sections()) {
+            const u64 end = std::min<u64>(s.rva + (s.virtualSize ? std::min(s.rawSize, s.virtualSize) : s.rawSize), size);
+            for (u64 r = s.rva; r + ptr <= end; r += ptr) {
+                u64 v = 0;
+                std::memcpy(&v, mem + r, ptr);
+                if (v == stored && !isCodeByte(image_->rvaToVA(r)) && image_->absToVA(r, v, (int)ptr)) data(r);
+            }
+        }
+    }
+    for (const auto& t : image_->rvaTables())
+        for (u32 r = t.rva; r < t.end(); r += t.stride) {
+            u32 v;
+            std::memcpy(&v, mem + r, 4);
+            if (v == rva) data(r);
+        }
+    std::vector<u32> unwind;
+    forEachRuntimeFunction(*image_, [&](u32 at, const u32* e, const UnwindRefs& u) {
+        if (e[0] == rva || e[1] == rva) data(at);
+        for (u32 r : {u.parent, u.handler}) {
+            u32 v = 0;
+            if (r) std::memcpy(&v, mem + r, 4);
+            if (r && v == rva) unwind.push_back(r);
+        }
+    });
+    std::sort(unwind.begin(), unwind.end());
+    unwind.erase(std::unique(unwind.begin(), unwind.end()), unwind.end());
+    for (u32 r : unwind) data(r);
+    std::stable_sort(out.begin(), out.end(), [](const Xref& a, const Xref& b) { return a.from < b.from; });
+    return out;
+}
+
+std::string Program::where(VA va) const {
+    char buf[64];
+    if (const Function* fn = functionContaining(va)) {
+        if (va == fn->entry) return fn->name;
+        std::snprintf(buf, sizeof(buf), "+%llX", static_cast<unsigned long long>(va - fn->entry));
+        return fn->name + (va < fn->entry ? ":" + hexName("loc", va) : std::string(buf));
+    }
+    const Section* s = image_->sectionForVA(va);
+    std::snprintf(buf, sizeof(buf), image_->is64() ? ":%016llX" : ":%08llX", static_cast<unsigned long long>(va));
+    if (!s) return std::string("HEADER") + buf;
+    if (!s->name.empty()) return s->name + buf;
+    char seg[16];
+    std::snprintf(seg, sizeof(seg), "seg%03zu", static_cast<size_t>(s - image_->sections().data()));
+    return std::string(seg) + buf;
+}
+
+std::string escapeC(const std::string& s) {
+    std::string out;
+    for (char c : s) {
+        switch (c) {
+            case '"':  out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:   out += c;
+        }
+    }
+    return out;
+}
+
+void Program::setDataItems(std::vector<DataItem> items) {
+    std::sort(items.begin(), items.end(),
+              [](const DataItem& a, const DataItem& b) { return a.rva < b.rva; });
+    size_t w = 0;
+    for (size_t i = 0; i < items.size(); ++i) {
+        if (w && items[w - 1].rva == items[i].rva) items[w - 1].access |= items[i].access;
+        else items[w++] = items[i];
+    }
+    items.resize(w);
+    items.shrink_to_fit();
+    data_ = std::move(items);
+}
+
+u8 Program::accessAt(VA va) const {
+    if (!image_->vaInImage(va)) return 0;
+    u32 rva = static_cast<u32>(image_->vaToRVA(va));
+    auto it = std::lower_bound(data_.begin(), data_.end(), rva,
+                               [](const DataItem& d, u32 r) { return d.rva < r; });
+    return it != data_.end() && it->rva == rva ? it->access : 0;
+}
+
+int Program::dataWidth(VA va) const {
+    if (debug_ && image_->vaInImage(va))
+        if (const auto* g = debug_->globalAt(static_cast<u32>(image_->vaToRVA(va)))) {
+            using Kind = DebugInfo::Kind;
+            const auto t = debug_->type(g->type);
+            const bool scalar = t.kind == Kind::Int || t.kind == Kind::Float || t.kind == Kind::Bool || t.kind == Kind::Char || t.kind == Kind::Pointer || t.kind == Kind::Enum;
+            if (scalar && (t.size == 1 || t.size == 2 || t.size == 4 || t.size == 8)) return static_cast<int>(t.size);
+        }
+    u8 a = accessAt(va);
+    return a & kAcc8 ? 8 : a & kAcc4 ? 4 : a & kAcc2 ? 2 : a & kAcc1 ? 1 : a & kAcc16 ? 16 : 0;
+}
+
+void Program::buildCodeMap() {
+    codeMap_.assign(image_->imageSize() / 64 + 1, 0);
+    for (const auto& [va, fn] : funcs_) markCode(fn);
+}
+
+void Program::markCode(const Function& fn) {
+    for (const auto& in : fn.insns) {
+        RVA r = image_->vaToRVA(in.address);
+        for (u32 i = 0; i < in.length && r + i < image_->imageSize(); ++i)
+            codeMap_[(r + i) >> 6] |= 1ull << ((r + i) & 63);
+    }
+}
+
+bool Program::isCodeByte(VA va) const {
+    if (codeMap_.empty() || !image_->vaInImage(va)) return false;
+    RVA r = image_->vaToRVA(va);
+    return (codeMap_[r >> 6] >> (r & 63)) & 1;
+}
+
+static bool isTextByte(u8 c) { return (c >= 0x20 && c < 0x7F) || c == '\n' || c == '\r' || c == '\t'; }
+
+std::optional<StringLit> Program::stringAt(VA va, size_t minLen) const {
+    const Section* sec = image_->sectionForVA(va);
+    const u8* p = image_->ptrFromVA(va);
+    if (!sec || !p || isCodeByte(va)) return std::nullopt;
+    RVA    rva   = image_->vaToRVA(va);
+    size_t avail = std::min<size_t>(image_->imageSize(),
+                                    sec->rva + std::max(sec->virtualSize, sec->rawSize)) - rva;
+    size_t n = 0;
+    while (n < avail && isTextByte(p[n])) ++n;
+    if (n >= minLen && n < avail && p[n] == 0)
+        return StringLit{std::string(reinterpret_cast<const char*>(p), n), false, n + 1};
+    size_t m = 0;
+    while (2 * m + 1 < avail && isTextByte(p[2 * m]) && p[2 * m + 1] == 0) ++m;
+    if (m >= minLen && 2 * m + 1 < avail && p[2 * m] == 0 && p[2 * m + 1] == 0) {
+        StringLit s{std::string(m, ' '), true, 2 * m + 2};
+        for (size_t i = 0; i < m; ++i) s.text[i] = static_cast<char>(p[2 * i]);
+        return s;
+    }
+    return std::nullopt;
+}
+
+std::string Program::refName(VA va, int loadWidth, bool full) const {
+    if (image_->isExtern(va) && !image_->symbolForVA(va))
+        if (u32 behind = 0; image_->importAt(va, &behind) && behind) {
+            char b[24];
+            std::snprintf(b, sizeof(b), full ? behind > 9 ? "+%Xh" : "+%X" : " + %u", behind);
+            return refName(va - behind, 0, full) + b;
+        }
+    if (hasName(va) || image_->symbolForVA(va) || funcs_.count(va) || isCodeByte(va))
+        return full ? fullName(va) : nameForVA(va);
+    if (!loadWidth) {
+        u8 a = accessAt(va);
+        if ((a == 0 || (a & kAccAddr)) && stringAt(va)) return hexName("str", va);
+    }
+    int w = dataWidth(va);
+    if (!w) w = loadWidth;
+    if (!w && !image_->isCodeSection(va))
+        w = va % 8 == 0 && image_->is64() ? 8 : va % 4 == 0 ? 4 : 1;
+    if (const int ptr = image_->is64() ? 8 : 4; w == ptr && image_->vaInImage(va)) {
+        u64 v = 0;
+        if (image_->readBytes(va, &v, ptr) && v)
+            if (const auto to = image_->absToVA(image_->vaToRVA(va), v, ptr); to && image_->sectionForVA(*to)) return hexName("off", va);
+    }
+    return hexName(w == 8 ? "qword" : w == 4 ? "dword" : w == 2 ? "word"
+                 : w == 1 ? "byte" : w == 16 ? "xmmword" : "unk", va);
+}
+
+static std::optional<VA> addressInName(const std::string& name, bool exact) {
+    static const char* kPrefixes[] = {"sub", "loc", "str", "off", "qword", "dword", "word",
+                                      "byte", "xmmword", "unk", "stru", "algn"};
+    for (const char* p : kPrefixes) {
+        const size_t n = std::strlen(p);
+        if (name.compare(0, n, p) != 0 || name.size() <= n + 1 || name[n] != '_') continue;
+        char* end = nullptr;
+        const VA va = std::strtoull(name.c_str() + n + 1, &end, 16);
+        if (*end == 0 && (!exact || hexName(p, va) == name)) return va;
+    }
+    return std::nullopt;
+}
+
+std::optional<VA> Program::resolveName(const std::string& name) const {
+    if (isMarked(name)) return image_->rvaToVA(markedAt(name));
+    if (auto va = named(name)) return va;
+    if (auto va = addressInName(name, false); va && image_->vaInImage(*va)) return va;
+    if (auto va = image_->symbolNamed(name)) return va;
+    if (auto va = image_->symbolNamed("_" + name)) return va;
+    for (const auto& [va, fn] : funcs_) if (fn.name == name) return va;
+    for (const auto& s : image_->imports()) if (s.name == name) return s.iatVA;
+    for (const auto& s : image_->exports()) if (s.name == name && s.va) return s.va;
+    return std::nullopt;
+}
+
+bool Program::neverReturns(VA target) const {
+    if (const Function* f = function(target)) return f->noreturn;
+    return namedNoReturn(target);
+}
+
+const char* Program::importName(VA va) const { return image_->importAt(va); }
+
+char Program::importReturn(VA va) const {
+    const char* name = importName(va);
+    if (!name) return 0;
+    struct Entry { u64 id = 0; const char* name = nullptr; char kind = 0; };
+    static thread_local std::vector<Entry> cache(1024);
+    Entry& e = cache[(reinterpret_cast<uintptr_t>(name) * 0x9E3779B97F4A7C15ull) >> 54];
+    if (e.id != image_->symbolsId() || e.name != name) e = {image_->symbolsId(), name, returnOf(name, image_->format() == Format::MachO)};
+    return e.kind;
+}
+
+char Program::returnKind(VA target) const {
+    for (int hop = 0; hop < 4; ++hop) {
+        const Function* f = function(target);
+        if (!f) return importReturn(target);
+        if (!f->thunk) return f->bareRax ? 'v' : 0;
+        if (!f->insns[0].hasTarget) return f->slot ? importReturn(f->slot) : 0;
+        target = f->insns[0].target;
+    }
+    return 0;
+}
+
+static bool neverReturnsOnMac(const char* s) {
+    static const std::unordered_set<std::string> kNames = {
+        "abort", "exit", "_exit", "_Exit", "quick_exit", "__cxa_throw", "__cxa_rethrow", "__cxa_bad_cast", "__cxa_bad_typeid", "__cxa_throw_bad_array_new_length",
+        "__cxa_pure_virtual", "__cxa_deleted_virtual", "_Unwind_Resume", "__clang_call_terminate", "__stack_chk_fail", "__assert_rtn", "__assert_fail", "__chk_fail_overflow",
+        "objc_exception_throw", "objc_exception_rethrow", "objc_terminate", "longjmp", "_longjmp", "siglongjmp", "pthread_exit", "err", "errx", "verr", "verrx",
+        "abort_report_np", "NSUnimplementedMethod_", "xpc_main", "dispatch_main", "UIApplicationMain", "_os_crash", "__swift_runtime_failure"};
+    if (*s != '_') return false;
+    if (std::strncmp(s, "__Z", 3) != 0) return kNames.count(s + 1) != 0;
+    return std::strstr(s, "__throw_") || !std::strcmp(s, "__ZSt9terminatev") || !std::strcmp(s, "__ZSt10unexpectedv") ||
+           !std::strncmp(s, "__ZSt17rethrow_exception", 24);
+}
+
+bool Program::namedNoReturn(VA target) const {
+    static const char* kNames[] = {"ExitProcess", "ExitThread", "FatalExit", "RaiseFailFastException",
+                                   "_CxxThrowException", "abort", "exit", "_exit", "quick_exit",
+                                   "terminate", "_invoke_watson", "_invalid_parameter_noinfo_noreturn",
+                                   "__report_rangecheckfailure", "RtlExitUserThread", "FreeLibraryAndExitThread"};
+    if (image_->format() == Format::MachO) {
+        const char* s = image_->importAt(target);
+        if (!s) s = image_->symbolForVA(target);
+        return s && neverReturnsOnMac(s);
+    }
+    if (const char* sym = image_->symbolForVA(target)) {
+        const std::string s = sym;
+        for (const char* n : kNames) {
+            size_t len = std::char_traits<char>::length(n);
+            if (s.size() >= len && s.compare(s.size() - len, len, n) == 0 &&
+                (s.size() == len || s[s.size() - len - 1] == '.' || s[s.size() - len - 1] == '!')) return true;
+        }
+    }
+    return false;
+}
+
+static bool ownsInsn(const Function& fn, VA va) {
+    auto it = std::upper_bound(fn.insns.begin(), fn.insns.end(), va,
+                               [](VA v, const disasm::Instruction& in) { return v < in.address; });
+    if (it == fn.insns.begin()) return false;
+    --it;
+    return va < it->address + it->length;
+}
+
+const Function* Program::functionContaining(VA va) const {
+    if (const Function* f = function(va)) return f;
+    if (!isCodeByte(va)) return nullptr;
+    auto it = funcs_.upper_bound(va);
+    if (it != funcs_.begin() && ownsInsn(std::prev(it)->second, va)) return &std::prev(it)->second;
+    for (const auto& [entry, fn] : funcs_)
+        if (va < fn.end && ownsInsn(fn, va)) return &fn;
+    return nullptr;
+}
+
+std::string Program::defaultName(VA entry) const {
+    if (const char* s = image_->symbolForVA(entry)) return s;
+    return entry == image_->entryPoint() ? "start" : hexName("sub", entry);
+}
+
+std::optional<VA> Program::named(const std::string& name) const {
+    auto it = byName_.find(name);
+    return it == byName_.end() ? std::nullopt : std::optional<VA>(image_->rvaToVA(it->second));
+}
+
+static bool validName(const std::string& s) {
+    bool start = true;
+    for (size_t i = 0; i < s.size(); ++i) {
+        const unsigned char c = (unsigned char)s[i];
+        if (c == ':' && !start && i + 1 < s.size() && s[i + 1] == ':') { ++i; start = true; continue; }
+        const bool digit = c >= '0' && c <= '9';
+        if (!(digit && !start) && !(c >= 'A' && c <= 'Z') && !(c >= 'a' && c <= 'z') && !std::strchr("_$?@", c)) return false;
+        start = false;
+    }
+    return !start && s.size() <= 511;
+}
+
+void Program::setName(RVA rva, const std::string& name) {
+    if (auto it = names_.find(rva); it != names_.end()) { byName_.erase(it->second); names_.erase(it); }
+    if (!name.empty()) { names_[rva] = name; byName_[name] = rva; }
+    const VA va = image_->rvaToVA(rva);
+    if (Function* fn = function(va)) fn->name = !name.empty() ? name : image_->symbolForVA(va) ? fullName(va) : defaultName(va);
+}
+
+std::string Program::rename(VA va, const std::string& name) {
+    if (!image_->vaInImage(va)) return "That address is not in the image";
+    const char* sym = image_->symbolForVA(va);
+    const auto made = addressInName(name, true);
+    if (name.empty() || (made && *made == va) || (sym && name == sym) || (function(va) && defaultName(va) == name)) {
+        setName(image_->vaToRVA(va), {});
+        return {};
+    }
+    if (!validName(name)) return "Use letters, digits, _ $ ? @ and ::, not starting with a digit";
+    if (made) return name + " is a name Velocity Dism makes for another address";
+    if (auto at = resolveName(name); at && *at != va) {
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "%llX", (unsigned long long)*at);
+        return name + " is already used at " + buf;
+    }
+    setName(image_->vaToRVA(va), name);
+    return {};
+}
+
+void Program::setNames(const std::map<RVA, std::string>& names) {
+    for (const auto& [rva, name] : names)
+        if (rva < image_->imageSize() && validName(name) && !byName_.count(name)) setName(rva, name);
+}
+
+void Program::rebase(VA newBase) {
+    VA oldBase = image_->imageBase();
+    i64 delta = static_cast<i64>(newBase) - static_cast<i64>(oldBase);
+    if (delta == 0) return;
+
+    image_->setImageBase(newBase);
+
+    std::map<VA, Function> newFuncs;
+    for (auto& [va, fn] : funcs_) {
+        fn.entry = static_cast<VA>(fn.entry + delta);
+        fn.end   = static_cast<VA>(fn.end + delta);
+        if (fn.name.rfind("sub_", 0) == 0 && !hasName(fn.entry)) {
+            char buf[32];
+            std::snprintf(buf, sizeof(buf), "sub_%llX", (unsigned long long)fn.entry);
+            fn.name = buf;
+        }
+        for (auto& insn : fn.insns) {
+            insn.address = static_cast<VA>(insn.address + delta);
+            if (insn.hasTarget)
+                insn.target = static_cast<VA>(insn.target + delta);
+        }
+        for (auto& b : fn.blocks) {
+            b.start = static_cast<VA>(b.start + delta);
+            b.end   = static_cast<VA>(b.end + delta);
+            for (auto& s : b.succs) s = static_cast<VA>(s + delta);
+            for (auto& p : b.preds) p = static_cast<VA>(p + delta);
+        }
+        fn.blockAt.clear();
+        for (size_t i = 0; i < fn.blocks.size(); ++i)
+            fn.blockAt[fn.blocks[i].start] = i;
+        for (auto& sw : fn.switches) {
+            sw.jmp   = static_cast<VA>(sw.jmp + delta);
+            sw.idxAt = static_cast<VA>(sw.idxAt + delta);
+            for (auto& c : sw.cases) c.second = static_cast<VA>(c.second + delta);
+        }
+        for (auto& c : fn.callees) c = static_cast<VA>(c + delta);
+        newFuncs[fn.entry] = std::move(fn);
+    }
+    funcs_ = std::move(newFuncs);
+}
+
+}

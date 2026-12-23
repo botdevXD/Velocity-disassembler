@@ -1,0 +1,100 @@
+#include "analysis/Strings.h"
+#include "pe/PEFormat.h"
+
+#include <algorithm>
+
+namespace velocity_dism::analysis {
+
+static bool isText(u8 c) { return (c >= 0x20 && c < 0x7F) || c == '\n' || c == '\r' || c == '\t'; }
+
+std::vector<StringRef> findStrings(const Program& prog, ThreadPool& pool) {
+    const Image& img = *prog.image();
+    const u8* mem = img.imageData();
+
+    struct Part { RVA from, to, end; bool code; };
+    std::vector<Part> parts;
+    auto add = [&](RVA from, RVA end, bool code) {
+        for (RVA r = from; r < end; r += 1 << 20) parts.push_back({r, std::min<RVA>(end, r + (1 << 20)), end, code});
+    };
+    const int tables[] = {pe::DIR_EXCEPTION, pe::DIR_BASERELOC};
+    RVA first = img.imageSize();
+    for (const auto& s : img.sections()) {
+        first = std::min<RVA>(first, s.rva);
+        bool skip = false;
+        for (int t : tables) {
+            const RVA at = img.directory(t).VirtualAddress;
+            skip |= at == s.rva && at != 0;
+        }
+        const RVA size = s.virtualSize ? std::min(s.virtualSize, s.rawSize) : s.rawSize;
+        if (!skip) add(s.rva, std::min<RVA>(s.rva + size, img.imageSize()), img.isCodeSection(img.rvaToVA(s.rva)));
+    }
+    add(0, first, false);
+
+    std::vector<std::vector<StringRef>> found(parts.size());
+    pool.parallelFor(0, parts.size(), [&](size_t i) {
+        const Part& p = parts[i];
+        const size_t minLen = p.code ? 16 : 5;
+        for (RVA r = p.from; r < p.to; ++r) {
+            if (!isText(mem[r])) continue;
+            const bool wide = r + 1 < p.end && mem[r + 1] == 0;
+            if (!wide) {
+                if (r > p.from && isText(mem[r - 1])) continue;
+                if (r == p.from && r && isText(mem[r - 1]) && prog.image()->sectionForVA(img.rvaToVA(r - 1)) ==
+                                                              prog.image()->sectionForVA(img.rvaToVA(r))) {
+                    while (r < p.to && isText(mem[r])) ++r;
+                    continue;
+                }
+                RVA e = r;
+                while (e < p.end && isText(mem[e])) ++e;
+                if (e < p.end && mem[e] == 0 && e - r >= minLen && !prog.isCodeByte(img.rvaToVA(r)))
+                    found[i].push_back({(u32)r, (u32)(e - r), false});
+                r = e;
+            } else {
+                if (r >= 2 && isText(mem[r - 2]) && mem[r - 1] == 0) continue;
+                size_t n = 1;
+                while (r + 2 * n + 1 < p.end && isText(mem[r + 2 * n]) && mem[r + 2 * n + 1] == 0) ++n;
+                const bool ended = r + 2 * n + 1 < p.end && mem[r + 2 * n] == 0 && mem[r + 2 * n + 1] == 0;
+                if (ended && n >= minLen && !prog.isCodeByte(img.rvaToVA(r)))
+                    found[i].push_back({(u32)r, (u32)n, true});
+            }
+        }
+    });
+    std::vector<StringRef> out;
+    size_t total = 0;
+    for (const auto& f : found) total += f.size();
+    out.reserve(total);
+    for (const auto& f : found) out.insert(out.end(), f.begin(), f.end());
+    std::sort(out.begin(), out.end(), [](const StringRef& a, const StringRef& b) { return a.rva < b.rva; });
+    return out;
+}
+
+std::string stringText(const Image& img, const StringRef& s, size_t maxLen) {
+    const u8* p = img.imageData() + s.rva;
+    const size_t n = std::min<size_t>(s.len, maxLen), step = s.wide ? 2 : 1;
+    std::string t(n, ' ');
+    for (size_t i = 0; i < n; ++i) t[i] = static_cast<char>(p[i * step]);
+    return t;
+}
+
+static u8 lower(u8 c) { return c >= 'A' && c <= 'Z' ? c + 32 : c; }
+
+std::vector<u32> filterStrings(const Image& img, const std::vector<StringRef>& all, const std::string& needle) {
+    std::vector<u32> out;
+    std::string want = needle;
+    for (char& c : want) c = static_cast<char>(lower(static_cast<u8>(c)));
+    for (size_t i = 0; i < all.size(); ++i) {
+        const StringRef& s = all[i];
+        bool hit = want.empty();
+        const u8* p = img.imageData() + s.rva;
+        const size_t step = s.wide ? 2 : 1;
+        for (size_t a = 0; !hit && a + want.size() <= s.len; ++a) {
+            size_t k = 0;
+            while (k < want.size() && lower(p[(a + k) * step]) == static_cast<u8>(want[k])) ++k;
+            hit = k == want.size();
+        }
+        if (hit) out.push_back(static_cast<u32>(i));
+    }
+    return out;
+}
+
+}
