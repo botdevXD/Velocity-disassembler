@@ -64,7 +64,18 @@ std::vector<StringRef> findStrings(const Program& prog, ThreadPool& pool) {
     for (const auto& f : found) total += f.size();
     out.reserve(total);
     for (const auto& f : found) out.insert(out.end(), f.begin(), f.end());
-    std::sort(out.begin(), out.end(), [](const StringRef& a, const StringRef& b) { return a.rva < b.rva; });
+    const auto before = [](const StringRef& a, const StringRef& b) { return a.rva < b.rva; };
+    std::sort(out.begin(), out.end(), before);
+    std::vector<StringRef> made;
+    for (const auto& [rva, s] : prog.madeStrings()) {
+        const StringRef r{(u32)rva, (u32)prog.stringAt(img.rvaToVA(rva))->text.size(), s.wide};
+        if (!std::binary_search(out.begin(), out.end(), r, before)) made.push_back(r);
+    }
+    if (!made.empty()) {
+        const size_t old = out.size();
+        out.insert(out.end(), made.begin(), made.end());
+        std::inplace_merge(out.begin(), out.begin() + (ptrdiff_t)old, out.end(), before);
+    }
     return out;
 }
 

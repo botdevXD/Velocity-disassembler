@@ -689,7 +689,13 @@ bool Lifter::sse(const Insn& in, size_t) {
     };
     auto move = [&](int w, bool fp) {
         if (n == 3) return false;
-        write(in, o[0], read(in, o[1], w, fp));
+        if (fp && o[0].type == ZYDIS_OPERAND_TYPE_REGISTER && o[1].type == ZYDIS_OPERAND_TYPE_REGISTER) {
+            write(in, o[0], mkIntrin(w == 4 ? "_mm_move_ss" : "_mm_move_sd", {read(in, o[0], 16), read(in, o[1], 16)}, 16));
+            return true;
+        }
+        E v = read(in, o[1], w, fp);
+        if (fp && (v->k == EK::Load || v->k == EK::Var)) { v = std::make_shared<Expr>(*v); v->plain = true; }
+        write(in, o[0], v);
         return true;
     };
     auto compare = [&](int w) {

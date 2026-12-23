@@ -11,7 +11,7 @@ namespace velocity_dism::gui {
 
 class GraphView {
 public:
-    enum class Action { None, Select, Jump, Xrefs, Rename, Number, Comment };
+    enum class Action { None, Select, Jump, Xrefs, Rename, Number, Comment, String };
     struct Event {
         Action      action = Action::None;
         VA          va = 0;

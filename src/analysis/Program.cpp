@@ -216,6 +216,7 @@ u8 Program::accessAt(VA va) const {
 }
 
 int Program::dataWidth(VA va) const {
+    if (madeStringAt(va)) return 0;
     if (debug_ && image_->vaInImage(va))
         if (const auto* g = debug_->globalAt(static_cast<u32>(image_->vaToRVA(va)))) {
             using Kind = DebugInfo::Kind;
@@ -244,7 +245,59 @@ bool Program::isCodeByte(VA va) const {
 
 static bool isTextByte(u8 c) { return (c >= 0x20 && c < 0x7F) || c == '\n' || c == '\r' || c == '\t'; }
 
+std::optional<Program::MadeString> Program::textFrom(RVA rva) const {
+    const Section* sec = image_->sectionForVA(image_->rvaToVA(rva));
+    const RVA end = std::min<RVA>(image_->imageSize(), sec ? sec->rva + (sec->virtualSize ? std::min(sec->virtualSize, sec->rawSize) : sec->rawSize) : 0);
+    const u8* mem = image_->imageData();
+    const auto data = [&](RVA r) { return r < end && !isCodeByte(image_->rvaToVA(r)); };
+    constexpr u32 kLongest = 1u << 20;
+    u32 n = 0, m = 0;
+    while (n < kLongest && data(rva + n) && isTextByte(mem[rva + n])) ++n;
+    while (m < kLongest && data(rva + 2 * m) && data(rva + 2 * m + 1) && isTextByte(mem[rva + 2 * m]) && !mem[rva + 2 * m + 1]) ++m;
+    if (m >= 2 && m > n) return MadeString{2 * m + (data(rva + 2 * m) && data(rva + 2 * m + 1) && !mem[rva + 2 * m] && !mem[rva + 2 * m + 1] ? 2u : 0u), true};
+    if (!n) return std::nullopt;
+    return MadeString{n + (data(rva + n) && !mem[rva + n] ? 1u : 0u), false};
+}
+
+StringLit Program::textOf(RVA rva, const MadeString& s) const {
+    const u8* p = image_->imageData() + rva;
+    const size_t step = s.wide ? 2 : 1;
+    StringLit out{{}, s.wide, s.bytes};
+    for (size_t i = 0; i + step <= s.bytes && p[i]; i += step) out.text += static_cast<char>(p[i]);
+    return out;
+}
+
+std::string Program::makeString(VA va) {
+    if (!image_->vaInImage(va) || isCodeByte(va)) return "There is no data at this address";
+    const RVA rva = image_->vaToRVA(va);
+    const auto s = textFrom(rva);
+    if (!s) return "There is no text here";
+    if (madeStringAt(va)) dropString(va);
+    for (auto it = strings_.lower_bound(rva); it != strings_.end() && it->first < rva + s->bytes;) it = strings_.erase(it);
+    strings_[rva] = *s;
+    return {};
+}
+
+bool Program::dropString(VA va) {
+    const auto* s = madeStringAt(va);
+    return s && strings_.erase(s->first);
+}
+
+void Program::setMadeStrings(const std::map<RVA, MadeString>& all) {
+    for (const auto& [rva, s] : all)
+        if (rva < image_->imageSize()) makeString(image_->rvaToVA(rva));
+}
+
+const std::pair<const RVA, Program::MadeString>* Program::madeStringAt(VA va) const {
+    if (strings_.empty() || !image_->vaInImage(va)) return nullptr;
+    const RVA rva = image_->vaToRVA(va);
+    auto it = strings_.upper_bound(rva);
+    if (it == strings_.begin() || rva - (--it)->first >= it->second.bytes) return nullptr;
+    return &*it;
+}
+
 std::optional<StringLit> Program::stringAt(VA va, size_t minLen) const {
+    if (const auto* s = madeStringAt(va); s && s->first == image_->vaToRVA(va)) return textOf(s->first, s->second);
     const Section* sec = image_->sectionForVA(va);
     const u8* p = image_->ptrFromVA(va);
     if (!sec || !p || isCodeByte(va)) return std::nullopt;
@@ -265,6 +318,15 @@ std::optional<StringLit> Program::stringAt(VA va, size_t minLen) const {
     return std::nullopt;
 }
 
+std::string Program::quotedAt(VA va) const {
+    constexpr size_t kMost = 120;
+    const u8 access = accessAt(va);
+    auto s = access && !(access & kAccAddr) && !madeStringAt(va) ? std::nullopt : stringAt(va);
+    if (!s) return {};
+    if (s->text.size() > kMost) s->text = s->text.substr(0, kMost) + "...";
+    return (s->wide ? "L\"" : "\"") + escapeC(s->text) + "\"";
+}
+
 std::string Program::refName(VA va, int loadWidth, bool full) const {
     if (image_->isExtern(va) && !image_->symbolForVA(va))
         if (u32 behind = 0; image_->importAt(va, &behind) && behind) {
@@ -276,6 +338,14 @@ std::string Program::refName(VA va, int loadWidth, bool full) const {
         return full ? fullName(va) : nameForVA(va);
     if (image_->vaInImage(va))
         if (const RttiField* f = rttiAt((u32)image_->vaToRVA(va)); f && f->start && f->size == 4) return hexName("stru", va);
+    if (const auto* s = madeStringAt(va)) {
+        const VA start = image_->rvaToVA(s->first);
+        const u32 behind = static_cast<u32>(va - start);
+        if (!behind) return hexName("str", va);
+        char b[24];
+        std::snprintf(b, sizeof(b), full ? behind > 9 ? "+%Xh" : "+%X" : " + %u", behind);
+        return refName(start, 0, full) + b;
+    }
     if (!loadWidth) {
         u8 a = accessAt(va);
         if ((a == 0 || (a & kAccAddr)) && stringAt(va)) return hexName("str", va);

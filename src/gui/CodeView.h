@@ -11,7 +11,7 @@ namespace velocity_dism::gui {
 class CodeView {
 public:
     enum class Syntax { C, Asm, Hex };
-    enum class Action { None, Jump, Xrefs, Number, Rename, Comment };
+    enum class Action { None, Jump, Xrefs, Number, Rename, Comment, String };
 
     struct Event {
         Action      action = Action::None;

@@ -403,6 +403,10 @@ ExprPtr simplify(const ExprPtr& in) {
             if (e->uop == UOp::Neg && e->a[0]->k == EK::Bin && e->a[0]->op == Op::Sub)
                 return mkBin(Op::Sub, e->a[0]->a[1], e->a[0]->a[0], e->w);
             return e;
+        case EK::Intrin: {
+            const int low = e->name == "_mm_move_ss" ? 4 : e->name == "_mm_move_sd" ? 8 : 0;
+            return low && isC(e->a[0]) && !e->a[0]->imm ? mkIntrin(low == 4 ? "_mm_set_ss" : "_mm_set_sd", {resize(e->a[1], low, true)}, 16) : e;
+        }
         case EK::Insert: {
             const ExprPtr &base = e->a[0], &v = e->a[1];
             if (e->imm == 0 && v->w >= e->w) return simpCast(mkCast(v, e->w, false));
@@ -441,7 +445,7 @@ ExprPtr resize(const ExprPtr& e, int w, bool fp) {
     }
     if (e->k == EK::Var && w <= e->w) {
         auto r = std::make_shared<Expr>(*e);
-        r->w = (u8)w; r->fp = fp; r->soft = false;
+        r->w = (u8)w; r->fp = fp; r->soft = false; r->plain &= fp;
         return r;
     }
     if (e->k == EK::Load && w <= e->w) return mkLoad(e->a[0], w, fp);
@@ -452,6 +456,7 @@ ExprPtr resize(const ExprPtr& e, int w, bool fp) {
         if (e->name == "_mm_cvtps_pd" && w == 8)    return mkCast(resize(e->a[0], 4, true), 8, true, true);
         if (e->name == "_mm_cvtpd_ps" && w == 4)    return mkCast(resize(e->a[0], 8, true), 4, true, true);
     }
+    if (e->k == EK::Intrin && ((e->name == "_mm_move_ss" && w <= 4) || (e->name == "_mm_move_sd" && w <= 8))) return resize(e->a[1], w, fp);
     if (e->k == EK::Intrin && (e->name == "_mm_set_ss" || e->name == "_mm_set_sd") && w <= e->a[0]->w) return resize(e->a[0], w, fp);
     if (e->w == 16 && w <= 8 && (w >= 4 || !fp)) {
         if (e->k == EK::Cast && !e->fp && !e->a[0]->fp && e->a[0]->w >= w && !fp) return resize(e->a[0], w, false);

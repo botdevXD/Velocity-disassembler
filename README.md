@@ -32,6 +32,8 @@ You get two programs:
 
 - Rename functions, globals, variables and parameters
 - Comments in the pseudocode, the linear view and the graph. A comment at an address shows in all three, and lines without one, like `else` or the declaration of a variable, can have a comment too
+- Texts that are copied in pieces show up as `strcpy`, and the runtime's own `memset`, `memmove`, `strcmp` and so on are recognized
+- Turn data into a string with A, for text that the program reads in pieces like numbers
 - Double click a name to go to it, with back and forward. A reference takes you to its instruction and to the matching line of the pseudocode
 - Go to any address, RVA or name
 - Rebase the program: addresses and generated names follow
@@ -116,6 +118,7 @@ To add a PDB, drop it on the window or use **File > Load PDB file...**. It stays
 | F5, Tab | Pseudocode and back |
 | N | Rename |
 | ; or / | Comment |
+| A | Turn the data into a string, and back |
 | X | References to the name under the cursor |
 | Ctrl+X | References to the function |
 | H | Constant in hex / decimal |
@@ -151,6 +154,7 @@ velocity_dism_cli.exe program.exe --decompile 0x140001000
 | `--rebase 0xBASE` | Move the image first |
 | `--rename 0xVA NAME` | Name an address |
 | `--comment 0xVA TEXT` | Write a comment at an address |
+| `--string 0xVA` | Turn the data at an address into a string |
 | `--save-db FILE` | Save a database |
 | `--export-c FILE` | Pseudocode of all functions |
 | `--export-asm FILE` | Disassembly of the whole program |

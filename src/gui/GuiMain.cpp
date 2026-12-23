@@ -73,6 +73,7 @@ static void frame() {
     drawTitleBar();
     drawStatusBar();
     drawPanels();
+    if (const auto va = std::exchange(g.toString, std::nullopt)) toggleString(*va);
     drawPlugins();
     syncViews();
     drawDialogs();

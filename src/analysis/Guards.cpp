@@ -21,7 +21,7 @@ struct Reader {
 
     explicit Reader(const Image& i) : img(i), mem(i.imageData()), size((u32)i.imageSize()) {}
 
-    bool fits(u64 at, u64 n) const { return at + n <= size; }
+    bool fits(u64 at, u64 n) const { return at <= size && n <= size - at; }
     u32  word(u32 at) const { u32 v = 0; if (fits(at, 4)) std::memcpy(&v, mem + at, 4); return v; }
     u8   byte(u32 at) const { return fits(at, 1) ? mem[at] : 0; }
     bool code(u32 at) const { return at && at < size && img.isExecutableVA(img.rvaToVA(at)); }

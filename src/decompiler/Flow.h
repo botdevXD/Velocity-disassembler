@@ -63,6 +63,7 @@ struct Slot {
     int  w   = 0;
     bool taken = false;
     bool local = false;
+    bool text = false;
     int  loc = -1;
 };
 
@@ -198,6 +199,14 @@ private:
     bool canMove(const ir::Stmt* d, const ir::Stmt* s, const ir::ExprPtr& e);
     void inlineSingle();
     void replaceVar(ir::Stmt* s, int v, const ir::ExprPtr& by);
+    struct Piece { int idx = 0; i64 off = 0; int w = 0; u8 b[16] = {}; VA from = 0; };
+    struct Pieces { int kind = 0; ir::ExprPtr base; std::vector<Piece> all; };
+    bool bytesOf(const ir::ExprPtr& e, int w, u8* out, VA& from, int blk, int depth = 0) const;
+    std::optional<u64> valueOnPath(int v, int w, int blk) const;
+    bool constantAt(const ir::ExprPtr& addr) const;
+    void joinCopies();
+    void joinPieces(int b, Pieces& g);
+    std::map<i64, int> spots_;
     bool isUndef(int v) const { return undef_[v].lo == 0; }
     void leaveSsa();
     void dropUnused();

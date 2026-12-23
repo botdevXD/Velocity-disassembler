@@ -90,7 +90,15 @@ public:
     bool isCodeByte(VA va) const;
     const std::vector<u64>& codeMap() const { return codeMap_; }
 
+    struct MadeString { u32 bytes = 0; bool wide = false; };
+    std::string makeString(VA va);
+    bool        dropString(VA va);
+    const std::map<RVA, MadeString>& madeStrings() const { return strings_; }
+    void        setMadeStrings(const std::map<RVA, MadeString>& all);
+    const std::pair<const RVA, MadeString>* madeStringAt(VA va) const;
+
     std::optional<StringLit> stringAt(VA va, size_t minLen = 4) const;
+    std::string quotedAt(VA va) const;
 
     std::string refName(VA va, int loadWidth = 0, bool full = false) const;
     int         dataWidth(VA va) const;
@@ -118,6 +126,9 @@ private:
     std::map<RVA, std::string>                  names_;
     std::unordered_map<std::string, RVA>        byName_;
     std::map<RVA, std::string>                  comments_;
+    std::map<RVA, MadeString>                   strings_;
+    std::optional<MadeString> textFrom(RVA rva) const;
+    StringLit textOf(RVA rva, const MadeString& s) const;
     RawVector<XrefRec>                          xrefs_;
     RawVector<DataItem>                         data_;
     Rtti                                        rtti_;

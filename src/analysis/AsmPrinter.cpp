@@ -110,11 +110,8 @@ std::string AsmPrinter::comment(const disasm::Instruction& insn) const {
     if (!dis_.reDecode(insn, d, ops)) return {};
     std::string out;
     forEachDataRef(*prog_.image(), insn.address, d, ops, [&](VA va, u8 access) {
-        if (!(access & kAccAddr) || !out.empty() || prog_.function(va)) return;
-        if (auto s = prog_.stringAt(va)) {
-            if (s->text.size() > 120) s->text = s->text.substr(0, 120) + "...";
-            out = (s->wide ? "L\"" : "\"") + escapeC(s->text) + "\"";
-        }
+        if ((!(access & kAccAddr) && !prog_.madeStringAt(va)) || !out.empty() || prog_.function(va)) return;
+        out = prog_.quotedAt(va);
     });
     return out;
 }

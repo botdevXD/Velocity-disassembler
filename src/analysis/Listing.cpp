@@ -66,6 +66,7 @@ Listing::Listing(const Program& prog, ThreadPool* pool) : prog_(prog), asm_(prog
     blocks_.reserve(n);
     for (const Part& p : parts) blocks_.insert(blocks_.end(), p.begin(), p.end());
     addItems(pool);
+    findPointed(pool);
     for (Block& b : blocks_) {
         b.row = rows_;
         rows_ += b.kind == BlockKind::Section ? kSectionRows : b.kind == BlockKind::Data ? b.count
@@ -141,8 +142,43 @@ void Listing::addItems(ThreadPool* pool) {
     spread(pool, runs.size(), 1, [&](size_t i) { std::copy_n(runs[i].from, runs[i].n, items_.begin() + runs[i].to); });
 }
 
+void Listing::findPointed(ThreadPool* pool) {
+    const Image& img = *prog_.image();
+    const int ptr = img.is64() ? 8 : 4;
+    const u32 kind = (u32)(ptr == 8 ? Item::Q : Item::D);
+    constexpr size_t kStep = 1u << 17;
+    const auto target = [&](u64 rva, std::vector<u32>& out) {
+        u64 v = 0;
+        if (rva + ptr > img.imageSize()) return;
+        std::memcpy(&v, img.imageData() + rva, (size_t)ptr);
+        if (const auto to = v ? img.absToVA(rva, v, ptr) : std::nullopt; to && !prog_.isCodeByte(*to)) out.push_back((u32)img.vaToRVA(*to));
+    };
+    std::vector<std::vector<u32>> found((items_.size() + kStep - 1) / kStep);
+    if (!found.empty())
+        for (const auto& [rva, s] : prog_.madeStrings())
+            for (u64 p = (rva - std::min<u64>(rva, ptr - 1) + ptr - 1) / ptr * ptr; p < rva + s.bytes; p += ptr) target(p, found[0]);
+    spread(pool, found.size(), 1, [&](size_t n) {
+        for (size_t i = n * kStep; i < std::min(items_.size(), (n + 1) * kStep); ++i) {
+            if (items_[i] >> 29 == kind) target(items_[i] & kRvaMask, found[n]);
+        }
+        std::sort(found[n].begin(), found[n].end());
+        found[n].erase(std::unique(found[n].begin(), found[n].end()), found[n].end());
+    });
+    for (size_t by = 1; by < found.size(); by *= 2)
+        spread(pool, (found.size() + 2 * by - 1) / (2 * by), 1, [&](size_t n) {
+            const size_t a = n * 2 * by, b = a + by;
+            if (b >= found.size() || found[b].empty()) return;
+            std::vector<u32> both(found[a].size() + found[b].size());
+            both.erase(std::set_union(found[a].begin(), found[a].end(), found[b].begin(), found[b].end(), both.begin()), both.end());
+            found[a] = std::move(both);
+            found[b] = {};
+        });
+    if (!found.empty()) pointed_ = std::move(found[0]);
+    pointed_.shrink_to_fit();
+}
+
 size_t Listing::memoryBytes() const {
-    return (unwind_.capacity() + parents_.capacity() + handlers_.capacity()) * sizeof(u32) + blocks_.capacity() * sizeof(Block) + items_.capacity() * sizeof(u32) +
+    return (pointed_.capacity() + unwind_.capacity() + parents_.capacity() + handlers_.capacity()) * sizeof(u32) + blocks_.capacity() * sizeof(Block) + items_.capacity() * sizeof(u32) +
            fns_.capacity() * sizeof(void*);
 }
 
@@ -283,6 +319,8 @@ RVA Listing::addData(RVA from, RVA to, RVA stop, const Section& sec, std::vector
     std::vector<const Image::RvaTable*> tables;
     for (const auto& t : img.rvaTables()) if (t.rva < to && t.end() > from) tables.push_back(&t);
     size_t met = 0;
+    const auto& made = prog_.madeStrings();
+    auto own = made.lower_bound(from);
     RVA p = from;
     while (p < stop) {
         if (meet) {
@@ -294,14 +332,22 @@ RVA Listing::addData(RVA from, RVA to, RVA stop, const Section& sec, std::vector
         while (pa != parents_.end() && *pa < p) ++pa;
         while (ha != handlers_.end() && *ha < p) ++ha;
         while (rf != fields.end() && rf->rva < p) ++rf;
+        while (own != made.end() && own->first < p) ++own;
+        if (own != made.end() && own->first == p && p + own->second.bytes <= to) {
+            put(p, own->second.wide ? Item::WStr : Item::Str);
+            p += own->second.bytes;
+            continue;
+        }
+        const RVA most = own != made.end() ? std::min<RVA>(to, own->first) : to;
         if (rf != fields.end() && rf->rva == p) {
             const size_t n = rf->size ? rf->size : strAt(p, 1);
-            if (n && p + n <= to) { put(p, !rf->size ? Item::Str : n == 8 ? Item::Q : Item::D); p += n; continue; }
+            if (n && p + n <= most) { put(p, !rf->size ? Item::Str : n == 8 ? Item::Q : Item::D); p += n; continue; }
         }
         RVA fixed = to;
         if (const auto n = rf != fields.end() && rf->rva == p ? rf + 1 : rf; n != fields.end()) fixed = std::min<RVA>(fixed, n->rva);
         if (pa != parents_.end()) fixed = std::min<RVA>(fixed, *pa);
         if (ha != handlers_.end()) fixed = std::min<RVA>(fixed, *ha);
+        fixed = std::min<RVA>(fixed, most);
         const Image::RvaTable* table = nullptr;
         for (const auto* t : tables) {
             if (p >= t->rva && p < t->end()) table = t;
@@ -309,19 +355,19 @@ RVA Listing::addData(RVA from, RVA to, RVA stop, const Section& sec, std::vector
         }
         if (table) {
             const u32 in = (u32)(p - table->rva) % table->stride;
-            const bool rva = in == 0 && p + 4 <= to;
+            const bool rva = in == 0 && p + 4 <= most;
             put(p, rva ? Item::D : Item::B);
             p += rva ? 4 : 1;
             continue;
         }
-        if (ha != handlers_.end() && *ha == p && p + 4 <= to) { put(p, Item::D); p += 4; continue; }
+        if (ha != handlers_.end() && *ha == p && p + 4 <= most) { put(p, Item::D); p += 4; continue; }
         const bool info = uw != unwind_.end() && *uw == p;
         u8 acc = 0;
         auto nx = ref;
         if (nx != refs.end() && nx->rva == p) { acc = nx->access; ++nx; }
         RVA edge = nx != refs.end() ? std::min<RVA>(nx->rva, fixed) : fixed;
         if (auto n = uw + (info ? 1 : 0); n != unwind_.end()) edge = std::min<RVA>(edge, *n);
-        if (isRuntimeFunction((u32)p) && p + 12 <= to) {
+        if (isRuntimeFunction((u32)p) && p + 12 <= most) {
             u32 e[2];
             std::memcpy(e, mem + p, 8);
             if (e[0] && e[0] < e[1] && e[1] <= img.imageSize()) { put(p, Item::X); p += 12; continue; }
@@ -364,6 +410,46 @@ RVA Listing::addData(RVA from, RVA to, RVA stop, const Section& sec, std::vector
         else                                  { put(p, Item::B); p += 1; }
     }
     return p;
+}
+
+std::optional<Listing::Moved> Listing::remake(RVA from, RVA to) {
+    auto b = std::upper_bound(blocks_.begin(), blocks_.end(), (u32)from, [](u32 v, const Block& x) { return v < x.rva; });
+    while (b != blocks_.begin() && (--b)->kind != BlockKind::Data) if (b->kind == BlockKind::Section) return std::nullopt;
+    if (b == blocks_.end() || b->kind != BlockKind::Data || from >= b->end || !b->count) return std::nullopt;
+    const auto items = items_.begin() + b->index, last = items + b->count;
+    const auto after = [](u32 v, u32 x) { return v < (x & kRvaMask); };
+    constexpr u32 kBack = 64;
+    const u32 start = (u32)from - std::min<u32>((u32)from - b->rva, kBack);
+    const auto first = std::prev(std::max(items + 1, std::upper_bound(items, last, start, after)));
+    const auto behind = std::lower_bound(items, last, (u32)to, [](u32 x, u32 v) { return (x & kRvaMask) < v; });
+    const Section* sec = prog_.image()->sectionForVA(prog_.image()->rvaToVA(b->rva));
+    if (!sec) return std::nullopt;
+    std::vector<u32> fresh, meet;
+    auto end = last;
+    for (size_t room = 4096;; room *= 16) {
+        const size_t n = std::min<size_t>(room, (size_t)(last - behind));
+        meet.assign(behind, behind + (ptrdiff_t)n);
+        fresh.clear();
+        const bool all = n == (size_t)(last - behind);
+        const RVA stop = all ? b->end : meet.back() & kRvaMask;
+        const RVA p = addData(*first & kRvaMask, b->end, stop, *sec, fresh, &meet);
+        const auto at = std::lower_bound(meet.begin(), meet.end(), (u32)p, [](u32 x, u32 v) { return (x & kRvaMask) < v; });
+        if (at != meet.end() && (*at & kRvaMask) == p) { end = behind + (at - meet.begin()); break; }
+        if (all) break;
+    }
+    Moved m{b->row + (first - items), end - first, (i64)fresh.size()};
+    const size_t at = (size_t)(first - items_.begin());
+    if (m.after > m.before) items_.insert(end, (size_t)(m.after - m.before), 0u);
+    else items_.erase(first + (ptrdiff_t)m.after, end);
+    std::copy(fresh.begin(), fresh.end(), items_.begin() + (ptrdiff_t)at);
+    const i64 by = m.after - m.before;
+    b->count = (u32)((i64)b->count + by);
+    for (++b; b != blocks_.end(); ++b) {
+        b->row += by;
+        if (b->kind == BlockKind::Data) b->index = (u32)((i64)b->index + by);
+    }
+    rows_ += by;
+    return m;
 }
 
 size_t Listing::itemSize(const Block& b, size_t i) const {
@@ -563,7 +649,8 @@ std::string Listing::dataRow(const Block& b, i64 r) const {
     VA  va  = img.rvaToVA(rva);
 
     std::string s;
-    if (prog_.hasName(va) || prog_.accessAt(va) || img.symbolForVA(va)) s = prog_.refName(va, 0, true);
+    const Item item = static_cast<Item>(items_[b.index + r] >> 29);
+    if (item == Item::Str || item == Item::WStr || prog_.hasName(va) || prog_.accessAt(va) || img.symbolForVA(va) || std::binary_search(pointed_.begin(), pointed_.end(), rva)) s = prog_.refName(va, 0, true);
     else if (std::binary_search(unwind_.begin(), unwind_.end(), rva)) s = "stru_" + hexDigits(va);
     else if (const RttiField* f = prog_.rttiAt(rva); f && f->start && f->size == 4) s = "stru_" + hexDigits(va);
     const std::string pad(s.size() < 24 ? 24 - s.size() : 0, ' ');
@@ -585,10 +672,12 @@ std::string Listing::dataText(const Block& b, i64 r) const {
 
     switch (kind) {
         case Item::Str: case Item::WStr: {
-            auto lit = prog_.stringAt(va, 1);
+            auto lit = prog_.stringAt(va, kind == Item::WStr ? 2 : 1);
             std::string t = lit ? lit->text : std::string();
+            const auto* own = prog_.madeStringAt(va);
+            const bool open = own && own->second.bytes <= t.size() * (own->second.wide ? 2 : 1);
             if (t.size() > 512) t = t.substr(0, 512) + "...";
-            return s + (kind == Item::WStr ? "text \"UTF-16LE\", \"" : "db \"") + escapeC(t) + "\",0";
+            return s + (kind == Item::WStr ? "text \"UTF-16LE\", \"" : "db \"") + escapeC(t) + (open ? "\"" : "\",0");
         }
         case Item::Fill:
             if (uninit) return s + "db " + hexImm(size) + " dup(?)";
@@ -616,7 +705,10 @@ std::string Listing::dataText(const Block& b, i64 r) const {
     if (v && size == 4 && v < img.imageSize() && isCodeRva(rva)) return s + "dd rva " + name(img.rvaToVA(v));
     if (const RttiField* f = v && size == 4 ? prog_.rttiAt(rva) : nullptr; f && f->ref && v < img.imageSize()) return s + "dd rva " + ref(img.rvaToVA(v));
     if (v && size == (img.is64() ? 8u : 4u))
-        if (auto to = img.absToVA(rva, v, (int)size)) return s + dir + "offset " + ref(*to);
+        if (auto to = img.absToVA(rva, v, (int)size)) {
+            const std::string text = prog_.quotedAt(*to);
+            return s + dir + "offset " + ref(*to) + (text.empty() ? "" : "    ; " + text);
+        }
     s += dir + hexImm(v);
     if (size == 1 && v >= 0x20 && v < 0x7F) { s += "    ; '"; s += (char)v; s += "'"; }
     return s;

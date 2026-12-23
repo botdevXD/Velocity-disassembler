@@ -91,6 +91,18 @@ int main(int argc, char** argv) {
     test<double>("t_conv", D(t_conv), 0, CALL(double, int a = any(); u32 b = rnd(); return F(double, int, u32, float)(a, b, any() / 8.f);));
     test<int>("t_round", D(t_round), 0, CALL(int, return F(int, double)(pick(1000000) / 64.0 - 7000);));
     test<int>("t_fcmp", D(t_fcmp), 0, CALL(int, double a = pick(5); double b = pick(9) ? pick(5) : NAN; return F(int, double, double)(a, b);));
+    test<int>("t_text", D(t_text), 0, CALL(int, return F(int, u8*, int)(m + pick(3), pick(9));));
+    test<int>("t_near", D(t_near), 0, CALL(int, int a = pick(30); int b = pick(30); return F(int, u8*, u8*, int)(m + a, m + b, any());));
+    test<int>("t_again", D(t_again), 0, CALL(int, return F(int, u8*, int)(m, any());));
+    test<int>("t_buffer", D(t_buffer), 0, CALL(int, int a = any(); return F(int, int, int)(a, any());));
+    test<int>("t_zeros", D(t_zeros), 0, CALL(int, int a = any(); return F(int, int, int)(a, any());));
+    test<int>("t_place", D(t_place), 0, CALL(int, int a = any(); return F(int, int, int)(a, any());));
+    test<int>("t_copies", D(t_copies), 0, CALL(int, return F(int, u8*, u8*, int)(m, m + 300, any());));
+    test<int>("t_carry", D(t_carry), 0, CALL(int, return F(int, u8*, u8*, int)(m, m + 256, any());));
+    test<double>("t_heavy", D(t_heavy), 3, CALL(double, for (int i = 0; i < 40; ++i) { float f = (pick(2000) - 1000) / 8.f; memcpy(m + 512 + i * 4, &f, 4); } return F(double, u8*, u8*, int)(m, m + 512, any());));
+    test<int>("t_raw", D(t_raw), 0, CALL(int, float a = pick(9) ? any() / 64.f : 1.f; double b = any() / 32.0; return F(int, float, double, int)(a, b, any());));
+    test<int>("t_words", D(t_words), 0, CALL(int, return F(int, u8*, int)(m, any());));
+    test<int>("t_two", D(t_two), 4, CALL(int, u64 a; u64 b; memcpy(&a, m, 8); memcpy(&b, m + 8, 8); return F(int, u64, i64, u64, float, u8*)(a, pick(99), b, pick(64) / 16.f, m + 64);));
     test<int>("t_move", D(t_move), 4, CALL(int, F(void, u8*, float)(m, pick(100) / 32.f); return 0;));
     test<int>("t_body", D(t_body), 0, CALL(int, return F(int, u8*, int)(m, pick(60000) - 30000);));
     test<int>("t_chain", D(t_chain), 0, CALL(int, for (int i = 0; i < 6; ++i) { int k = pick(9); memcpy(m + i * kBody + 24, &k, 4); } return F(int, u8*, int)(m, pick(7));));

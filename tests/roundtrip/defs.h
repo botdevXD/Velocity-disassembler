@@ -2,6 +2,8 @@
 #include <intrin.h>
 #include <math.h>
 #include <string.h>
+#include <wchar.h>
+#define qmemcpy memcpy
 #pragma warning(disable : 4047 4024 4022 4133 4700 4701 4703 4090 4244 4018 4101 4312 4311 4305 4309 4245 4146 4102 4152 4028 4029 4113 4057 4100 4127 4189 4293 4307 4340 4142 4267 4456 4702 4706 4310 4210 4702 4740 4715 4716)
 typedef unsigned char _BYTE; typedef unsigned short _WORD; typedef unsigned int _DWORD; typedef unsigned __int64 _QWORD;
 typedef __m128i _OWORD;

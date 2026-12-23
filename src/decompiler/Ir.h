@@ -43,6 +43,7 @@ struct Expr {
     bool soft   = false;
     bool tied   = false;
     bool isAddr = false;
+    bool plain  = false;
     Op   op     = Op::Add;
     UOp  uop    = UOp::Neg;
     CC   cc     = CC::Z;

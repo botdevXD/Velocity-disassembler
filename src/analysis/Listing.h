@@ -34,6 +34,12 @@ public:
         u32  end = 0;
     };
     RowInfo info(i64 r) const;
+
+    struct Moved {
+        i64 row = 0, before = 0, after = 0;
+        i64 at(i64 r) const { return r < row ? r : r >= row + before ? r + after - before : std::min(r, row + std::max<i64>(after, 1) - 1); }
+    };
+    std::optional<Moved> remake(RVA from, RVA to);
     size_t      memoryBytes() const;
     void        write(std::ostream& out, ThreadPool& pool) const;
 
@@ -58,6 +64,7 @@ private:
     void addGap(RVA from, RVA to, u32 section, Part& out) const;
     RVA  addData(RVA from, RVA to, RVA stop, const Section& sec, std::vector<u32>& out, const std::vector<u32>* meet = nullptr) const;
     void addItems(ThreadPool* pool);
+    void findPointed(ThreadPool* pool);
     std::string sectionRow(const Section& s, i64 r) const;
     std::string codeRow(const Function& fn, i64 r) const;
     const Block* blockAt(i64 r) const;
@@ -85,6 +92,7 @@ private:
     std::vector<u32>             unwind_;
     std::vector<u32>             parents_;
     std::vector<u32>             handlers_;
+    std::vector<u32>             pointed_;
     u32                          rtFrom_ = 0, rtTo_ = 0;
     i64                          rows_ = 0;
 };

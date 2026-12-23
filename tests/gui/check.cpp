@@ -664,7 +664,7 @@ static void quotes(const std::string& path) {
             const Link* link = nullptr;
             for (const Link& l : line.links) if (isQuoted(line.s.substr(l.from, 2)) && l.from < 120) { link = &l; break; }
             const size_t bare = line.s.find('"');
-            if (bare != std::string::npos && line.s.compare(0, 2, "//") != 0) { ++lines; need(line.linkAt((int)bare) != nullptr, "one without its address: " + line.s); }
+            if (bare != std::string::npos && line.s.compare(0, 2, "//") != 0) { ++lines; need(line.linkAt((int)bare) != nullptr || line.s.find("cpy(") != std::string::npos, "one without its address: " + line.s); }
             if (!link) continue;
             ++here;
             g.focusPane = 0;
@@ -1030,6 +1030,7 @@ static void pluginChecks(const std::string& path) {
     need(rowOf(pluginRows(), "probe.dll")->running, "it stopped while it was clicked");
 
     jumpTo(g.sortedFns[g.sortedFns.size() / 2]->entry);
+    ImGui::ClearActiveID();
     draw(2);
     key(ImGuiKey_S, true, false, true);
     draw(40);
@@ -1220,6 +1221,211 @@ static void comments(const std::string& path) {
         setComment(data, "in data");
         need(g.listing->row(g.listing->rowForVA(data)).find("; in data") != std::string::npos || g.listing->row(g.listing->rowForVA(data) + 1).find("; in data") != std::string::npos || g.listing->itemRow(data) < 0 || g.listing->row(g.listing->itemRow(data)).find("; in data") != std::string::npos, "a comment at data");
     }
+    clearAll();
+    draw(2);
+}
+
+static void numbers(const std::string& path) {
+    const auto need = [](bool ok, const std::string& what) { if (!ok) complain(("numbers: " + what + " [" + g.status + "]").c_str()); };
+    load(path);
+    if (g.askPdb != App::Pdb::None || !g.program) { draw(3); press(180); ready(); }
+    g_size = ImVec2(1424, 1012);
+    showMode(kLinear);
+    const VA was = g.image->imageBase();
+    size_t words = 0, places = 0;
+    for (const VA base : {was, VA(0), VA(0x1000), VA(0xFFFFFFFF00000000ull)}) {
+        if (g.image->imageBase() != base) rebase(base);
+        const u64 size = g.image->imageSize();
+        const auto in = [&](VA va, size_t n) { return g.image->vaInImage(va, n); };
+        need(in(base, 1) && in(base, (size_t)size) && in(base + size - 1, 1) && !in(base + size, 1) && !in(base + size - 1, 2) && !in(base, (size_t)size + 1) && !in(base - 1, 1) && !in(~VA(0), 1) && !in(~VA(0), 8) && !in(~VA(0) - 6, 16) && !in(base + 1, ~size_t(0)), "what is in the program");
+        for (const char* w : {"0x6974617265704F676E696C616E676953", "0xFFFFFFFFFFFFFFFF", "FFFFFFFFFFFFFFFF", "0xFFFFFFFFFFFFFFFE", "99999999999999999999999999", "0x8000000000000000", "sub_FFFFFFFFFFFFFFFF", "loc_6974617265704F676E696C616E676953", "qword_FFFFFFFFFFFFFFF8", "-1", "0xFFFFFFFF"})
+            for (const auto action : {CodeView::Action::Xrefs, CodeView::Action::Jump, CodeView::Action::Rename})
+                for (const bool pseudo : {false, true}) {
+                    const VA before = g.xrefVA;
+                    CodeView::Event ev;
+                    ev.action = action;
+                    ev.word = w;
+                    handleCodeEvent(ev, pseudo);
+                    draw();
+                    if (g.openRename) g.openRename = false;
+                    need(!wordToVA(w) && !parseTarget(w) && g.xrefVA == before, std::string(w) + " is taken for an address");
+                }
+        const i64 rows = g.listing->rowCount();
+        for (i64 i = 0; i < 6000; ++i) {
+            const Line line(listingRow((i64)((u64)i * 7919 * 13 % (u64)rows)));
+            for (int c = 0; c < (int)line.s.size();) {
+                int a = c, b = c;
+                const std::string w = line.wordAt(c, &a, &b);
+                c = std::max(b, c + 1);
+                if (w.empty()) continue;
+                ++words;
+                const auto va = wordToVA(w);
+                if (!va) continue;
+                ++places;
+                need(g.image->vaInImage(*va) || g.image->isExtern(*va), w + " leads out of the program");
+                if (i % 40 == 0) { showXrefs(*va); jumpTo(*va); draw(); }
+            }
+        }
+    }
+    rebase(was);
+    size_t texts = 0, offsets = 0;
+    for (i64 r = 0; r < g.listing->rowCount(); ++r) {
+        const auto info = g.listing->info(r);
+        if (info.insn || !info.item) continue;
+        const std::string row = g.listing->row(r);
+        const size_t at = row.find(" offset str_");
+        if (at == std::string::npos) continue;
+        ++offsets;
+        const VA to = std::strtoull(row.c_str() + at + 12, nullptr, 16);
+        const auto s = g.program->stringAt(to);
+        const std::string start = s ? std::string("    ; ") + (s->wide ? "L" : "") + "\"" + analysis::escapeC(s->text.substr(0, 60)) : "?";
+        texts += row.find(start) != std::string::npos;
+    }
+    need(texts == offsets, "only " + std::to_string(texts) + " of " + std::to_string(offsets) + " offsets of strings show their text");
+    std::printf("  %zu offsets of strings in data show their text\n", texts);
+    const auto count = [&](u64 v) {
+        analysis::Query q;
+        q.kind = analysis::Query::Kind::Value;
+        q.value = v;
+        analysis::Search::Progress p;
+        return analysis::Search(*g.program, *g.listing, *g.pool).all(q, 100000, p).size();
+    };
+    const size_t ones = count(~0ull);
+    rebase(0);
+    need(count(~0ull) == ones, "-1 is found " + std::to_string(count(~0ull)) + " times at 0 and " + std::to_string(ones) + " times before");
+    std::printf("  %zu words at 4 bases, %zu of them addresses\n", words, places);
+    clearAll();
+    draw(2);
+}
+
+static void madeStrings(const std::string& path) {
+    const auto need = [](bool ok, const std::string& what) { if (!ok) complain(("made strings: " + what + " [" + g.status + "]").c_str()); };
+    load(path);
+    if (g.askPdb != App::Pdb::None || !g.program) { draw(3); press(180); ready(); }
+    g_size = ImVec2(1424, 1012);
+    showMode(kLinear);
+    draw(2);
+    const auto rows = [](const analysis::Listing& l) { std::vector<std::string> v; for (i64 r = 0; r < l.rowCount(); ++r) v.push_back(l.row(r)); return v; };
+    const std::vector<std::string> before = rows(*g.listing);
+    size_t strings = 0, offsets = 0, labelled = 0;
+    for (i64 r = 0; r < (i64)before.size(); ++r) {
+        const auto info = g.listing->info(r);
+        if (!info.item) continue;
+        const std::string& s = before[(size_t)r];
+        const size_t from = analysis::Listing::textFrom(s);
+        if (s.find(" db \"") != std::string::npos || s.find(" text \"") != std::string::npos) { ++strings; need(s[from] != ' ', "a string without a label: " + s); }
+    }
+    for (const std::string& s : before) {
+        const size_t at = s.find(" offset ");
+        if (at == std::string::npos || s.empty() || s[0] == ';' || (s.find(" dq offset ") == std::string::npos && s.find(" dd offset ") == std::string::npos)) continue;
+        const std::string to = s.substr(at + 8, s.find("    ;", at) - at - 8);
+        const auto va = g.program->resolveName(to);
+        if (!va || g.program->isCodeByte(*va) || !g.image->vaInImage(*va)) continue;
+        const i64 r = g.listing->itemRow(*va);
+        if (r < 0 || g.listing->addressOf(r) != va) continue;
+        ++offsets;
+        const std::string& at2 = before[(size_t)r];
+        const bool there = at2.compare(analysis::Listing::textFrom(at2), to.size(), to) == 0;
+        labelled += there;
+        if (!there && offsets - labelled < 4) std::printf("  no label: %s | %s\n", s.c_str(), g.listing->row(r).c_str());
+    }
+    need(offsets == labelled, "only " + std::to_string(labelled) + " of " + std::to_string(offsets) + " things in tables have their label");
+
+    std::vector<VA> texts, others;
+    for (i64 r = 0; r < (i64)before.size(); ++r) {
+        const auto info = g.listing->info(r);
+        if (!info.item || !info.number) continue;
+        const VA va = g.image->rvaToVA(info.rva);
+        u32 n = 0;
+        while (n < info.size && g.image->imageData()[info.rva + n] >= 0x20 && g.image->imageData()[info.rva + n] < 0x7F) ++n;
+        (n >= 1 && info.size > 1 ? texts : others).push_back(va);
+    }
+    std::shuffle(texts.begin(), texts.end(), g_rng);
+    std::shuffle(others.begin(), others.end(), g_rng);
+    size_t made = 0, refused = 0, inside = 0;
+    std::vector<VA> now;
+    for (int i = 0; i < 40; ++i) {
+        VA va = i % 4 == 3 && !others.empty() ? others[(size_t)i % others.size()] : texts.empty() ? others[(size_t)i % others.size()] : texts[(size_t)i % texts.size()];
+        if (i % 5 == 4) va += (u64)roll(0, 6);
+        if (i % 9 == 8 && !now.empty()) { va = now[(size_t)roll(0, (int)now.size() - 1)] + 1; ++inside; }
+        if (!g.image->vaInImage(va) || g.program->isCodeByte(va)) continue;
+        const bool was = g.program->madeStringAt(va) != nullptr;
+        const size_t count = g.program->madeStrings().size();
+        toggleString(va);
+        const auto* s = g.program->madeStringAt(va);
+        if (was) need(!s && g.program->madeStrings().size() == count - 1, "a string does not go away");
+        else if (s) { ++made; now.push_back(va); need(g.image->rvaToVA(s->first) == va, "it starts somewhere else"); }
+        else ++refused;
+        const analysis::Listing whole(*g.program, g.pool.get());
+        need(rows(*g.listing) == rows(whole), "the listing is another one than after building it all, at " + g.program->where(va));
+        if (s && !was) {
+            const std::string row = g.listing->row(g.listing->itemRow(va)), text = analysis::escapeC(g.program->stringAt(va)->text);
+            need((row.find("str_") != std::string::npos || g.image->symbolForVA(va) || g.program->hasName(va) || row.find("stru_") != std::string::npos) && (row.find("db \"" + text.substr(0, 400)) != std::string::npos || row.find("text \"UTF-16LE\", \"" + text.substr(0, 400)) != std::string::npos), "the row is " + row);
+        }
+        draw();
+    }
+    need(made > 8, "only " + std::to_string(made) + " were made");
+    const auto all = g.program->madeStrings();
+    const std::vector<std::string> kept = rows(*g.listing);
+    const std::string db = g_dir + "\\strings.veldb";
+    std::string err;
+    need(g.dirty && saveDatabaseTo(db, err), "saving " + err);
+    const VA base = g.image->imageBase();
+    rebase(0);
+    draw(2);
+    rebase(base);
+    need(rows(*g.listing) == kept, "another listing after a rebase and back");
+    reanalyze();
+    ready();
+    need(rows(*g.listing) == kept, "another listing after analyzing again");
+    load(db);
+    need(rows(*g.listing) == kept && g.program->madeStrings().size() == all.size(), "another listing after opening the database");
+    for (const auto& [rva, s] : all) toggleString(g.image->rvaToVA(rva));
+    need(g.program->madeStrings().empty() && rows(*g.listing) == before, "undoing all of them does not give the old listing");
+
+    size_t used = 0;
+    for (const VA va : texts) {
+        const auto* fn = [&]() -> const analysis::Function* {
+            for (const auto& x : g.program->xrefsTo(va)) if (const auto* f = g.program->functionContaining(x.from); f && f->insns.size() < 1500) return f;
+            return nullptr;
+        }();
+        if (!fn || g.program->hasName(va) || g.image->symbolForVA(va)) continue;
+        const std::string plain = decomp::Decompiler(*g.program).decompile(*fn);
+        toggleString(va);
+        if (!g.program->madeStringAt(va)) continue;
+        const std::string code = decomp::Decompiler(*g.program).decompile(*fn), text = analysis::escapeC(g.program->stringAt(va)->text);
+        const std::string old = "xmmword_" + g.program->refName(va).substr(4);
+        need(code.find(old) == std::string::npos, "the pseudocode still has " + old);
+        used += code != plain && code.find("\"" + text + "\"") != std::string::npos;
+        toggleString(va);
+        need(decomp::Decompiler(*g.program).decompile(*fn) == plain, "the pseudocode is another one after undoing");
+        if (used >= 20) break;
+    }
+
+    if (!texts.empty()) {
+        for (const VA va : texts) {
+            if (g.listing->addressOf(g.listing->itemRow(va)) != va) continue;
+            jumpTo(va, true, true);
+            g.focusPane = 0;
+            draw(3);
+            const i64 row = g.disasmView.caretRow();
+            key(ImGuiKey_A);
+            draw(2);
+            if (!g.program->madeStringAt(va)) continue;
+            need(g.disasmView.caretRow() == g.listing->itemRow(va) && std::abs(g.disasmView.caretRow() - row) < 3, "the cursor moved away");
+            key(ImGuiKey_A, true);
+            draw();
+            need(g.program->madeStringAt(va) != nullptr, "Ctrl+A changes it");
+            jumpTo(va, true, true);
+            draw();
+            key(ImGuiKey_A);
+            draw(2);
+            need(!g.program->madeStringAt(va), "A does not undo it");
+            break;
+        }
+    }
+    need(rows(*g.listing) == before, "the listing is not as it was");
+    std::printf("  %zu strings and %zu things in tables with labels, %zu strings made, %zu refused, %zu undone from inside, %zu seen in pseudocode\n", strings, offsets, made, refused, inside, used);
     clearAll();
     draw(2);
 }
@@ -1521,7 +1727,7 @@ static void mcpDialog() {
 }
 
 static void monkey(int steps) {
-    static const ImGuiKey kPlain[] = {ImGuiKey_Escape, ImGuiKey_Enter, ImGuiKey_Space, ImGuiKey_Tab, ImGuiKey_F5, ImGuiKey_G, ImGuiKey_N, ImGuiKey_X, ImGuiKey_H, ImGuiKey_DownArrow,
+    static const ImGuiKey kPlain[] = {ImGuiKey_Escape, ImGuiKey_Enter, ImGuiKey_Space, ImGuiKey_Tab, ImGuiKey_F5, ImGuiKey_G, ImGuiKey_N, ImGuiKey_X, ImGuiKey_H, ImGuiKey_A, ImGuiKey_DownArrow,
                                       ImGuiKey_UpArrow, ImGuiKey_LeftArrow, ImGuiKey_RightArrow, ImGuiKey_PageDown, ImGuiKey_PageUp, ImGuiKey_Home, ImGuiKey_End, ImGuiKey_Backspace, ImGuiKey_Delete};
     static const ImGuiKey kCtrl[] = {ImGuiKey_A, ImGuiKey_C, ImGuiKey_S, ImGuiKey_G, ImGuiKey_F, ImGuiKey_X, ImGuiKey_O, ImGuiKey_W, ImGuiKey_Enter,
                                      ImGuiKey_T, ImGuiKey_I, ImGuiKey_B, ImGuiKey_D, ImGuiKey_U};
@@ -1629,6 +1835,8 @@ int main(int argc, char** argv) {
         return g_errors.empty() ? 0 : 1;
     };
     if (seed == -2) { g_doing = "following references"; for (int i = 0; i < 2; ++i) following(g_files[i]); return finish(); }
+    if (seed == -7) { g_doing = "made strings"; for (int i = 0; i < 2; ++i) madeStrings(g_files[i]); return finish(); }
+    if (seed == -6) { g_doing = "numbers"; for (int i = 0; i < 2; ++i) numbers(g_files[i]); return finish(); }
     if (seed == -5) { g_doing = "comments"; for (int i = 0; i < 2; ++i) comments(g_files[i]); return finish(); }
     if (seed == -4) { g_doing = "plugins"; for (int i = 0; i < 2; ++i) pluginChecks(g_files[i]); return finish(); }
     if (seed == -3) { g_doing = "strings and names"; for (int i = 0; i < 2; ++i) quotes(g_files[i]); return finish(); }
@@ -1643,6 +1851,10 @@ int main(int argc, char** argv) {
         for (int i = 0; i < 2; ++i) following(g_files[i]);
         g_doing = "strings and names";
         for (int i = 0; i < 2; ++i) quotes(g_files[i]);
+        g_doing = "made strings";
+        for (int i = 0; i < 2; ++i) madeStrings(g_files[i]);
+        g_doing = "numbers";
+        for (int i = 0; i < 2; ++i) numbers(g_files[i]);
         g_doing = "comments";
         for (int i = 0; i < 2; ++i) comments(g_files[i]);
         g_doing = "plugins";

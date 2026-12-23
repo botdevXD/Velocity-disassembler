@@ -1151,6 +1151,21 @@ static void renameEntry(const std::string& word) {
         if (ImGui::MenuItem("Rename...", "N")) askRename(*va, g.program->symbolName(*va));
 }
 
+static void stringEntry(VA va) {
+    if (!g.image->vaInImage(va) || g.program->isCodeByte(va)) return;
+    if (ImGui::MenuItem(g.program->madeStringAt(va) ? "Undo the string" : "Turn into a string", "A")) g.toString = va;
+}
+
+static void nameEntry(const std::string& word) {
+    renameEntry(word);
+    if (const auto va = wordToVA(word)) stringEntry(*va);
+}
+
+static void linearEntries() {
+    if (const auto va = cursor()) stringEntry(*va);
+    drawPluginEntries();
+}
+
 static void drawGraph() {
     const analysis::Function* fn = shownFunction();
     if (g.graphFor != (fn ? fn->entry : 0)) {
@@ -1159,7 +1174,7 @@ static void drawGraph() {
     }
     if (g.graphSpot) { g.graph.restore(*g.graphSpot); g.graphSpot.reset(); }
     if (g.graphReveal) { g.graph.reveal(g.graphReveal); g.graphReveal = 0; }
-    g.graph.setWordMenu(renameEntry);
+    g.graph.setWordMenu(nameEntry);
     g.graph.setMenu(drawPluginEntries);
     handleGraphEvent(g.graph.draw("graph", cursor().value_or(0)));
 }
@@ -1185,14 +1200,14 @@ static void drawPane(size_t pane) {
         else if (mode == kLinear) {
             FontScope f(fonts.mono, 13);
             g.disasmView.setWordMenu(renameEntry);
-            g.disasmView.setMenu(drawPluginEntries);
+            g.disasmView.setMenu(linearEntries);
             handleCodeEvent(g.disasmView.draw("linear"), false);
         } else if (g.pseudocode.empty()) note("Select a function to decompile.");
         else {
             FontScope f(fonts.mono, 13);
             g.pseudoView.setWordMenu([](const std::string& w) {
                 const auto* v = variableNamed(w);
-                if (!v) return renameEntry(w);
+                if (!v) return nameEntry(w);
                 if (ImGui::MenuItem("Rename...", "N")) askRename(*v);
                 const auto it = g.edits.find(g.image->vaToRVA(g.selectedFuncVA));
                 const bool plain = it != g.edits.end() && (it->second.tweaks.plain.count(v->key) || it->second.tweaks.plain.count(v->own));

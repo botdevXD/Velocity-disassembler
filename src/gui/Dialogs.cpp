@@ -435,7 +435,7 @@ static void drawAbout() {
     dim("Disassembler and decompiler for 32-bit and 64-bit Windows and Intel Mac programs, by CG & Claude.");
     static const char* const kKeys[][2] = {
         {"G", "Go to an address, RVA or name"}, {"Esc, Ctrl+Enter", "Back, forward"}, {"Space", "Graph / linear"},
-        {"Tab, F5", "Decompiler and back"},     {"N", "Rename, variables too"}, {"; or /", "Comment"},                     {"X", "References to a name"},
+        {"Tab, F5", "Decompiler and back"},     {"N", "Rename, variables too"}, {"; or /", "Comment"}, {"A", "Turn data into a string"},                     {"X", "References to a name"},
         {"H", "Constant in hex / decimal"},     {"Double click", "Jump to a name"},  {"Ctrl+C, Ctrl+A", "Copy, select all"},
         {"Ctrl+F", "Filter names or strings"},  {"Shift+F12, Shift+F4", "Strings, names"},            {"Ctrl+S", "Save the database"},
         {"Ctrl+wheel", "Zoom the graph"},       {"Alt+T, I, B", "Search text, values, bytes"}, {"Ctrl+T, I, B", "Find the next one"},

@@ -1,4 +1,5 @@
 #pragma once
+#include "analysis/Program.h"
 #include "core/ThreadPool.h"
 #include "core/Types.h"
 #include "image/Image.h"
@@ -32,6 +33,7 @@ struct Database {
     std::map<RVA, std::string>   names;
     std::map<RVA, FunctionEdits> functions;
     std::map<RVA, std::string>   comments;
+    std::map<RVA, Program::MadeString> strings;
     std::vector<Number>          numbers;
 };
 

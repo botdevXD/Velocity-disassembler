@@ -225,6 +225,7 @@ CodeView::Event CodeView::draw(const char* id) {
         if (names && ImGui::IsKeyPressed(ImGuiKey_Enter, false) && !mark_.empty()) { ev.action = Action::Jump; ev.word = mark_; }
         if (names && ImGui::IsKeyPressed(ImGuiKey_X, false) && !mark_.empty()) { ev.action = Action::Xrefs; ev.word = mark_; }
         if (names && ImGui::IsKeyPressed(ImGuiKey_N, false)) { ev.action = Action::Rename; ev.word = mark_; }
+        if (names && ImGui::IsKeyPressed(ImGuiKey_A, false)) { ev.action = Action::String; ev.word = mark_; ev.row = caret_.row; }
         if (names && commentTyped()) { ev.action = Action::Comment; ev.row = caret_.row; }
     }
 

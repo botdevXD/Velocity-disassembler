@@ -4,6 +4,7 @@
 #include "analysis/Abi.h"
 #include "analysis/Constants.h"
 #include "analysis/DataRefs.h"
+#include "analysis/Runtime.h"
 #include "core/Log.h"
 #include "disasm/Disassembler.h"
 #include "pe/PEFormat.h"
@@ -1957,6 +1958,7 @@ AnalyzerStats Analyzer::run() {
     findEmptyReturns(items);
     if (!img.is64()) countStackArgs();
 
+    prog_.image()->addSymbols(runtimeNames(prog_, pool_), false);
     std::atomic<size_t> instructions{0}, blocks{0};
     pool_.parallelWork(0, fns.size(), 1024, [&](size_t i, unsigned) {
         Function& fn = fns.at(i);

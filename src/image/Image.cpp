@@ -70,8 +70,8 @@ std::unique_ptr<Image> Image::fromBytes(std::span<const u8> raw, const std::stri
 
 bool Image::vaInImage(VA va, size_t n) const {
     if (va < imageBase_) return false;
-    RVA rva = va - imageBase_;
-    return rva + n <= mapped_.size();
+    const RVA rva = va - imageBase_;
+    return rva <= mapped_.size() && n <= mapped_.size() - rva;
 }
 
 const u8* Image::ptrFromRVA(RVA rva) const {

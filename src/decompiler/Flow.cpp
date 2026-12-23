@@ -1,9 +1,11 @@
 #include "decompiler/Flow.h"
 #include "analysis/Signature.h"
+#include "core/Names.h"
 #include "core/Demangle.h"
 #include "debug/CodeView.h"
 #include <algorithm>
 #include <cctype>
+#include <climits>
 #include <cmath>
 #include <cstring>
 #include <functional>
@@ -55,7 +57,7 @@ void Flow::run() {
         &Flow::buildSsa, &Flow::indexStmts, &Flow::webs, &Flow::findWideReturn, &Flow::propagate,
         &Flow::mergePhis, &Flow::trimArgs, &Flow::decideReturn, &Flow::demand, &Flow::propagate,
         &Flow::recoverDivision, &Flow::demand, &Flow::inlineSingle, &Flow::propagate, &Flow::demand,
-        &Flow::recoverDivision, &Flow::demand, &Flow::inlineSingle, &Flow::leaveSsa, &Flow::dropUnused,
+        &Flow::recoverDivision, &Flow::demand, &Flow::inlineSingle, &Flow::joinCopies, &Flow::leaveSsa, &Flow::dropUnused,
         &Flow::simplifyGraph, &Flow::dropUnused, &Flow::dropThrows, &Flow::simplifyGraph, &Flow::shape};
     for (const auto step : kSteps) { check(); (this->*step)(); }
 }
@@ -1679,7 +1681,7 @@ void Flow::toSlots() {
         if (!e) return e;
         if (e->k == EK::Load && e->a[0]->k == EK::StackAddr) {
             auto it = slots.find((i64)e->a[0]->imm);
-            if (it != slots.end() && it->second.local) return mkVar(it->second.loc, e->w, e->fp);
+            if (it != slots.end() && it->second.local) { ExprPtr v = mkVar(it->second.loc, e->w, e->fp); v->plain = e->plain; return v; }
             return e;
         }
         if (e->a.empty() && !e->tgt) return e;
@@ -2125,7 +2127,7 @@ ExprPtr Flow::prop(const ExprPtr& e, Stmt* at) {
         if (r->k == EK::Var && r->var != e->var && webSafe(x.st, at, r->var)) {
             auto n = std::make_shared<Expr>(*r);
             if (e->soft) { n->soft = true; n->fp |= e->fp; return n; }
-            if (e->w <= r->w) { n->w = e->w; n->fp = e->fp; return n; }
+            if (e->w <= r->w) { n->w = e->w; n->fp = e->fp; n->plain &= e->fp; return n; }
             return resize(n, e->w, e->fp);
         }
         return e;
@@ -3114,21 +3116,22 @@ void Flow::collectUses() {
     }
 }
 
-bool Flow::mayAlias(const ExprPtr& a, int wa, const ExprPtr& b, int wb) const {
-    auto split = [](const ExprPtr& e, ExprPtr& base, i64& off) {
-        base = nullptr;
-        off = 0;
-        if (e->k == EK::StackAddr) { off = (i64)e->imm; return 1; }
-        if (e->k == EK::Const) { off = (i64)e->imm; return 2; }
-        if (e->k == EK::Bin && e->op == Op::Add && e->a[1]->k == EK::Const) {
-            if (e->a[1]->isAddr) { base = e; return 4; }
-            base = e->a[0];
-            off = signedOf(e->a[1]->imm, e->w);
-            return 3;
-        }
-        base = e;
+static int split(const ExprPtr& e, ExprPtr& base, i64& off) {
+    base = nullptr;
+    off = 0;
+    if (e->k == EK::StackAddr) { off = (i64)e->imm; return 1; }
+    if (e->k == EK::Const) { off = (i64)e->imm; return 2; }
+    if (e->k == EK::Bin && e->op == Op::Add && e->a[1]->k == EK::Const) {
+        if (e->a[1]->isAddr) { base = e; return 4; }
+        base = e->a[0];
+        off = signedOf(e->a[1]->imm, e->w);
         return 3;
-    };
+    }
+    base = e;
+    return 3;
+}
+
+bool Flow::mayAlias(const ExprPtr& a, int wa, const ExprPtr& b, int wb) const {
     ExprPtr ba, bb;
     i64 oa, ob;
     int ka = split(a, ba, oa), kb = split(b, bb, ob);
@@ -3238,6 +3241,250 @@ void Flow::inlineSingle() {
             });
             us.clear();
         }
+}
+
+bool Flow::constantAt(const ExprPtr& addr) const {
+    if (addr->k != EK::Const || !addr->isAddr) return false;
+    const Section* s = prog.image()->sectionForVA(addr->imm);
+    return s && !s->writable;
+}
+
+std::optional<u64> Flow::valueOnPath(int v, int w, int blk) const {
+    for (int t = blk, hops = 0; idom[t] >= 0 && idom[t] != t && hops < 64; t = idom[t], ++hops) {
+        const int d = idom[t];
+        if (B[t].pred.size() != 1 || B[t].pred[0] != d || B[d].term != Block::T::Branch || B[d].st.empty() || B[d].succ[0] == B[d].succ[1]) continue;
+        const ExprPtr& e = B[d].st.back()->e;
+        if (!e || e->k != EK::Bin || (e->op != Op::Eq && e->op != Op::Ne) || (e->op == Op::Eq) != (B[d].succ[0] == t)) continue;
+        if (e->a[1]->k != EK::Const || e->a[1]->isAddr || e->a[0]->fp || e->a[0]->w < w) continue;
+        if (e->a[0]->k == EK::Var && e->a[0]->var == v) return e->a[1]->imm;
+        if (V[v].k == DK::Stmt && V[v].st->k == SK::Assign && !hasKind(e->a[0], EK::Load) && !hasKind(e->a[0], EK::Call) && equal(e->a[0], V[v].st->e)) return e->a[1]->imm;
+    }
+    return std::nullopt;
+}
+
+bool Flow::bytesOf(const ExprPtr& e, int w, u8* out, VA& from, int blk, int depth) const {
+    if (w > 16 || e->w < w || depth > 6) return false;
+    switch (e->k) {
+        case EK::Const:
+            if (e->isAddr || (w > 8 && e->imm)) return false;
+            for (int i = 0; i < w; ++i) out[i] = i < 8 ? (u8)(e->imm >> 8 * i) : 0;
+            return true;
+        case EK::Load: {
+            if (!constantAt(e->a[0]) || !prog.image()->readBytes(e->a[0]->imm, out, (size_t)w)) return false;
+            if (w == 4 && !x64) {
+                u32 v = 0;
+                std::memcpy(&v, out, 4);
+                if (v && prog.image()->absToVA(prog.image()->vaToRVA(e->a[0]->imm), v, 4)) return false;
+            }
+            from = e->a[0]->imm;
+            return true;
+        }
+        case EK::Var: {
+            const SsaVar& v = V[e->var];
+            if (e->soft) return false;
+            if (const auto known = w <= 8 ? valueOnPath(e->var, w, blk) : std::nullopt) {
+                std::memcpy(out, &*known, (size_t)w);
+                return true;
+            }
+            return v.k == DK::Stmt && v.st->k == SK::Assign && !v.st->dead && bytesOf(v.st->e, w, out, from, blk, depth + 1);
+        }
+        case EK::Cast: {
+            const ExprPtr& x = e->a[0];
+            if (e->fp || x->fp) return false;
+            if (x->w >= w) return bytesOf(x, w, out, from, blk, depth + 1);
+            if (!bytesOf(x, x->w, out, from, blk, depth + 1)) return false;
+            for (int i = x->w; i < w; ++i) out[i] = e->sgn && out[x->w - 1] & 0x80 ? 0xFF : 0;
+            return true;
+        }
+        default: return false;
+    }
+}
+
+void Flow::joinCopies() {
+    std::function<bool(const ExprPtr&, int)> given = [&](const ExprPtr& e, int depth) {
+        if (e->k == EK::Bin && e->op == Op::Add) return given(e->a[0], depth) && e->a[1]->k == EK::Const;
+        if (e->k != EK::Var || depth > 6) return false;
+        const SsaVar& v = V[e->var];
+        return v.k == DK::Entry || (v.k == DK::Stmt && v.st->k == SK::Assign && given(v.st->e, depth + 1));
+    };
+    const auto meets = [&](const ExprPtr& a, int wa, const ExprPtr& b, int wb) {
+        const auto own = [](const ExprPtr& e) { return e->k == EK::StackAddr && (i64)e->imm < 0; };
+        if ((own(a) && given(b, 0)) || (own(b) && given(a, 0))) return false;
+        return mayAlias(a, wa, b, wb);
+    };
+    const auto touches = [&](const Stmt& x, const ExprPtr& addr, int w) {
+        bool hit = x.k == SK::Store && meets(x.addr, x.w, addr, w);
+        const auto look = [&](const ExprPtr& e) {
+            if (e->k == EK::Load) hit |= !constantAt(e->a[0]) && meets(e->a[0], e->w, addr, w);
+            if (e->k == EK::Intrin && e->name == "__ldtbyte") hit = true;
+        };
+        walk(x.e, look);
+        walk(x.addr, look);
+        return hit;
+    };
+    for (const int b : rpo) {
+        std::vector<Pieces> open, done;
+        const auto& st = B[b].st;
+        const auto close = [&](Pieces& g) { if (g.all.size()) done.push_back(std::move(g)); g.all.clear(); };
+        for (int i = 0; i < (int)st.size(); ++i) {
+            const Stmt& s = *st[i];
+            if (s.dead) continue;
+            if (s.k == SK::Call || s.k == SK::Asm || (s.e && hasKind(s.e, EK::Call)) || (s.addr && hasKind(s.addr, EK::Call))) {
+                for (Pieces& g : open) close(g);
+                open.clear();
+                continue;
+            }
+            if (s.k != SK::Store) continue;
+            Piece p;
+            ExprPtr base;
+            const int kind = split(s.addr, base, p.off);
+            if (kind == 4 || (kind == 1 && !escaped(p.off)) || (kind == 2 && !s.addr->isAddr) || (base && hasKind(base, EK::Load))) continue;
+            if (!bytesOf(s.e, s.w, p.b, p.from, b)) continue;
+            p.idx = i;
+            p.w = s.w;
+            auto g = std::find_if(open.begin(), open.end(), [&](const Pieces& x) { return x.kind == kind && (!base || equal(x.base, base)); });
+            if (g != open.end()) {
+                bool ok = i - g->all[0].idx < 400;
+                size_t own = 1;
+                for (int k = g->all[0].idx + 1; ok && k < i; ++k) {
+                    if (own < g->all.size() && g->all[own].idx == k) { ++own; continue; }
+                    ok = st[k]->dead || !touches(*st[k], s.addr, s.w);
+                }
+                if (!ok) { close(*g); g->kind = kind; g->base = base; }
+            } else {
+                if (open.size() >= 16) { close(open[0]); open.erase(open.begin()); }
+                open.push_back({kind, base, {}});
+                g = std::prev(open.end());
+            }
+            g->all.push_back(p);
+        }
+        for (Pieces& g : open) close(g);
+        for (Pieces& g : done) joinPieces(b, g);
+    }
+}
+
+static bool isText(u8 c) { return (c >= 0x20 && c < 0x7F) || c == '\t' || c == '\n' || c == '\r'; }
+
+void Flow::joinPieces(int b, Pieces& g) {
+    auto& st = B[b].st;
+    std::vector<Piece*> by, aside;
+    for (Piece& p : g.all) {
+        const auto zero = [](const Piece& x) { return std::all_of(x.b, x.b + x.w, [](u8 v) { return !v; }); };
+        bool under = false, clear = zero(p), beside = false;
+        for (const Piece& q : g.all) {
+            if (&q == &p || q.off > p.off + p.w || p.off > q.off + q.w) continue;
+            beside |= !zero(q);
+            if (q.off == p.off + p.w || p.off == q.off + q.w) continue;
+            clear &= q.idx > p.idx && q.off >= p.off && q.off + q.w <= p.off + p.w;
+            under = true;
+        }
+        if (!under || !clear || !beside) { by.push_back(&p); continue; }
+        u32 left = (1u << p.w) - 1;
+        for (const Piece& q : g.all) if (q.idx > p.idx) for (int i = 0; i < q.w; ++i) if (q.off + i >= p.off && q.off + i < p.off + p.w) left &= ~(1u << (q.off + i - p.off));
+        if (left) aside.push_back(&p); else st[p.idx]->dead = true;
+    }
+    std::stable_sort(by.begin(), by.end(), [](const Piece* x, const Piece* y) { return x->off < y->off; });
+    const int base = g.all[0].idx;
+    std::vector<int> busy{0};
+    for (int i = base; g.kind == 1 && i <= g.all.back().idx; ++i) busy.push_back(busy.back() + (!st[i]->dead && st[i]->k != SK::Assign));
+    for (size_t from = 0, to; from < by.size(); from = to) {
+        i64 end = by[from]->off + by[from]->w;
+        std::vector<size_t> cut{from};
+        for (to = from + 1; to < by.size() && by[to]->off <= end; ++to) {
+            if (by[to]->off == end) cut.push_back(to);
+            end = std::max(end, by[to]->off + by[to]->w);
+        }
+        cut.push_back(to);
+        const i64 start = by[from]->off;
+        std::vector<u8> bytes((size_t)(end - start));
+        std::vector<Piece*> run(by.begin() + from, by.begin() + to);
+        std::sort(run.begin(), run.end(), [](const Piece* x, const Piece* y) { return x->idx < y->idx; });
+        for (const Piece* p : run) std::memcpy(bytes.data() + (p->off - start), p->b, (size_t)p->w);
+        const auto edge = [&](size_t c) { return c + 1 < cut.size() ? by[cut[c]]->off - start : end - start; };
+        const auto join = [&](size_t c, size_t d, const char* name, ExprPtr what, bool sized) {
+            const i64 at = start + edge(c), n = edge(d) - edge(c);
+            std::vector<Piece*> own(by.begin() + cut[c], by.begin() + cut[d]);
+            const Piece* first = *std::min_element(own.begin(), own.end(), [](const Piece* x, const Piece* y) { return x->idx < y->idx; });
+            for (const Piece* x : aside)
+                for (i64 i = std::max(at, x->off); x->idx > first->idx && i < std::min(at + n, x->off + x->w); ++i) if (bytes[(size_t)(i - start)]) return;
+            Stmt& s = *st[first->idx];
+            for (const Piece* p : own) if (p != first) { absorb(s, *st[p->idx]); st[p->idx]->dead = true; }
+            const ExprPtr dest = g.kind == 1 ? mkStack(at, ptr) : g.kind == 2 ? mkConst((u64)at, ptr, true) : at ? mkBin(Op::Add, g.base, mkConst((u64)at, ptr), ptr) : g.base;
+            s.k = SK::Call;
+            s.e = mkIntrin(name, {dest, std::move(what)}, ptr);
+            if (sized) s.e->a.push_back(mkConst((u64)n, 4));
+            s.addr = nullptr;
+            s.w = 0;
+            if (g.kind != 1) return;
+            const auto o = objects.lower_bound(at + n);
+            if (o != objects.begin() && std::prev(o)->first + (i64)std::prev(o)->second.size > at) return;
+            slots.erase(slots.upper_bound(at), slots.lower_bound(at + n));
+            const auto slot = slots.find(at);
+            if (slot == slots.end()) return;
+            slot->second.w = 0;
+            slot->second.taken = true;
+            slot->second.text = *name == 's';
+        };
+        for (size_t c = 0; c + 1 < cut.size();) {
+            const u8* p = bytes.data() + edge(c);
+            const i64 room = end - start - edge(c);
+            const auto upTo = [&](i64 n) { size_t d = c; while (d + 1 < cut.size() && edge(d + 1) - edge(c) <= n) ++d; return d; };
+            i64 n = 0;
+            while (n < room && isText(p[n])) ++n;
+            i64 wide = 0;
+            while (wide + 1 < room && isText(p[wide]) && !p[wide + 1]) wide += 2;
+            const auto literal = [&](i64 size, bool w) {
+                std::string s;
+                for (i64 i = 0; i < size; i += w ? 2 : 1) s += (char)p[i];
+                s = (w ? "L\"" : "\"") + analysis::escapeC(s) + "\"";
+                const VA at = by[cut[c]]->from;
+                const bool whole = at && std::all_of(by.begin() + cut[c], by.begin() + cut[upTo(size + 2)], [&](const Piece* x) { return !x->from || x->from - at == (u64)(x->off - by[cut[c]]->off); });
+                ExprPtr e = mkIntrin(whole ? markName(prog.image()->vaToRVA(at), s) : s, {}, ptr);
+                e->isAddr = true;
+                return e;
+            };
+            size_t d = upTo(n + 1);
+            if (n && n < room && !p[n] && edge(d) - edge(c) == n + 1 && (n >= 7 || (cut[d] - cut[c] > 1 && n > 1)) && (!edge(c) || n >= 6 || edge(d) == end - start)) { join(c, d, "strcpy", literal(n, false), false); c = d; continue; }
+            d = upTo(wide + 2);
+            if (wide >= 6 && wide + 1 < room && !p[wide] && !p[wide + 1] && edge(d) - edge(c) == wide + 2) { join(c, d, "wcscpy", literal(wide, true), false); c = d; continue; }
+            d = upTo(n);
+            if (cut[d] - cut[c] > 1 && ((!c && d + 1 == cut.size()) || edge(d) - edge(c) >= 12)) { join(c, d, "qmemcpy", literal(edge(d) - edge(c), false), true); c = d; continue; }
+            d = upTo(wide);
+            if (wide >= 6 && cut[d] - cut[c] > 1 && !((edge(d) - edge(c)) & 1)) { join(c, d, "qmemcpy", literal(edge(d) - edge(c), true), true); c = d; continue; }
+            if (g.kind == 1) {
+                const i64 at = start + edge(c);
+                int lo = INT_MAX, hi = -1, big = 0, own = 0;
+                for (d = c; d + 1 < cut.size(); ++d) {
+                    int first = lo, last = hi, wide = 0, inside = 0;
+                    bool zero = true;
+                    for (size_t i = cut[d]; i < cut[d + 1]; ++i) {
+                        const Piece* x = by[i];
+                        zero &= std::all_of(x->b, x->b + x->w, [](u8 v) { return !v; });
+                        first = std::min(first, x->idx);
+                        last = std::max(last, x->idx);
+                        wide += x->w >= 16;
+                        inside += x->off > at;
+                    }
+                    if (!zero || busy[last - base + 1] - busy[first - base] != (int)(cut[d + 1] - cut[c])) break;
+                    lo = first;
+                    hi = last;
+                    big += wide;
+                    own += inside;
+                }
+                if (big >= 2) {
+                    if (spots_.empty())
+                        eachStmt([&](Stmt& x, int) {
+                            const auto spot = [&](const ExprPtr& e) { if (e->k == EK::StackAddr) ++spots_[(i64)e->imm]; };
+                            walk(x.e, spot);
+                            walk(x.addr, spot);
+                        });
+                    for (auto it = spots_.upper_bound(at); it != spots_.end() && it->first < start + edge(d); ++it) own -= it->second;
+                    if (!own) { join(c, d, "memset", mkConst(0, 4), true); c = d; continue; }
+                }
+            }
+            ++c;
+        }
+    }
 }
 
 int Flow::cls(int v) const { while (cls_[v] != v) v = cls_[v]; return v; }

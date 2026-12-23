@@ -130,6 +130,7 @@ static void analyzeInto(Job& job, AnalysisResult* r, bool& handed) {
         r->program->rebase(r->db.base, r->pool.get());
         r->program->setNames(r->db.names);
         r->program->setComments(r->db.comments);
+        r->program->setMadeStrings(r->db.strings);
     }
     r->listing = std::make_unique<analysis::Listing>(*r->program, r->pool.get());
     const auto& imps = r->image->imports();
@@ -816,6 +817,44 @@ void setNote(VA fn, const std::string& key, const std::string& text) {
     commentsChanged();
 }
 
+void toggleString(VA va) {
+    if (!g.program || !g.listing) return;
+    if (!g.image->vaInImage(va) || g.program->isCodeByte(va)) { g.status = "There is no data here"; return; }
+    const auto* made = g.program->madeStringAt(va);
+    RVA from = made ? made->first : g.image->vaToRVA(va), to = made ? from + made->second.bytes : from + 1;
+    std::string said;
+    std::optional<analysis::Listing::Moved> moved;
+    {
+        const Change change;
+        if (made) { g.program->dropString(va); said = "No string any more"; }
+        else {
+            const std::string why = g.program->makeString(va);
+            if (!why.empty()) { g.status = why; return; }
+            const auto* now = g.program->madeStringAt(va);
+            to = from + now->second.bytes;
+            said = g.program->quotedAt(va);
+        }
+        moved = g.listing->remake(from, to);
+        if (moved) {
+            NumberBases kept;
+            for (auto& [r, line] : g.asmNumbers) if (r < moved->row || r >= moved->row + moved->before) kept[moved->at(r)] = std::move(line);
+            g.asmNumbers = std::move(kept);
+            for (App::Place& p : g.places) { p.dis.top = moved->at(p.dis.top); p.dis.row = moved->at(p.dis.row); }
+            if (g.results && !g.results->pseudo) for (auto& h : g.results->hits) h.row = moved->at(h.row);
+        }
+    }
+    CodeView::Spot spot = g.disasmView.spot();
+    const bool here = moved && spot.row >= moved->row && spot.row < moved->row + moved->before;
+    if (moved) { spot.top = moved->at(spot.top); spot.row = moved->at(spot.row); }
+    g.disasmView.refresh(g.listing->rowCount());
+    g.disasmView.restore(spot);
+    if (here) g.disasmView.moveTo(g.listing->itemRow(g.image->rvaToVA(from)));
+    g.stringsScanned = false;
+    renamed();
+    synced();
+    g.status = said;
+}
+
 static void variablesChanged(VA fn) {
     g.dirty = true;
     const analysis::Function* shown = g.pseudocode.empty() || fn != g.selectedFuncVA ? nullptr : g.program->function(fn);
@@ -878,6 +917,11 @@ void handleCodeEvent(const CodeView::Event& ev, bool pseudo) {
         else commentAddress(g.listing->addressOf(ev.row).value_or(~VA(0)));
         return;
     }
+    if (ev.action == Action::String) {
+        const auto va = pseudo ? wordToVA(ev.word) : g.listing->addressOf(ev.row);
+        if (va) toggleString(*va); else g.status = "Click a name of data first";
+        return;
+    }
     if (ev.action == Action::Rename) { renameFromView(ev.word, pseudo ? kDecompiler : kLinear); return; }
     if (ev.action == Action::Number) {
         const Change change;
@@ -900,6 +944,9 @@ void handleGraphEvent(const GraphView::Event& ev) {
         case Action::Select: g.disasmView.scrollTo(g.listing->rowForVA(ev.va)); return;
         case Action::Rename: renameFromView(ev.word, kGraph); return;
         case Action::Comment: commentAddress(ev.va); return;
+        case Action::String:
+            if (const auto va = wordToVA(ev.word)) toggleString(*va); else g.status = "Click a name of data first";
+            return;
         case Action::Number:
             if (const i64 r = g.listing->itemRow(ev.va); r >= 0) { flipNumber(g.asmNumbers, r, ev.index, g.listing->markedRow(r), true); g.graph.refresh(); }
             return;
@@ -967,6 +1014,7 @@ static analysis::Database collectEdits() {
     db.base   = g.image->imageBase();
     db.names  = g.program->names();
     db.comments = g.program->comments();
+    db.strings = g.program->madeStrings();
     db.cursor = currentPlace().at;
     for (const auto& [rva, e] : g.edits) {
         analysis::Database::FunctionEdits f;

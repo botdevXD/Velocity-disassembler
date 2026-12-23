@@ -43,18 +43,27 @@ private:
     enum Hint { kAny, kSigned, kUnsigned, kWiden };
 
     struct Facts {
-        int  w = 0, fpDef = 0, fpUse = 0, intUse = 0, uns = 0, sgn = 0;
+        int  w = 0, fpDef = 0, fpUse = 0, fpSame = 0, intUse = 0, uns = 0, sgn = 0;
         int  vecPs = 0, vecPd = 0, vecInt = 0;
         std::map<int, int> deref;
-        int  derefFp = 0;
-        bool base = false;
+        int  derefFp = 0, derefPlain = 0;
+        bool base = false, given = false;
+        bool real() const { return fpDef || (fpUse && (!intUse || (given && fpSame > intUse))); }
         std::vector<ir::ExprPtr> from;
         std::vector<Ty> passed;
     };
-    struct Name { std::string s, key; CType t; std::string note; int order = 0; int arg = -1; bool used = false; int array = 0; bool fixed = false; };
+    struct Name { std::string s, key; CType t; std::string note; int order = 0; int arg = -1; bool used = false; int array = 0; bool fixed = false, text = false; };
 
     void study();
+    void findCopies();
+    void settleCopies(const std::vector<int>& cls);
+    bool floatAt(const ir::ExprPtr& addr, int w) const;
+    struct Moved { ir::Stmt* st = nullptr; int group = -1; };
+    std::vector<Moved> moved_;
+    std::vector<std::vector<int>> groups_;
     bool readOnly(const ir::ExprPtr& e) const;
+    bool lettersAt(const ir::ExprPtr& e) const;
+    std::string bitsOf(const std::string& name, int w) const { return w == 4 ? "LODWORD(" + name + ")" : "*(" + memName(w, kAny, false) + " *)&" + name; }
     void number(const Seq& s);
     void seen(const ir::ExprPtr& e);
     void nameAll();
@@ -76,6 +85,7 @@ private:
     Text pointerAdd(const ir::ExprPtr& e, bool& done);
     Text castExpr(const ir::ExprPtr& e, Hint h, int trunc);
     Text call(const ir::ExprPtr& e, bool wantsResult);
+    Text pointed(Text x, char kind) const;
     Text cast(Text x, const std::string& type, CType t) const;
     Text into(const ir::ExprPtr& e, const CType& to);
     Text stackRef(i64 off);

@@ -151,6 +151,7 @@ struct App {
     std::map<RVA, Edits> edits;
     NumberBases          asmNumbers;
     std::string          retype;
+    std::optional<VA>    toString;
 
     std::optional<analysis::Query> findText, findValue, findBytes;
     bool searchUp = false;
@@ -216,6 +217,7 @@ void commentAddress(VA va);
 void setComment(VA va, const std::string& text);
 void setNote(VA fn, const std::string& key, const std::string& text);
 void commentsChanged();
+void toggleString(VA va);
 const decomp::Variable* variableNamed(const std::string& word);
 void askRename(const decomp::Variable& v);
 void setVariable(VA fn, const std::string& key, const std::string& name);

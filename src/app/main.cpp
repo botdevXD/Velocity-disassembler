@@ -330,6 +330,7 @@ static int run(int argc, char** argv) {
         std::printf("  --rebase 0xBASE    move the image before printing\n");
         std::printf("  --rename 0xVA NAME name a function or address (can be repeated, \"\" for the default)\n");
         std::printf("  --comment 0xVA TEXT  write a comment at an address\n");
+        std::printf("  --string 0xVA      turn the data at an address into a string\n");
         std::printf("  --save-db FILE     save the names and the file itself as a database\n");
         std::printf("  --xrefs 0xVA       list cross-references to VA (can be repeated)\n");
         std::printf("  --rtti             list the names that come from RTTI: classes, vftables, thrown types\n");
@@ -364,6 +365,7 @@ static int run(int argc, char** argv) {
     std::string exportC_, exportAsm_, saveDb, pdbPath;
     std::vector<std::pair<VA, std::string>> renames;
     std::vector<std::pair<VA, std::string>> comments;
+    std::vector<VA> texts;
 
     for (int i = 2; i < argc; ++i) {
         std::string a = argv[i];
@@ -391,6 +393,7 @@ static int run(int argc, char** argv) {
             VA va = std::strtoull(argv[++i], nullptr, 0);
             renames.push_back({va, argv[++i]});
         }
+        else if (a == "--string" && i + 1 < argc) texts.push_back(std::strtoull(argv[++i], nullptr, 0));
         else if (a == "--comment" && i + 2 < argc) {
             VA va = std::strtoull(argv[++i], nullptr, 0);
             comments.push_back({va, argv[++i]});
@@ -458,6 +461,7 @@ static int run(int argc, char** argv) {
         prog.rebase(db.base, &pool);
         prog.setNames(db.names);
         prog.setComments(db.comments);
+        prog.setMadeStrings(db.strings);
         std::printf("== Database: %zu names, %zu changed functions, base 0x%llX, from %s ==\n", prog.names().size(),
                     db.functions.size(), (unsigned long long)db.base, db.source.c_str());
     }
@@ -466,11 +470,13 @@ static int run(int argc, char** argv) {
         const std::string why = prog.rename(va, name);
         std::printf("rename 0x%llX: %s\n", (unsigned long long)va, why.empty() ? prog.refName(va).c_str() : why.c_str());
     }
+    for (VA va : texts) if (const std::string why = prog.makeString(va); !why.empty()) VELOCITY_DISM_ERR("string 0x%llX: %s", (unsigned long long)va, why.c_str());
     for (const auto& [va, text] : comments) prog.setComment(img->vaToRVA(va), text);
     if (!saveDb.empty()) {
         db.base  = img->imageBase();
         db.names = prog.names();
         db.comments = prog.comments();
+        db.strings = prog.madeStrings();
         const auto t0 = std::chrono::steady_clock::now();
         if (!analysis::saveDatabase(saveDb, db, packed, packedDebug, err)) { VELOCITY_DISM_ERR("save failed: %s", err.c_str()); return 7; }
         std::printf("saved %s in %.0f ms\n", saveDb.c_str(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());

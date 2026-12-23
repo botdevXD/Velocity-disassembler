@@ -295,6 +295,7 @@ GraphView::Event GraphView::draw(const char* id, VA cursor) {
     if (ImGui::IsWindowFocused() && !io.WantTextInput && !io.KeyCtrl && !io.KeyAlt) {
         if (ImGui::IsKeyPressed(ImGuiKey_X, false)) { ev.action = Action::Xrefs; ev.word = mark_; }
         if (ImGui::IsKeyPressed(ImGuiKey_N, false)) { ev.action = Action::Rename; ev.word = mark_; }
+        if (ImGui::IsKeyPressed(ImGuiKey_A, false)) { ev.action = Action::String; ev.word = mark_; }
         if (commentTyped() && cursor) { ev.action = Action::Comment; ev.va = cursor; }
         if (ImGui::IsKeyPressed(ImGuiKey_Enter, false) && !mark_.empty()) { ev.action = Action::Jump; ev.word = mark_; }
         if (ImGui::IsKeyPressed(ImGuiKey_H, false) && pick_.index >= 0) { ev.action = Action::Number; ev.va = pick_.va; ev.index = pick_.index; pick_.index = -1; }
