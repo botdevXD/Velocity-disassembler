@@ -205,7 +205,22 @@ def answers(c, app, dirname):
         need(c.tool(name, error=True, **a), f'{name} {a}')
     return one, some
 
+def comments(c, one):
+    lines = c.tool('disasm', addr=one['addr'])['asm']['lines']
+    before = c.tool('decompile', addr=one['addr'])
+    l = lines[len(lines) // 2]
+    r = c.tool('set_comments', items=[{'addr': l['addr'], 'comment': 'from "MCP" // ; here'}, {'addr': one['addr'], 'comment': 'the\nstart'}, {'addr': 'no such thing', 'comment': 'x'}])
+    need([x.get('ok', False) for x in r] == [True, True, False] and r[2]['error'], f'set_comments {r}')
+    now = c.tool('disasm', addr=one['addr'])['asm']['lines']
+    need([x.get('comment') for x in now if 'comment' in x] == ['the start', 'from "MCP" // ; here'], 'comments in disasm')
+    code = c.tool('decompile', addr=one['addr'])
+    need('// the start' in code['code'] and '// from "MCP" // ; here' in code['code'] and code['refs'] == before['refs'], 'comments in decompile')
+    c.tool('set_comments', items=[{'addr': l['addr'], 'comment': ''}, {'addr': one['addr'], 'comment': ''}])
+    need(c.tool('decompile', addr=one['addr']) == before and c.tool('disasm', addr=one['addr'])['asm']['lines'] == lines, 'the comments are gone')
+    need(c.tool('set_comments', items=[], error=True), 'no comments')
+
 def changes(c, app, one, some, port):
+    comments(c, one)
     free_ = os.path.join(app.dir, 'mine.veldb')
     dry = c.tool('rename', batch={'func': {'addr': one['addr'], 'name': 'My_Function'}, 'dry_run': True})
     need(dry['summary']['ok'] == 1 and c.tool('lookup_funcs', queries=one['addr'])[0]['fn'] == one, 'dry run')

@@ -12,7 +12,7 @@ static constexpr char kMagic[8]   = {'V', 'D', 'I', 'S', 'M', 'D', 'B', 0x1A};
 static constexpr char kOldMagic[8] = {'C', 'I', 'D', 'A', 'D', 'B', 0x1A, '\n'};
 static constexpr u32  kVersion    = 1;
 static constexpr u64  kMaxSection = 1ull << 30;
-static constexpr u32  kFile = 0x454C4946, kEdits = 0x54494445, kDebug = 0x20474244, kEnd = 0x20444E45;
+static constexpr u32  kFile = 0x454C4946, kEdits = 0x54494445, kDebug = 0x20474244, kNotes = 0x45544F4E, kEnd = 0x20444E45;
 
 static u64 hashOf(const void* data, size_t n) {
     const u8* p = static_cast<const u8*>(data);
@@ -159,6 +159,32 @@ static bool readEdits(Reader r, Database& db) {
     return r.ok;
 }
 
+static std::string writeNotes(const Database& db) {
+    u32 noted = 0;
+    for (const auto& [rva, f] : db.functions) noted += !f.notes.empty();
+    if (db.comments.empty() && !noted) return {};
+    Writer w;
+    w.num<u32>((u32)db.comments.size());
+    for (const auto& [rva, text] : db.comments) { w.num(rva); w.str(text); }
+    w.num(noted);
+    for (const auto& [rva, f] : db.functions) {
+        if (f.notes.empty()) continue;
+        w.num(rva);
+        w.num<u32>((u32)f.notes.size());
+        for (const auto& [key, text] : f.notes) { w.str(key); w.str(text); }
+    }
+    return std::move(w.out);
+}
+
+static bool readNotes(Reader r, Database& db) {
+    for (u32 n = r.num<u32>(); n && r.ok; --n) { const RVA rva = r.num<u64>(); db.comments[rva] = r.str(); }
+    for (u32 n = r.num<u32>(); n && r.ok; --n) {
+        auto& of = db.functions[r.num<u64>()].notes;
+        for (u32 k = r.num<u32>(); k && r.ok; --k) { std::string key = r.str(); of[std::move(key)] = r.str(); }
+    }
+    return r.ok;
+}
+
 static bool isMagic(const char* m) { return std::memcmp(m, kMagic, sizeof kMagic) == 0 || std::memcmp(m, kOldMagic, sizeof kOldMagic) == 0; }
 
 bool isDatabase(const std::string& path) {
@@ -182,6 +208,10 @@ bool saveDatabase(const std::string& path, const Database& db, const PackedFile&
         const std::string edits = writeEdits(db);
         num(kEdits); num((u64)edits.size()); num(hashOf(edits.data(), edits.size()));
         raw(edits.data(), edits.size());
+        if (const std::string notes = writeNotes(db); !notes.empty()) {
+            num(kNotes); num((u64)notes.size()); num(hashOf(notes.data(), notes.size()));
+            raw(notes.data(), notes.size());
+        }
 
         auto pack = [&](u32 tag, const PackedFile& p) {
             Writer head;
@@ -240,6 +270,10 @@ bool loadDatabase(const std::string& path, Database& db, PackedFile& file, Packe
             if (!raw(buf.data(), buf.size())) return damaged("it ends too early");
             if (hashOf(buf.data(), buf.size()) != hash || !readEdits({buf.data(), buf.data() + buf.size()}, db)) return damaged("names and changes");
             haveEdits = true;
+        } else if (tag == kNotes) {
+            std::vector<u8> buf((size_t)size);
+            if (!raw(buf.data(), buf.size())) return damaged("it ends too early");
+            if (hashOf(buf.data(), buf.size()) != hash || !readNotes({buf.data(), buf.data() + buf.size()}, db)) return damaged("comments");
         } else if (tag == kFile || tag == kDebug) {
             PackedFile& to = tag == kFile ? file : debug;
             const char* what = tag == kFile ? "stored file" : "stored debug information";

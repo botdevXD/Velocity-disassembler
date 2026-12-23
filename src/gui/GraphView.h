@@ -11,7 +11,7 @@ namespace velocity_dism::gui {
 
 class GraphView {
 public:
-    enum class Action { None, Select, Jump, Xrefs, Rename, Number };
+    enum class Action { None, Select, Jump, Xrefs, Rename, Number, Comment };
     struct Event {
         Action      action = Action::None;
         VA          va = 0;
@@ -28,6 +28,7 @@ public:
     void  setMark(std::string word) { mark_ = std::move(word); }
     void  setNameKind(NameKind kind) { nameKind_ = std::move(kind); }
     void  setRewrite(std::function<std::string(VA, std::string)> f) { rewrite_ = std::move(f); }
+    void  setMenu(std::function<void()> items) { menu_ = std::move(items); }
     void  setWordMenu(std::function<void(const std::string&)> items) { wordMenu_ = std::move(items); }
     Event draw(const char* id, VA cursor);
 
@@ -58,6 +59,7 @@ private:
     std::function<std::string(VA, std::string)> rewrite_;
     NameKind                              nameKind_;
     std::function<void(const std::string&)> wordMenu_;
+    std::function<void()> menu_;
 };
 
 }

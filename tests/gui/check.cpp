@@ -1,6 +1,7 @@
 #include <winsock2.h>
 #include <windows.h>
 #include <commdlg.h>
+#include <shellapi.h>
 #include <atomic>
 #include <filesystem>
 #include <map>
@@ -25,9 +26,21 @@ static BOOL pickSave(OPENFILENAMEA* o) {
     std::snprintf(o->lpstrFile, o->nMaxFile, "%s\\saved%d", g_dir.c_str(), roll(0, 2));
     return TRUE;
 }
+static std::vector<std::wstring> g_plugins;
+static int g_folders = 0;
+static DWORD g_mainThread = GetCurrentThreadId();
+static BOOL pickPlugin(OPENFILENAMEW* o) {
+    if (g_plugins.empty() || roll(0, 3) == 0) return FALSE;
+    wcscpy_s(o->lpstrFile, o->nMaxFile, g_plugins[roll(0, (int)g_plugins.size() - 1)].c_str());
+    return TRUE;
+}
 static HWND stubWindow() { return nullptr; }
 #undef GetOpenFileNameA
 #undef GetSaveFileNameA
+#undef GetOpenFileNameW
+#undef ShellExecuteW
+#define GetOpenFileNameW pickPlugin
+#define ShellExecuteW(...) ((void)++g_folders)
 #define GetOpenFileNameA pickOpen
 #define GetSaveFileNameA pickSave
 #define PostQuitMessage(x) ((void)0)
@@ -35,6 +48,7 @@ static HWND stubWindow() { return nullptr; }
 #include "gui/App.cpp"
 #include "gui/GuiMain.cpp"
 #include "core/Json.h"
+#include "plugins/sigs.h"
 #undef WinMain
 
 static float g_scale = 1;
@@ -220,7 +234,7 @@ static void searches() {
             expect(w && w->DockNode && w->Active, "the results are not docked");
             g.resultsList.top = 0;
             draw(2);
-            click(ImVec2(w->Pos.x + px(300), w->Pos.y + px(29 + 21 * 2 + 10)), 0);
+            click(ImVec2(w->InnerRect.Min.x + px(300), w->InnerRect.Min.y + px(29 + 21 * 2 + 10)), 0);
             draw(2);
             expect(g.disasmView.caretRow() == hits[2].row, "a click on the third result leads to " + caretText());
             key(ImGuiKey_DownArrow);
@@ -755,6 +769,461 @@ static void quotes(const std::string& path) {
     draw(2);
 }
 
+static std::filesystem::path exeFolder() {
+    wchar_t b[MAX_PATH] = L"";
+    GetModuleFileNameW(nullptr, b, MAX_PATH);
+    return std::filesystem::path(b).parent_path();
+}
+
+static void place(const std::string& from, const std::string& name) {
+    std::error_code ec;
+    const std::filesystem::path to = std::filesystem::path(pluginFolder()) / name;
+    std::filesystem::copy_file(exeFolder() / from, to, std::filesystem::copy_options::overwrite_existing, ec);
+    if (ec) complain(("plugins: cannot copy " + from + " to " + name + ": " + ec.message()).c_str());
+}
+
+static const PluginRow* rowOf(const std::vector<PluginRow>& all, const std::string& file) {
+    for (const PluginRow& r : all) if (r.file == file) return &r;
+    return nullptr;
+}
+
+template <class T>
+static T exported(const char* file, const char* name) {
+    const HMODULE m = GetModuleHandleW((std::filesystem::path(pluginFolder()) / file).c_str());
+    return m ? reinterpret_cast<T>(GetProcAddress(m, name)) : nullptr;
+}
+
+static void apiAgainstProgram(const VdApi* vd, VdPlugin* self, bool window) {
+    const auto need = [](bool ok, const std::string& what) { if (!ok) complain(("plugin calls: " + what).c_str()); };
+    std::mt19937 rng(window ? 5 : (unsigned)GetCurrentThreadId());
+    const auto any = [&](size_t n) { return n ? (size_t)(rng() % n) : 0; };
+    VdProgram p;
+    need(vd->program(&p) && p.base == g.image->imageBase() && p.size == g.image->imageSize() && p.functions == g.program->functionCount() && p.bits == (g.image->is64() ? 64u : 32u) && g.sourcePath == p.path, "program");
+    for (uint64_t i = 0; i < p.sections; ++i) {
+        VdSection x;
+        const Section& own = g.image->sections()[(size_t)i];
+        need(vd->section(i, &x) && own.name == x.name && x.start == g.image->rvaToVA(own.rva) && !(x.flags & VD_EXECUTABLE) == !own.executable, "section " + own.name);
+    }
+    VdSection none;
+    VdFunction f;
+    need(!vd->section(p.sections, &none) && !vd->function(p.functions, &f) && !vd->function(~0ull, &f), "one behind the last");
+    for (int i = 0; i < 300; ++i) {
+        const size_t at = any((size_t)p.functions);
+        const analysis::Function& own = g.program->functions().at(at);
+        need(vd->function(at, &f) && f.start == own.entry && f.end == own.end && own.name == f.name && f.blocks == own.blocks.size() && f.instructions == own.insns.size(), "function " + own.name);
+        const auto& in = own.insns[any(own.insns.size())];
+        VdInstruction x;
+        need(vd->instruction(in.address, &x) && x.length == in.length && !std::memcmp(x.bytes, in.bytes, in.length), "instruction");
+        need(!in.hasTarget || (x.target == in.target && x.target_kind == VD_TARGET_CODE), "where an instruction goes");
+        need((x.flow == VD_FLOW_CALL) == in.isCall() && (x.flow == VD_FLOW_BRANCH) == in.isCondJump(), "the kind of an instruction");
+        need((uint32_t)x.displacement_at + x.displacement_size <= x.length && (uint32_t)x.immediate_at + x.immediate_size <= x.length, "the numbers in an instruction");
+        VdFunction g2;
+        const analysis::Function* round = g.program->functionContaining(in.address);
+        need(vd->function_at(in.address, &g2) && round && g2.start == round->entry, "function_at");
+        const char* text = vd->disassembly(in.address);
+        need(text && text[0] && std::string(text).find('\x01') == std::string::npos && std::string(text).find(ZydisMnemonicGetString(in.mnemonic)) < 8, std::string("disassembly ") + (text ? text : "nothing"));
+        const auto refs = g.program->xrefsTo(own.entry);
+        std::vector<VdReference> got(refs.size() + 2);
+        need(vd->references(own.entry, got.data(), got.size()) == refs.size() && vd->references(own.entry, nullptr, 0) == refs.size(), "the number of references");
+        for (size_t k = 0; k < refs.size(); ++k) need(got[k].from == refs[k].from, "a reference");
+        uint64_t back = 0;
+        const char* name = vd->name(own.entry);
+        need(name && name[0] && (own.thunk || !vd->address_of(name, &back) || back == own.entry || std::string(name).find("::") != std::string::npos), std::string("address_of ") + (name ? name : "nothing"));
+    }
+    std::vector<uint8_t> bytes(5000);
+    for (int i = 0; i < 100; ++i) {
+        const u64 at = any((size_t)p.size);
+        const size_t n = any(bytes.size()), want = std::min<size_t>(n, (size_t)(p.size - at));
+        need(vd->read(p.base + at, bytes.data(), n) == want && !std::memcmp(bytes.data(), g.image->imageData() + at, want), "read");
+    }
+    need(!vd->read(p.base + p.size, bytes.data(), 1) && !vd->read(p.base - 1, bytes.data(), 1) && !vd->read(p.base, nullptr, 5), "read outside");
+    for (int i = 0; i < 60; ++i) {
+        const size_t n = 1 + any(9), at = any((size_t)p.size - n);
+        std::vector<uint8_t> want(g.image->imageData() + at, g.image->imageData() + at + n), mask(n, 0xFF);
+        for (uint8_t& m : mask) if (any(4) == 0) m = any(2) ? 0 : (uint8_t)(any(2) ? 0xF0 : 0x0F);
+        const u64 from = any(3) ? 0 : p.base + any((size_t)p.size), to = from ? from + any((size_t)p.size) : 0;
+        std::vector<uint64_t> slow, fast(1 + any(200));
+        const u64 a = from ? from - p.base : 0, b = from ? std::min<u64>(to - p.base, p.size) : p.size;
+        for (u64 k = a; k + n <= b && slow.size() < fast.size(); ++k) {
+            size_t j = 0;
+            while (j < n && !((g.image->imageData()[k + j] ^ want[j]) & mask[j])) ++j;
+            if (j == n) slow.push_back(p.base + k);
+        }
+        fast.resize(vd->find(want.data(), mask.data(), n, from, to, fast.data(), fast.size()));
+        need(fast == slow, "find got " + std::to_string(fast.size()) + " and not " + std::to_string(slow.size()));
+    }
+    const auto strings = analysis::findStrings(*g.program, *g.pool);
+    std::vector<uint64_t> all(strings.size());
+    need(vd->strings(all.data(), all.size()) == strings.size(), "strings");
+    for (int i = 0; i < 40 && !all.empty(); ++i) {
+        const size_t k = any(all.size());
+        const auto own = g.program->stringAt(all[k]);
+        const char* text = vd->string(all[k]);
+        need(all[k] == g.image->rvaToVA(strings[k].rva) && !own == !text && (!own || own->text == text), "string");
+    }
+    for (int i = 0; i < 6; ++i) {
+        const analysis::Function& own = g.program->functions().at(any((size_t)p.functions));
+        const char* text = own.insns.size() < 3000 ? vd->pseudocode(own.entry) : "x";
+        need(text && (text[0] == 'x' || decomp::Decompiler(*g.program).decompile(own, tweaksOf(g.image->vaToRVA(own.entry))) == text), "pseudocode");
+    }
+    for (uint64_t i = 0; i < std::min<uint64_t>(p.imports, 50); ++i) { VdImport x; need(vd->import_entry(i, &x) && x.address == g.image->imports()[(size_t)i].iatVA && g.image->imports()[(size_t)i].name == x.name, "import"); }
+    for (uint64_t i = 0; i < std::min<uint64_t>(p.exports, 50); ++i) { VdExport x; need(vd->export_entry(i, &x) && x.address == g.image->exports()[(size_t)i].va, "export"); }
+    uint64_t v = 0;
+    need(!vd->program(nullptr) && !vd->instruction(p.base, nullptr) && !vd->address_of(nullptr, &v) && !vd->address_of("no such name", &v) && !vd->find(nullptr, nullptr, 4, 0, 0, nullptr, 1) && !vd->string(0) && !vd->name(p.base + p.size), "nothing given");
+    vd->print(nullptr, "x");
+    vd->print(self, nullptr);
+    if (!window) {
+        need(!vd->cursor(&v) && !vd->jump(p.base) && !vd->rename(p.base, "x") && !vd->highlighted() && !vd->ui_button("x") && std::string(vd->last_error()).find("window") != std::string::npos, "the window's calls work on another thread");
+        return;
+    }
+    const analysis::Function& own = g.program->functions().at(any((size_t)p.functions));
+    const VA at = own.entry;
+    need(vd->jump(at) && vd->cursor(&v) && v == at, "jump and cursor");
+    need(!vd->jump(p.base + p.size + 5) && vd->last_error()[0], "a jump to nowhere");
+    need(vd->rename(at, "Probe::name") && g.program->nameForVA(at) == "Probe::name" && vd->address_of("Probe::name", &v) && v == at, "rename");
+    need(!vd->rename(at, "not a name") && vd->last_error()[0], "a bad name");
+    need(vd->rename(at, "") && g.program->nameForVA(at) != "Probe::name", "the old name again");
+    need(!vd->comment(at) && vd->set_comment(at, "from a plugin") && std::string(vd->comment(at)) == "from a plugin" && std::string(vd->pseudocode(at)).find("// from a plugin") != std::string::npos, "a comment");
+    need(vd->set_comment(at, nullptr) && !vd->comment(at) && !vd->set_comment(p.base + p.size, "x") && !vd->comment(p.base + p.size), "no comment");
+    need(!vd->ui_button("x") && !vd->ui_checkbox("x", nullptr), "drawing outside of a window");
+    need(!vd->setting(self, "a") && vd->set_setting(self, "a", "b|c\\d\ne") && std::string(vd->setting(self, "a")) == "b|c\\d\ne", "a setting");
+    size_t n = 0;
+    const std::string ini = ImGui::SaveIniSettingsToMemory(&n);
+    need(ini.find("[Velocity][Plugins]") != std::string::npos && ini.find("Set=probe.dll|a|b\\pc\\\\d\\ne\n") != std::string::npos, "a setting in the file");
+    vd->set_setting(self, "a", "lost");
+    ImGui::LoadIniSettingsFromMemory(ini.c_str(), ini.size());
+    need(std::string(vd->setting(self, "a")) == "b|c\\d\ne", "a setting read from the file");
+    need(vd->set_setting(self, "a", nullptr) && !vd->setting(self, "a"), "a setting taken away");
+}
+
+static void pluginChecks(const std::string& path) {
+    namespace fs = std::filesystem;
+    const auto need = [](bool ok, const std::string& what) { if (!ok) complain(("plugins: " + what + " [" + g.status + "]").c_str()); };
+    const fs::path folder = pluginFolder();
+    std::error_code ec;
+    const char* const kBad[] = {"crash_info", "crash_load", "throw_load", "refuses", "newer", "nothing", "deep"};
+    for (const char* b : kBad) place("test_plugins/probe.dll", std::string(b) + ".dll");
+    for (const char* b : {"crash_unload", "crash_event"}) place("test_plugins/probe.dll", std::string(b) + ".dll");
+    place("test_plugins/probe.dll", "other_size.dll");
+    if (FILE* f = _wfopen((folder / "other_size.dll").c_str(), L"r+b")) {
+        u32 at = 0;
+        std::fseek(f, 60, SEEK_SET);
+        std::fread(&at, 4, 1, f);
+        const u16 machine = sizeof(void*) == 8 ? 0x14C : 0x8664;
+        std::fseek(f, (long)at + 4, SEEK_SET);
+        std::fwrite(&machine, 2, 1, f);
+        std::fclose(f);
+    }
+    fs::copy_file(path, folder / "library.dll", fs::copy_options::overwrite_existing, ec);
+    if (FILE* f = _wfopen((folder / "text.dll").c_str(), L"wb")) { std::fputs("this is no DLL at all", f); std::fclose(f); }
+    if (FILE* f = _wfopen((folder / "readme.txt").c_str(), L"wb")) { std::fputs("hello", f); std::fclose(f); }
+    reloadPlugins();
+    draw(3);
+    auto all = pluginRows();
+    for (size_t i = 0; i < all.size(); ++i) if (!all[i].on) switchPlugin(i, true);
+    draw(2);
+    all = pluginRows();
+    for (const char* b : kBad) {
+        const PluginRow* r = rowOf(all, std::string(b) + ".dll");
+        need(r && !r->running && !r->problem.empty(), std::string(b) + " is running or has no reason");
+        if (r) std::printf("  %-16s %s\n", b, r->problem.c_str());
+    }
+    for (const char* f : {"other_size.dll", "text.dll"}) {
+        const PluginRow* r = rowOf(all, f);
+        need(r && !r->running, std::string(f) + " is running");
+        if (r) std::printf("  %-16s %s\n", f, r->problem.c_str());
+    }
+    need(!rowOf(all, "library.dll") && !rowOf(all, "readme.txt"), "files that are no plugins are listed");
+    for (const char* f : {"probe.dll", "sig_maker.dll", "crash_unload.dll", "crash_event.dll"}) need(rowOf(all, f) && rowOf(all, f)->running, std::string(f) + " is not running");
+    const PluginRow* probe = rowOf(all, "probe.dll");
+    need(probe && probe->commands == 5 && probe->notes.size() == 3 && probe->version == "1.2", "the probe's commands or notes");
+    if (probe) for (const std::string& n : probe->notes) std::printf("  shortcut         %s\n", n.c_str());
+
+    load(path);
+    if (g.askPdb != App::Pdb::None || !g.program) { draw(3); press(180); ready(); }
+    draw(3);
+    all = pluginRows();
+    need(rowOf(all, "crash_event.dll") && !rowOf(all, "crash_event.dll")->running, "a plugin that crashed at an event is still on");
+    const auto events = exported<int (VD_CALL*)(int)>("probe.dll", "probe_events");
+    const auto runs = exported<int (VD_CALL*)()>("probe.dll", "probe_runs");
+    const auto draws = exported<int (VD_CALL*)()>("probe.dll", "probe_draws");
+    const auto api = exported<const VdApi* (VD_CALL*)()>("probe.dll", "probe_api");
+    const auto own = exported<VdPlugin* (VD_CALL*)()>("probe.dll", "probe_self");
+    if (!events || !runs || !draws || !api || !own) { need(false, "the probe is not there"); return; }
+    const VdApi* vd = api();
+    need(events(VD_EVENT_OPENED) == 1 && events(VD_EVENT_CLOSED) == 0, "opened " + std::to_string(events(VD_EVENT_OPENED)) + " times");
+
+    g_size = ImVec2(1424, 1012);
+    if (g.panes.empty()) g.panes.push_back(kLinear);
+    apiAgainstProgram(vd, own(), true);
+    draw(2);
+    need(events(VD_EVENT_RENAMED) >= 1 && events(VD_EVENT_COMMENTED) >= 1, "no event for a new name or comment");
+    {
+        std::vector<std::thread> threads;
+        for (int i = 0; i < 4; ++i) threads.emplace_back([&] { apiAgainstProgram(vd, own(), false); });
+        for (auto& t : threads) t.join();
+    }
+    static std::atomic<int> called{0};
+    called = 0;
+    std::thread([&] { for (int i = 0; i < 50; ++i) vd->run_on_window(own(), [](void*) { called += GetCurrentThreadId() == g_mainThread; }, nullptr); }).join();
+    draw(2);
+    need(called == 50, "run_on_window ran " + std::to_string(called) + " times");
+
+    {
+        std::atomic<bool> stop{false};
+        std::atomic<long> calls{0};
+        std::vector<std::thread> threads;
+        for (int i = 0; i < 4; ++i) threads.emplace_back([&, i] {
+            std::mt19937 rng((unsigned)i);
+            while (!stop) {
+                VdProgram p;
+                VdFunction f;
+                VdInstruction in;
+                if (vd->program(&p) && p.functions && vd->function(rng() % p.functions, &f)) {
+                    vd->instruction(f.start, &in);
+                    vd->disassembly(f.start);
+                    vd->name(f.start);
+                    vd->references(f.start, nullptr, 0);
+                    if (rng() % 20 == 0) vd->pseudocode(f.start);
+                    if (rng() % 10 == 0) vd->find(in.bytes, nullptr, in.length, 0, 0, nullptr, 50);
+                }
+                if (rng() % 50 == 0) vd->print(own(), "from a thread");
+                if (rng() % 50 == 0) vd->run_on_window(own(), [](void*) {}, nullptr);
+                ++calls;
+            }
+        });
+        for (int i = 0; i < 12; ++i) {
+            draw(3);
+            if (g.program) { vd->rename(g.program->functions().at((size_t)roll(0, (int)g.program->functionCount() - 1)).entry, ("Name" + std::to_string(i)).c_str()); rebase(0x10000000ull * (unsigned)(1 + i % 4)); }
+            draw(2);
+            if (i == 4) { reanalyze(); ready(); }
+            if (i == 8) { clearAll(); draw(2); load(path); if (!g.program) { draw(3); press(180); ready(); } }
+        }
+        stop = true;
+        for (auto& t : threads) t.join();
+        need(calls > 100, "the threads did nothing");
+        std::printf("  %ld rounds from 4 threads while names, the base and the program changed\n", calls.load());
+    }
+    draw(3);
+    need(events(VD_EVENT_CLOSED) >= 1 && events(VD_EVENT_REBASED) >= 5, "closed " + std::to_string(events(VD_EVENT_CLOSED)) + ", rebased " + std::to_string(events(VD_EVENT_REBASED)));
+
+    const int before = runs();
+    key(ImGuiKey_F9, true, true);
+    draw(3);
+    need(runs() == before + 1 && g.status == "probe" && ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup), "its shortcut, status and message");
+    key(ImGuiKey_Escape);
+    draw(2);
+    need(!ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup), "the message stays open");
+    const auto choose = [&](const char* title) {
+        const auto now = exported<const VdApi* (VD_CALL*)()>("probe.dll", "probe_api");
+        const auto who = exported<VdPlugin* (VD_CALL*)()>("probe.dll", "probe_self");
+        if (!now || !who) { need(false, "the probe is not there"); return; }
+        now()->run_on_window(who(), nullptr, nullptr);
+        now()->run_on_window(who(), exported<VdCallback>("probe.dll", "probe_run"), (void*)title);
+        draw(3);
+    };
+    choose("window");
+    const int drawn = draws();
+    draw(20);
+    need(draws() >= drawn + 20 && rowOf(pluginRows(), "probe.dll")->running, "its window is not drawn");
+    for (int i = 0; i < 300; ++i) { click(ImVec2((float)roll(500, 920), (float)roll(260, 760)), 0); if (i % 40 == 0) type("ab%s"); }
+    need(rowOf(pluginRows(), "probe.dll")->running, "it stopped while it was clicked");
+
+    jumpTo(g.sortedFns[g.sortedFns.size() / 2]->entry);
+    draw(2);
+    key(ImGuiKey_S, true, false, true);
+    draw(40);
+    need(ImGui::FindWindowByName("###sig_maker.dll/Sig Maker") != nullptr, "Ctrl+Alt+S does not open the sig maker");
+    key(ImGuiKey_F, true, false, true);
+    draw(10);
+    need(ImGui::FindWindowByName("###sig_maker.dll/Find a signature") != nullptr, "Ctrl+Alt+F does not open the search");
+    std::vector<uint64_t> at;
+    for (int i = 0; i < 250; ++i) {
+        const auto& f = *g.sortedFns[(size_t)roll(0, (int)g.sortedFns.size() - 1)];
+        at.push_back(i % 2 ? f.entry : f.insns[(size_t)roll(0, (int)f.insns.size() - 1)].address);
+    }
+    const SignatureCheck sigs = checkSignatures(vd, at, g.image->imageData(), g.image->imageSize(), g.image->imageBase());
+    need(sigs.wrong.empty() && sigs.made > 100, "signatures: " + sigs.wrong + ", made " + std::to_string(sigs.made));
+    std::printf("  %zu signatures checked, %zu bytes on average, longest %zu, %zu places without one\n", sigs.made, sigs.made ? sigs.total / sigs.made : 0, sigs.longest, sigs.none);
+    const std::string patterns = checkPatterns();
+    need(patterns.empty(), patterns);
+
+    choose("bad window");
+    draw(3);
+    all = pluginRows();
+    need(!rowOf(all, "probe.dll")->running && rowOf(all, "probe.dll")->problem.find("Bad") != std::string::npos, "a window that crashed is still there");
+    std::printf("  %s\n", rowOf(all, "probe.dll")->problem.c_str());
+    need(rowOf(all, "sig_maker.dll")->running, "the crash took another plugin along");
+    for (const char* how : {"crash", "throw"}) {
+        reloadPlugins();
+        draw(3);
+        need(rowOf(pluginRows(), "probe.dll")->running, "it does not start again");
+        choose(how);
+        need(!rowOf(pluginRows(), "probe.dll")->running, std::string(how) + " did not turn it off");
+        std::printf("  %s\n", rowOf(pluginRows(), "probe.dll")->problem.c_str());
+    }
+    all = pluginRows();
+    for (size_t i = 0; i < all.size(); ++i) if (all[i].file == "sig_maker.dll") { switchPlugin(i, false); draw(2); need(!pluginRows()[i].running && !GetModuleHandleW((folder / "sig_maker.dll").c_str()), "off is not off"); reloadPlugins(); draw(2); need(!pluginRows()[i].running, "reload turned it on"); switchPlugin(i, true); draw(2); need(pluginRows()[i].running, "on is not on"); }
+    all = pluginRows();
+    for (size_t i = 0; i < all.size(); ++i) if (all[i].file.rfind("crash_", 0) == 0) switchPlugin(i, false);
+    draw(2);
+    for (const char* b : kBad) fs::remove(folder / (std::string(b) + ".dll"), ec);
+    for (const char* b : {"crash_unload.dll", "crash_event.dll", "other_size.dll", "text.dll", "library.dll"}) need(fs::remove(folder / b, ec), std::string(b) + " is still in use");
+    reloadPlugins();
+    draw(2);
+    need(pluginRows().size() == 2, "plugins that are gone are still listed: " + std::to_string(pluginRows().size()));
+    clearAll();
+    draw(2);
+}
+
+static void comments(const std::string& path) {
+    const auto need = [](bool ok, const std::string& what) { if (!ok) complain(("comments: " + what + " [" + g.status + "]").c_str()); };
+    load(path);
+    if (g.askPdb != App::Pdb::None || !g.program) { draw(3); press(180); ready(); }
+    g_size = ImVec2(1424, 1012);
+    g.resetLayout = true;
+    draw(2);
+    showMode(kDecompiler);
+    const auto whole = [] { std::vector<std::string> v; for (i64 r = 0; r < pseudocodeRows(); ++r) v.push_back(unmarked(pseudocodeRow(r))); return v; };
+    const auto answer = [&](const std::string& text) {
+        if (!g.openComment) return false;
+        g.openComment = false;
+        const App::Comment c = g.comment;
+        if (c.key.empty()) setComment(c.va, text); else setNote(c.fn, c.key, text);
+        return true;
+    };
+    size_t lines = 0, refused = 0, addresses = 0, keys = 0, functions = 0;
+    for (size_t f = 0; f < g.sortedFns.size() && functions < 120; f += 1 + g.sortedFns.size() / 130) {
+        const analysis::Function* fn = g.sortedFns[f];
+        if (fn->insns.size() > 1200) continue;
+        jumpTo(fn->entry);
+        showMode(kDecompiler);
+        ++functions;
+        const std::vector<std::string> before = whole();
+        for (i64 r = 0; r < (i64)before.size(); r += 1 + (i64)before.size() / 40) {
+            commentPseudocode(r);
+            if (!g.openComment) { ++refused; const std::string& s = before[(size_t)r]; need(s == "{" || s.empty() || s.rfind("//", 0) == 0 || (s == "}" && before.size() < 4), "no comment for \"" + s + "\""); continue; }
+            ++lines;
+            const bool own = g.comment.key.empty();
+            const VA va = g.comment.va;
+            (own ? addresses : keys)++;
+            need(g.comment.text.empty(), "there is a comment already");
+            answer("note " + std::to_string(r) + " \"x\" // ; \\");
+            const std::vector<std::string> now = whole();
+            bool same = now.size() == before.size();
+            for (size_t k = 0; same && k < now.size(); ++k) same = now[k] == before[k] + ((i64)k == r ? " // note " + std::to_string(r) + " \"x\" // ; \\" : "");
+            need(same, "another line than " + std::to_string(r) + " of " + fn->name + " changed: " + before[(size_t)r]);
+            if (own) {
+                const i64 row = g.listing->itemRow(va);
+                bool there = false;
+                for (i64 k = std::max<i64>(0, row - 1); k < row + 4; ++k) there |= g.listing->row(k).find("; note " + std::to_string(r) + " ") != std::string::npos && g.listing->addressOf(k) == va;
+                need(there, "it is not in the listing at " + g.program->where(va));
+                const std::string out = decomp::Decompiler(*g.program).decompile(*fn, tweaksOf(g.image->vaToRVA(fn->entry)));
+                need(out.find(before[(size_t)r] + " // note ") != std::string::npos, "it is not in the exported pseudocode");
+            }
+            commentPseudocode(r);
+            need(g.openComment && g.comment.text == "note " + std::to_string(r) + " \"x\" // ; \\", "it cannot be edited");
+            answer("");
+            need(whole() == before && g.program->comments().empty(), "it is not gone");
+        }
+    }
+    need(lines > 800 && keys > 50 && addresses > 400, "only " + std::to_string(lines) + " lines were tried");
+    std::printf("  %zu lines of %zu functions: %zu by address, %zu by their place, %zu refused\n", lines, functions, addresses, keys, refused);
+
+    const analysis::Function* fn = nullptr;
+    for (const auto* f : g.sortedFns) if (f->insns.size() > 60 && f->insns.size() < 400 && (!fn || f->insns.size() > fn->insns.size())) fn = f;
+    if (!fn) return;
+    const RVA at = g.image->vaToRVA(fn->entry);
+    const auto show = [&] { jumpTo(g.image->rvaToVA(at)); showMode(kDecompiler); draw(2); };
+    show();
+    std::vector<i64> rows;
+    for (i64 r = 0; r < pseudocodeRows(); r += 3) { commentPseudocode(r); if (answer("line " + std::to_string(r))) rows.push_back(r); }
+    const auto check = [&](const char* when) {
+        size_t right = 0;
+        for (const i64 r : rows) right += unmarked(pseudocodeRow(r)).find("// line " + std::to_string(r)) != std::string::npos;
+        need(right == rows.size(), std::string(when) + ": " + std::to_string(right) + " of " + std::to_string(rows.size()) + " comments are at their line");
+    };
+    check("set");
+    if (!g.details.vars.empty()) { const auto v = g.details.vars.back(); renameVariable(g.selectedFuncVA, v.key, "with_a_name"); check("after a new name for a variable"); renameVariable(g.selectedFuncVA, v.key, ""); }
+    rebase(0x30000000);
+    show();
+    check("after a rebase");
+    reanalyze();
+    ready();
+    show();
+    check("after analyzing again");
+    const std::string db = g_dir + "\\comments.veldb";
+    std::string err;
+    need(g.dirty && saveDatabaseTo(db, err) && !g.dirty, "saving " + err);
+    const auto all = g.program->comments();
+    load(db);
+    show();
+    check("after opening the database");
+    need(g.program->comments() == all && !all.empty(), "the database has other comments");
+    {
+        analysis::Database d;
+        analysis::PackedFile a, b;
+        need(analysis::loadDatabase(db, d, a, b, err) && d.comments == all && d.functions[at].notes.size() + d.comments.size() == rows.size(), "the database by itself " + err);
+    }
+
+    showMode(kGraph);
+    draw(3);
+    showMode(kDecompiler);
+    draw(3);
+    const ImGuiWindow* pane = ImGui::FindWindowByName("View 1");
+    click(ImVec2(pane->Pos.x + 500, pane->Pos.y + 300), 0);
+    draw(2);
+    const i64 row = g.pseudoView.caretRow();
+    for (const char* typed : {";", "/"}) {
+        commentPseudocode(row);
+        const bool can = g.openComment;
+        answer("");
+        ImGui::GetIO().AddInputCharacter((unsigned)typed[0]);
+        draw(3);
+        need(can == ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup), std::string(typed) + " does not open the dialog");
+        if (!can) break;
+        type("typed ; / here");
+        key(ImGuiKey_Enter);
+        draw(3);
+        need(!ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup) && unmarked(pseudocodeRow(row)).find("// typed ; / here") != std::string::npos, std::string("typing after ") + typed + " gave " + unmarked(pseudocodeRow(row)));
+        need(g.pseudoView.caretRow() == row, "the cursor moved");
+    }
+    for (int mode : {kLinear, kGraph}) {
+        showMode(mode);
+        jumpTo(fn->insns.empty() ? g.selectedFuncVA : g.program->function(g.selectedFuncVA)->insns[5].address, true, true);
+        g.focusPane = 0;
+        draw(3);
+        const VA va = *cursor();
+        setComment(va, "");
+        ImGui::GetIO().AddInputCharacter(';');
+        draw(3);
+        need(ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup), "; does not work in view " + std::to_string(mode));
+        type("in a view");
+        key(ImGuiKey_Enter);
+        draw(3);
+        need(g.program->comment(va) && *g.program->comment(va) == "in a view" && g.listing->row(g.listing->itemRow(va)).find("; in a view") != std::string::npos, "the comment of view " + std::to_string(mode));
+        ImGui::GetIO().AddInputCharacter(';');
+        draw(3);
+        key(ImGuiKey_A, true);
+        key(ImGuiKey_Delete);
+        key(ImGuiKey_Enter);
+        draw(3);
+        need(!g.program->comment(va), "an empty comment stays");
+    }
+    setComment(g.selectedFuncVA, "a\nb\tc\x01\x05  d   ");
+    need(g.program->comment(g.selectedFuncVA) && *g.program->comment(g.selectedFuncVA) == "a b c d", "characters that cannot be shown");
+    setComment(g.selectedFuncVA, std::string(9000, 'x'));
+    need(g.program->comment(g.selectedFuncVA)->size() == 4000, "a very long one");
+    draw(3);
+    if (g.image->sections().size() > 1) {
+        const VA data = g.image->rvaToVA(g.image->sections()[1].rva);
+        setComment(data, "in data");
+        need(g.listing->row(g.listing->rowForVA(data)).find("; in data") != std::string::npos || g.listing->row(g.listing->rowForVA(data) + 1).find("; in data") != std::string::npos || g.listing->itemRow(data) < 0 || g.listing->row(g.listing->itemRow(data)).find("; in data") != std::string::npos, "a comment at data");
+    }
+    clearAll();
+    draw(2);
+}
+
 static void large(const std::string& path) {
     load(path);
     if (g.askPdb != App::Pdb::None || !g.program) { draw(3); press(180); ready(); }
@@ -1092,7 +1561,7 @@ static void monkey(int steps) {
         else if (what < 86) key(roll(0, 1) ? ImGuiKey_F12 : ImGuiKey_F4, false, true);
         else if (what < 88) click(p, roll(3, 4));
         else if (what < 95) {
-            static const char* const kWords[] = {"t_s", "start", "180001", "1890", "sub_", "Name::x", "zzz", "0", "%s%n", "10001990", "\"", "vector", "9 9"};
+            static const char* const kWords[] = {"t_s", "start", "180001", "1890", "sub_", "Name::x", "zzz", "0", "%s%n", "10001990", "\"", "vector", "9 9", ";a note", "/another // ; one", ";", ";%s%n"};
             for (const char* c = kWords[roll(0, IM_ARRAYSIZE(kWords) - 1)]; *c; ++c) { io.AddInputCharacter(*c); if (roll(0, 2) == 0) draw(); }
             draw(2);
         } else if (what < 96) { g_size = ImVec2((float)roll(200, 2600), (float)roll(120, 1500)); draw(2); }
@@ -1126,6 +1595,18 @@ int main(int argc, char** argv) {
     if (FILE* f = std::fopen((dir / "broken.dll").string().c_str(), "wb")) { std::fputs("MZ not a program", f); std::fclose(f); }
     g_files.push_back((dir / "broken.dll").string());
 
+    fs::create_directories(dir / "plugins");
+    setPluginFolder((dir / "plugins").wstring());
+    place("test_plugins/probe.dll", "probe.dll");
+    place("plugins/sig_maker.dll", "sig_maker.dll");
+    fs::create_directories(dir / "others");
+    for (const char* n : {"probe", "crash_load", "crash_event", "crash_unload", "refuses", "second"}) {
+        const fs::path to = dir / "others" / (std::string(n) + ".dll");
+        fs::copy_file(dir / "plugins" / "probe.dll", to);
+        g_plugins.push_back(to.wstring());
+    }
+    g_plugins.push_back((dir / "broken.dll").wstring());
+
     ImGui::CreateContext();
     ImGuiIO& io = ImGui::GetIO();
     io.IniFilename = nullptr;
@@ -1140,6 +1621,7 @@ int main(int argc, char** argv) {
     addSettings();
 
     const auto finish = [&] {
+        stopPlugins();
         clearAll();
         if (g.bgThread.joinable()) g.bgThread.join();
         std::error_code ignored;
@@ -1147,6 +1629,8 @@ int main(int argc, char** argv) {
         return g_errors.empty() ? 0 : 1;
     };
     if (seed == -2) { g_doing = "following references"; for (int i = 0; i < 2; ++i) following(g_files[i]); return finish(); }
+    if (seed == -5) { g_doing = "comments"; for (int i = 0; i < 2; ++i) comments(g_files[i]); return finish(); }
+    if (seed == -4) { g_doing = "plugins"; for (int i = 0; i < 2; ++i) pluginChecks(g_files[i]); return finish(); }
     if (seed == -3) { g_doing = "strings and names"; for (int i = 0; i < 2; ++i) quotes(g_files[i]); return finish(); }
     if (seed == -1) { g_doing = "large functions"; large(g_files[0]); std::printf("  large functions done, %d complaints\n", (int)g_errors.size()); return finish(); }
     if (seed == 0) { g_doing = "long searches"; load(g_files[0]); draw(2); longSearches(); }
@@ -1159,6 +1643,10 @@ int main(int argc, char** argv) {
         for (int i = 0; i < 2; ++i) following(g_files[i]);
         g_doing = "strings and names";
         for (int i = 0; i < 2; ++i) quotes(g_files[i]);
+        g_doing = "comments";
+        for (int i = 0; i < 2; ++i) comments(g_files[i]);
+        g_doing = "plugins";
+        for (int i = 0; i < 2; ++i) pluginChecks(g_files[i]);
         g_doing = "large functions";
         for (int i = 0; i < 2; ++i) large(g_files[i]);
         g_doing = "variables";
@@ -1206,6 +1694,7 @@ int main(int argc, char** argv) {
     for (auto& t : talkers) t.join();
     if (!g_wrong.empty()) complain(("MCP: " + g_wrong).c_str());
     if (g.bgThread.joinable()) g.bgThread.join();
+    stopPlugins();
     int bad = 0;
     for (const auto& [msg, n] : g_errors) bad += n;
     std::error_code ignored;

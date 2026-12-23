@@ -19,9 +19,11 @@ inline std::string markName(u64 rva, const std::string& name) {
     return buf + name + "\x03";
 }
 
-inline std::string unmarked(const std::string& s, std::vector<Link>* links = nullptr) {
+inline constexpr char kNoteMark = '\x05';
+
+inline std::string unmarked(const std::string& s, std::vector<Link>* links = nullptr, int* note = nullptr) {
     if (links) links->clear();
-    if (s.find('\x01') == std::string::npos) return s;
+    if (s.find('\x01') == std::string::npos && s.find(kNoteMark) == std::string::npos) return s;
     std::string out;
     out.reserve(s.size());
     Link l;
@@ -35,6 +37,8 @@ inline std::string unmarked(const std::string& s, std::vector<Link>* links = nul
         } else if (s[i] == '\x03') {
             l.to = (int)out.size();
             if (links) links->push_back(l);
+        } else if (s[i] == kNoteMark) {
+            if (note) *note = (int)out.size();
         } else out += s[i];
     }
     return out;
@@ -50,9 +54,10 @@ inline bool isQuoted(const std::string& name) {
 struct Line {
     std::string       s;
     std::vector<Link> links;
+    int               note = -1;
 
     Line() = default;
-    Line(const std::string& marked) { s = unmarked(marked, &links); }
+    Line(const std::string& marked) { s = unmarked(marked, &links, &note); }
 
     const Link* linkAt(int column) const {
         for (const Link& l : links) if (column >= l.from && column < l.to) return &l;

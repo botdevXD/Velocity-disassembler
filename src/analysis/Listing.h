@@ -66,6 +66,7 @@ private:
     std::string dataRow(const Block& b, i64 r) const;
     std::string dataText(const Block& b, i64 r) const;
     std::string prefix(VA va) const;
+    std::string noteAt(VA va) const;
     std::string name(VA va) const;
     std::string ref(VA va) const;
     size_t itemSize(const Block& b, size_t i) const;

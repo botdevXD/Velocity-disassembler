@@ -31,6 +31,9 @@ public:
     std::vector<Variable> variables() const;
     std::vector<Field>    fields() const;
     const std::vector<std::pair<VA, u32>>& places() const { return places_; }
+    const std::vector<std::pair<u32, std::string>>& declared() const { return declared_; }
+    u32                   head() const { return head_; }
+    u32                   body() const { return body_; }
     std::vector<Arg>      args() const;
     std::string           returnType() const { return isBool_ ? "bool" : typeName(ret_); }
     std::string           returnWhere() const;
@@ -117,7 +120,8 @@ private:
     const ir::Stmt* caught_ = nullptr;
     void here(const std::vector<const ir::Stmt*>& all);
     std::vector<std::pair<VA, u32>> places_;
-    u32 row_ = 0;
+    u32 row_ = 0, head_ = 0, body_ = 0;
+    std::vector<std::pair<u32, std::string>> declared_;
     void        line(int depth, const std::string& s);
 
     std::string typeName(const CType& t) const;

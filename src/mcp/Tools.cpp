@@ -465,7 +465,7 @@ struct Tools::Impl {
         for (size_t at = 0; at < marked.size();) {
             const size_t e = std::min(marked.find('\n', at), marked.size());
             const Line line(marked.substr(at, e - at));
-            for (int i = 0; i < (int)line.s.size();) {
+            for (int i = 0, last = line.note >= 0 ? line.note : (int)line.s.size(); i < last;) {
                 int from = i, to = i;
                 const std::string w = line.wordAt(i, &from, &to);
                 if (!w.empty() && !isQuoted(w)) if (const auto va = wordAddress(o, w); va && seen.insert(*va).second) refs->add(reference(o, *va, line.s.substr(from, to - from)));
@@ -511,6 +511,7 @@ struct Tools::Impl {
                 if (in.address == f.entry) l.set("label", o.program.nameForVA(f.entry));
                 else if (const auto* b = f.block(in.address); b && std::any_of(b->preds.begin(), b->preds.end(), [&](VA p) { const auto* x = f.block(p); return !x || x->end != b->start || x->succs.size() > 1; }))
                     l.set("label", nameOf(o, in.address));
+                if (const std::string* note = o.program.comment(in.address)) l.set("comment", *note);
                 if (const auto to2 = targets(o, dis, in); !to2.empty()) {
                     Json refs = Json::list();
                     for (const VA va : to2) refs.add(reference(o, va));
@@ -1025,6 +1026,30 @@ struct Tools::Impl {
         return out;
     }
 
+    Json setComments(const Json& a, Call& c) {
+        struct Item { std::string at, text, why; VA va = 0; };
+        std::vector<Item> items;
+        for (const Json& x : objects(a, "items", "addr")) items.push_back({text(x, "addr", ""), text(x, "comment", ""), {}, 0});
+        if (items.empty()) throw Error("\"items\" needs [{addr, comment}]");
+        reading(c, [&](const Open& o) {
+            for (Item& i : items) {
+                i.why.clear();
+                try { i.va = address(o, i.at); if (!o.image.vaInImage(i.va)) throw Error(i.at + " is not in the program"); } catch (const Error& e) { i.why = e.what(); }
+            }
+            return Json();
+        });
+        std::vector<std::pair<VA, std::string>> good;
+        for (const Item& i : items) if (i.why.empty()) good.push_back({i.va, i.text});
+        if (!good.empty()) host.comment(good);
+        Json out = Json::list();
+        for (const Item& i : items) {
+            Json r = Json().set("addr", i.va ? hex(i.va) : i.at).set("comment", i.text);
+            if (!i.why.empty()) r.set("error", i.why); else r.set("ok", true);
+            out.add(std::move(r));
+        }
+        return Json().set("result", std::move(out));
+    }
+
     Json rename(const Json& a, Call& c) {
         std::optional<Json> inside;
         const Json* batch = a.get("batch");
@@ -1182,6 +1207,8 @@ Tools::Tools(Host& host) : impl_(std::make_unique<Impl>(host)) {
     add("jump_to", "Show an address to the user in the window.", addr, {"addr"}, &Impl::jump, true);
     add("rename", "Rename functions, global variables and the variables and parameters of functions. An empty name brings the default one back.",
         R"("batch":{"type":"object","properties":{"func":{"type":"array","items":{"type":"object","properties":{"addr":{"type":"string","description":"Function address or name"},"name":{"type":"string","description":"New name"}},"required":["addr","name"]}},"data":{"type":"array","items":{"type":"object","properties":{"old":{"type":"string","description":"Current name or address"},"new":{"type":"string","description":"New name"}},"required":["old","new"]}},"local":{"type":"array","items":{"type":"object","properties":{"func_addr":{"type":"string","description":"Address or name of the function"},"old":{"type":"string","description":"Current name in the pseudocode, like v5 or a1"},"new":{"type":"string","description":"New name"}},"required":["func_addr","old","new"]}},"dry_run":{"type":"boolean","description":"Only check"}},"description":"What to rename"})", {"batch"}, &Impl::rename, true);
+    add("set_comments", "Set comments at addresses. They show in the disassembly, the graph and the pseudocode. An empty comment deletes one.",
+        R"("items":{"type":"array","items":{"type":"object","properties":{"addr":{"type":"string","description":"Address or name"},"comment":{"type":"string","description":"The comment, one line"}},"required":["addr","comment"]},"description":"What to comment"})", {"items"}, &Impl::setComments, true);
     add("idb_save", "Save the database with the names. Never writes over any other file than the open database.", R"("path":{"type":"string","description":"Where to, when not to the usual place; ends with .veldb"})", {}, &Impl::save, true);
 }
 

@@ -30,6 +30,7 @@ constexpr ImU32 kGreen   = rgb(0x34D399);
 constexpr ImU32 kRed     = rgb(0xFB7185);
 constexpr ImU32 kKeyword = rgb(0xB69DF8);
 constexpr ImU32 kDots    = rgb(0x232328);
+constexpr ImU32 kComment = rgb(0xF2D98D);
 }
 
 struct Fonts {
@@ -84,6 +85,7 @@ void drawC(const Pen& pen, ImVec2 at, const Line& line, const NameKind& kind);
 void drawListing(const Pen& pen, ImVec2 at, const Line& line, const NameKind& kind, bool address = true);
 
 std::string shortWord(const std::string& word);
+bool commentTyped();
 
 struct LitWords {
     std::array<std::string, 8> words;

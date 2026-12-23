@@ -1,5 +1,6 @@
 #include <winsock2.h>
 #include "gui/App.h"
+#include "gui/Plugins.h"
 #include "gui/Window.h"
 #include "imgui_internal.h"
 #include "mcp/Server.h"
@@ -37,6 +38,8 @@ Change::~Change() {
 }
 
 void programOpened() { ++g_programs; }
+u64  programsOpened() { return g_programs; }
+std::shared_lock<std::shared_mutex> holdProgram() { return std::shared_lock(g_reading); }
 
 bool readProgram(const std::atomic<bool>& stop, const std::function<void()>& read) {
     while (!stop) {
@@ -158,6 +161,18 @@ public:
         return why;
     }
 
+    void comment(const std::vector<std::pair<VA, std::string>>& comments) override {
+        onWindow([&] {
+            if (!g.program || !g.listing) throw mcp::Error("No program is open");
+            {
+                const Change change;
+                for (const auto& [va, text] : comments) g.program->setComment(g.image->vaToRVA(va), text);
+            }
+            commentsChanged();
+            g.status = counted(comments.size()) + (comments.size() == 1 ? " comment" : " comments") + " set through MCP";
+        });
+    }
+
     std::string save(const std::string& path) override {
         std::string where;
         onWindow([&] {
@@ -184,6 +199,7 @@ static WindowHost  g_host;
 static mcp::Server g_server{g_host};
 McpSettings        mcpSettings;
 AnalysisSettings   analysisSettings;
+static char        g_pluginSection;
 
 int threadsHere() { return std::max(2, (int)std::thread::hardware_concurrency()); }
 
@@ -215,10 +231,11 @@ void addSettings() {
     h.TypeName = "Velocity";
     h.TypeHash = ImHashStr(h.TypeName);
     h.ReadOpenFn = [](ImGuiContext*, ImGuiSettingsHandler*, const char* name) -> void* {
-        return !std::strcmp(name, "MCP") ? (void*)&mcpSettings : !std::strcmp(name, "Analysis") ? (void*)&analysisSettings : nullptr;
+        return !std::strcmp(name, "MCP") ? (void*)&mcpSettings : !std::strcmp(name, "Analysis") ? (void*)&analysisSettings : !std::strcmp(name, "Plugins") ? (void*)&g_pluginSection : nullptr;
     };
     h.ReadLineFn = [](ImGuiContext*, ImGuiSettingsHandler*, void* of, const char* line) {
         int n = 0;
+        if (of == &g_pluginSection) return readPluginSetting(line);
         if (of == &analysisSettings) {
             if (std::sscanf(line, "Threads=%d", &n) == 1 && n >= 0) analysisSettings.threads = std::min(n, threadsHere());
             return;
@@ -229,6 +246,7 @@ void addSettings() {
     h.WriteAllFn = [](ImGuiContext*, ImGuiSettingsHandler* own, ImGuiTextBuffer* out) {
         out->appendf("[%s][MCP]\nPort=%d\nAutostart=%d\n\n", own->TypeName, mcpSettings.port, mcpSettings.autostart ? 1 : 0);
         out->appendf("[%s][Analysis]\nThreads=%d\n\n", own->TypeName, analysisSettings.threads);
+        writePluginSettings(*out, own->TypeName);
     };
     ImGui::AddSettingsHandler(&h);
 }

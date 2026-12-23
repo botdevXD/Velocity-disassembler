@@ -24,12 +24,14 @@ struct Database {
         std::vector<std::string> plain;
         std::vector<Number>      numbers;
         std::map<std::string, std::string> variables;
+        std::map<std::string, std::string> notes;
     };
     std::string                  source;
     VA                           base = 0;
     RVA                          cursor = 0;
     std::map<RVA, std::string>   names;
     std::map<RVA, FunctionEdits> functions;
+    std::map<RVA, std::string>   comments;
     std::vector<Number>          numbers;
 };
 

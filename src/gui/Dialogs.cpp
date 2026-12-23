@@ -1,5 +1,6 @@
 #include "gui/App.h"
 #include "gui/Window.h"
+#include "gui/Plugins.h"
 #include "imgui_internal.h"
 #include <algorithm>
 #include <cstdio>
@@ -112,6 +113,36 @@ static void drawRename() {
         }
     }
     if (cancel || (ok && why.empty())) ImGui::CloseCurrentPopup();
+    end();
+}
+
+static void drawComment() {
+    static char buf[4096];
+    if (g.openComment && !ImGui::IsKeyDown(ImGuiKey_Semicolon) && !ImGui::IsKeyDown(ImGuiKey_Slash)) {
+        g.openComment = false;
+        std::snprintf(buf, sizeof buf, "%s", g.comment.text.c_str());
+        ImGui::OpenPopup("Comment");
+    }
+    if (!begin("Comment", 560)) return;
+    if (!g.program) { ImGui::CloseCurrentPopup(); end(); return; }
+    {
+        FontScope f(fonts.mono, 12);
+        dim(fit(fonts.mono, 12, g.comment.where, px(520)));
+    }
+    ImGui::SetNextItemWidth(-FLT_MIN);
+    if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
+    bool ok = ImGui::InputTextWithHint("##comment", "Your comment", buf, sizeof buf, ImGuiInputTextFlags_EnterReturnsTrue);
+    ok |= pushButton("OK", true, 90);
+    ImGui::SameLine();
+    bool cancel = false, gone = false;
+    if (!g.comment.text.empty()) { gone = pushButton("Delete", false, 90); ImGui::SameLine(); }
+    cancel = pushButton("Cancel", false, 90) || escape();
+    if (gone) buf[0] = 0;
+    if ((ok || gone) && g.comment.text != buf) {
+        if (g.comment.key.empty()) setComment(g.comment.va, buf);
+        else setNote(g.comment.fn, g.comment.key, buf);
+    }
+    if (ok || gone || cancel) ImGui::CloseCurrentPopup();
     end();
 }
 
@@ -404,7 +435,7 @@ static void drawAbout() {
     dim("Disassembler and decompiler for 32-bit and 64-bit Windows and Intel Mac programs, by CG & Claude.");
     static const char* const kKeys[][2] = {
         {"G", "Go to an address, RVA or name"}, {"Esc, Ctrl+Enter", "Back, forward"}, {"Space", "Graph / linear"},
-        {"Tab, F5", "Decompiler and back"},     {"N", "Rename, variables too"},                     {"X", "References to a name"},
+        {"Tab, F5", "Decompiler and back"},     {"N", "Rename, variables too"}, {"; or /", "Comment"},                     {"X", "References to a name"},
         {"H", "Constant in hex / decimal"},     {"Double click", "Jump to a name"},  {"Ctrl+C, Ctrl+A", "Copy, select all"},
         {"Ctrl+F", "Filter names or strings"},  {"Shift+F12, Shift+F4", "Strings, names"},            {"Ctrl+S", "Save the database"},
         {"Ctrl+wheel", "Zoom the graph"},       {"Alt+T, I, B", "Search text, values, bytes"}, {"Ctrl+T, I, B", "Find the next one"},
@@ -425,9 +456,56 @@ static void drawAbout() {
     end();
 }
 
+static void drawPluginManager() {
+    if (takePluginManager()) ImGui::OpenPopup("Plugins");
+    if (!begin("Plugins", 620)) return;
+    const std::vector<PluginRow> all = pluginRows();
+    if (all.empty()) dim("No plugins yet. Put their .dll files into the plugins folder and press Reload.");
+    const float most = ImGui::GetMainViewport()->Size.y * 0.5f;
+    ImGui::SetNextWindowSizeConstraints(ImVec2(0, 0), ImVec2(FLT_MAX, most));
+    if (!all.empty() && ImGui::BeginChild("all", ImVec2(0, 0), ImGuiChildFlags_AutoResizeY)) {
+        for (size_t i = 0; i < all.size(); ++i) {
+            const PluginRow& r = all[i];
+            ImGui::PushID((int)i);
+            if (i) ImGui::Separator();
+            bool on = r.on;
+            if (ImGui::Checkbox((r.name + (r.version.empty() ? "" : " " + r.version)).c_str(), &on)) switchPlugin(i, on);
+            ImGui::Indent(px(26));
+            if (!r.about.empty()) ImGui::TextWrapped("%s", r.about.c_str());
+            dim((r.author.empty() ? "" : "By " + r.author + ". ") + r.path);
+            if (r.on && !r.running) complain(r.problem.empty() ? "Not running" : r.problem);
+            for (const std::string& n : r.notes) complain("No shortcut for " + n);
+            ImGui::Unindent(px(26));
+            ImGui::PopID();
+        }
+        ImGui::Dummy(ImVec2(0, px(3)));
+    }
+    if (!all.empty()) ImGui::EndChild();
+    if (pushButton("Close", true, 90) || escape()) ImGui::CloseCurrentPopup();
+    ImGui::SameLine();
+    if (pushButton("Reload", false, 90)) reloadPlugins();
+    ImGui::SameLine();
+    if (pushButton("Load plugin...", false, 120)) askLoadPlugin();
+    ImGui::SameLine();
+    if (pushButton("Open folder", false, 110)) openPluginFolder();
+    end();
+}
+
+static void drawPluginMessage() {
+    static std::string from, text;
+    constexpr const char* kTitle = "Message from a plugin";
+    if (!ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup) && pluginMessage(from, text)) ImGui::OpenPopup(kTitle);
+    if (!begin(kTitle, 420)) return;
+    dim(from);
+    ImGui::TextWrapped("%s", text.c_str());
+    if (pushButton("OK", true, 90) || escape() || ImGui::IsKeyPressed(ImGuiKey_Enter, false)) ImGui::CloseCurrentPopup();
+    end();
+}
+
 void drawDialogs() {
     drawRebase();
     drawRename();
+    drawComment();
     drawLeave();
     drawDatabase();
     drawPdb();
@@ -438,6 +516,8 @@ void drawDialogs() {
     drawFindValue();
     drawFindBytes();
     drawSearching();
+    drawPluginManager();
+    drawPluginMessage();
 }
 
 }

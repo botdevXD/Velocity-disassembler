@@ -16,7 +16,7 @@ You get two programs:
 - Windows PE files (`.exe`, `.dll`), 32-bit and 64-bit
 - Mac Mach-O files (programs, `.dylib`, universal files) with Intel code
 - PDB files: names, types, parameters and structures from the debug information. The app offers the matching PDB when it finds one
-- Databases (`.veldb`) that keep your names, the base address, the PDB and the program itself in one file
+- Databases (`.veldb`) that keep your names, comments, the base address, the PDB and the program itself in one file
 
 **Views**
 
@@ -31,6 +31,7 @@ You get two programs:
 **Working in it**
 
 - Rename functions, globals, variables and parameters
+- Comments in the pseudocode, the linear view and the graph. A comment at an address shows in all three, and lines without one, like `else` or the declaration of a variable, can have a comment too
 - Double click a name to go to it, with back and forward. A reference takes you to its instruction and to the matching line of the pseudocode
 - Go to any address, RVA or name
 - Rebase the program: addresses and generated names follow
@@ -48,6 +49,11 @@ You get two programs:
 
 - A 160 MB program with 365,000 functions and 26 million instructions opens in 1 to 1.5 seconds on a Ryzen 9 5950X with 16 threads
 - Analysis and export run on several threads. The default is half of your logical processors, change it in **Analysis > Threads...**
+
+**Plugins**
+
+- Write your own plugins as DLLs with the [SDK](sdk/README.md). They can read the program, add commands and shortcuts and show their own windows
+- A sig maker comes with it: byte signatures for an instruction, a function or the places that refer to it, in four formats, and a search for signatures
 
 **MCP server**
 
@@ -68,7 +74,7 @@ You need:
 2. Choose a configuration: **x64 Release** for normal use. There is also **x64 Debug**, **x86 Release** and **x86 Debug**.
 3. Pick `velocity_dism.exe` as the startup item and press F5, or use **Build > Build All**.
 
-The programs end up in `out\build\x64-release\bin`, or the folder with the name of the configuration you chose.
+The programs end up in `out\build\x64-release\bin`, or the folder with the name of the configuration you chose. Plugins are in `plugins` next to them.
 
 ### Command line
 
@@ -82,7 +88,7 @@ cmake -S . -B build
 cmake --build build --config Release --parallel
 ```
 
-The programs end up in `build\bin\Release`. They need no other files, so you can copy them anywhere.
+The programs end up in `build\bin\Release`. They need no other files, so you can copy them anywhere. Take the `plugins` folder along if you want the sig maker.
 
 A 64-bit build opens 32-bit programs too. The 32-bit build (add `-A Win32` to the first command) gives the same results, but Windows lets it use 4 GB of memory at most. A program that needs more gives an error message instead of opening.
 
@@ -109,11 +115,13 @@ To add a PDB, drop it on the window or use **File > Load PDB file...**. It stays
 | Space | Graph / linear |
 | F5, Tab | Pseudocode and back |
 | N | Rename |
+| ; or / | Comment |
 | X | References to the name under the cursor |
 | Ctrl+X | References to the function |
 | H | Constant in hex / decimal |
 | Shift+F12 | Strings |
 | Shift+F4 | Names: vftables, type descriptors and the rest of the RTTI |
+| Ctrl+Alt+S, Ctrl+Alt+F | Make a signature, find a signature (sig maker plugin) |
 | Ctrl+F | Filter names or strings |
 | Alt+T, Alt+I, Alt+B | Search text, a value, bytes |
 | Ctrl+T, Ctrl+I, Ctrl+B | Find the next one |
@@ -142,6 +150,7 @@ velocity_dism_cli.exe program.exe --decompile 0x140001000
 | `--pdb FILE` | Use a PDB, `auto` takes the matching one next to the program |
 | `--rebase 0xBASE` | Move the image first |
 | `--rename 0xVA NAME` | Name an address |
+| `--comment 0xVA TEXT` | Write a comment at an address |
 | `--save-db FILE` | Save a database |
 | `--export-c FILE` | Pseudocode of all functions |
 | `--export-asm FILE` | Disassembly of the whole program |
@@ -165,7 +174,7 @@ There are 28 tools:
 - **Code:** `decompile`, `disasm`, `analyze_function`, `basic_blocks`, `callees`, `callgraph`, `xrefs_to`
 - **Search:** `find`, `find_regex`, `find_bytes`, `search_text`, `make_signature`
 - **Data:** `get_bytes`, `get_int`, `get_string`, `get_global_value`, `int_convert`
-- **The window:** `get_cursor`, `jump_to`, `rename`, `idb_save`
+- **The window:** `get_cursor`, `jump_to`, `rename`, `set_comments`, `idb_save`
 
 ## Limits
 

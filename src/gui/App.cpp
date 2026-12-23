@@ -1,5 +1,6 @@
 #include "gui/App.h"
 #include "gui/Window.h"
+#include "gui/Plugins.h"
 #include "core/Failure.h"
 #include "debug/DebugInfo.h"
 #include "imgui_internal.h"
@@ -11,6 +12,7 @@
 #include <fstream>
 #include <windows.h>
 #include <commdlg.h>
+#include <shellapi.h>
 
 #pragma comment(lib, "comdlg32.lib")
 
@@ -127,6 +129,7 @@ static void analyzeInto(Job& job, AnalysisResult* r, bool& handed) {
     if (r->restore) {
         r->program->rebase(r->db.base, r->pool.get());
         r->program->setNames(r->db.names);
+        r->program->setComments(r->db.comments);
     }
     r->listing = std::make_unique<analysis::Listing>(*r->program, r->pool.get());
     const auto& imps = r->image->imports();
@@ -451,16 +454,8 @@ static i64 linearRowOf(VA va, bool exact = false) {
 
 i64 pseudocodeRowOf(VA va, bool exact) {
     const analysis::Function* fn = g.pseudocode.empty() ? nullptr : g.program->function(g.selectedFuncVA);
-    const auto& all = g.details.places;
-    if (!fn || all.empty() || (va == fn->entry && !exact)) return -1;
-    const auto at = [&](VA v) { return std::lower_bound(all.begin(), all.end(), v, [](const auto& p, VA x) { return p.first < x; }); };
-    const auto it = at(va);
-    if (it != all.end() && it->first == va) return it->second;
-    auto b = std::upper_bound(fn->blocks.begin(), fn->blocks.end(), va, [](VA v, const analysis::BasicBlock& x) { return v < x.start; });
-    if (b == fn->blocks.begin() || va >= (--b)->end) return -1;
-    if (it != all.end() && it->first < b->end) return it->second;
-    if (it != all.begin() && std::prev(it)->first >= b->start) return std::prev(it)->second;
-    return it != all.end() ? it->second : all.back().second;
+    if (!fn || (va == fn->entry && !exact)) return -1;
+    return decomp::rowOf(*fn, g.details, va);
 }
 
 static VA addressOfPseudo(i64 row) {
@@ -527,6 +522,19 @@ static void decompileShown(const analysis::Function& fn, bool again = false) {
     showPseudocode("// Decompiling " + std::to_string(fn.insns.size()) + " instructions...\n", fn.entry);
 }
 
+static void collectNotes() {
+    g.notes.clear();
+    const analysis::Function* fn = g.program && !g.pseudocode.empty() ? g.program->function(g.selectedFuncVA) : nullptr;
+    if (fn) g.notes = decomp::notesOf(*g.program, *fn, g.details, tweaksOf(g.image->vaToRVA(fn->entry)));
+}
+
+static std::string noteOnRow(i64 r) {
+    std::string out;
+    auto it = std::lower_bound(g.notes.begin(), g.notes.end(), r, [](const decomp::Note& n, i64 v) { return (i64)n.row < v; });
+    for (; it != g.notes.end() && (i64)it->row == r; ++it) out += (out.empty() ? " " + std::string(1, kNoteMark) + "// " : "; ") + it->text;
+    return out;
+}
+
 static void showPseudocode(std::string text, VA fn) {
     auto it = g.edits.find(g.image->vaToRVA(fn));
     g.pseudocode = std::move(text);
@@ -537,6 +545,7 @@ static void showPseudocode(std::string text, VA fn) {
     for (i64 r = 0; r + 1 < (i64)g.pseudoRows.size() && g.signature.empty(); ++r)
         if (std::string line = pseudoLine(r); line.compare(0, 2, "//") != 0) g.signature = unmarked(line);
     if (it != g.edits.end() && !(g_decompiling && !g_decompiling->again)) placeNumbers(it->second);
+    collectNotes();
 }
 
 i64 pseudocodeRows() { return g.pseudocode.empty() ? 0 : (i64)g.pseudoRows.size() - 1; }
@@ -544,7 +553,8 @@ i64 pseudocodeRows() { return g.pseudocode.empty() ? 0 : (i64)g.pseudoRows.size(
 std::string pseudocodeRow(i64 r) {
     std::string line = pseudoLine(r);
     auto it = g.edits.find(g.image->vaToRVA(g.selectedFuncVA));
-    return it == g.edits.end() ? line : withBases(std::move(line), r, it->second.numbers, false);
+    if (it != g.edits.end()) line = withBases(std::move(line), r, it->second.numbers, false);
+    return g.notes.empty() ? line : line + noteOnRow(r);
 }
 
 std::string listingRow(i64 r) { return withBases(g.listing->markedRow(r), r, g.asmNumbers, true); }
@@ -753,11 +763,57 @@ void renameFromView(const std::string& word, int mode) {
 void renamed() {
     g.dirty = true;
     g.symbolsDirty = g.typeNamesDirty = true;
+    pluginRenamed();
     if (const analysis::Function* fn = g.pseudocode.empty() ? nullptr : g.program->function(g.selectedFuncVA)) {
         decompileShown(*fn, true);
         g.pseudoView.refresh((i64)g.pseudoRows.size() - 1);
     }
     if (g.graphFor) g.graph.refresh();
+}
+
+static void askComment(VA va, VA fn, const std::string& key, const std::string& text, const std::string& where) {
+    g.comment = {va, fn, key, text, where};
+    g.openComment = true;
+}
+
+void commentAddress(VA va) {
+    if (!g.program || !g.listing || !g.image->vaInImage(va)) { g.status = "There is no address on this line"; return; }
+    const std::string* now = g.program->comment(va);
+    askComment(va, 0, {}, now ? *now : std::string(), g.program->where(va));
+}
+
+void commentPseudocode(i64 row) {
+    const analysis::Function* fn = g.program && !g.pseudocode.empty() ? g.program->function(g.selectedFuncVA) : nullptr;
+    decomp::Note at;
+    if (!fn || row < 0 || !decomp::notePlace(*g.program, *fn, g.details, (u32)row, at)) { g.status = "This line cannot have a comment"; return; }
+    const decomp::Note* now = nullptr;
+    for (const decomp::Note& n : g.notes) if (n.row == at.row && (!now || (n.va == at.va && n.key == at.key))) now = &n;
+    if (now) at = *now;
+    std::string line = unmarked(pseudoLine(row));
+    line.erase(0, std::min(line.find_first_not_of(' '), line.size()));
+    if (at.key.empty()) askComment(at.va, 0, {}, at.text, line);
+    else askComment(0, fn->entry, at.key, at.text, line);
+}
+
+void commentsChanged() {
+    g.dirty = true;
+    collectNotes();
+    if (g.graphFor) g.graph.refresh();
+    pluginCommented();
+}
+
+void setComment(VA va, const std::string& text) {
+    { const Change change; g.program->setComment(g.image->vaToRVA(va), text); }
+    commentsChanged();
+}
+
+void setNote(VA fn, const std::string& key, const std::string& text) {
+    {
+        const Change change;
+        auto& notes = g.edits[g.image->vaToRVA(fn)].tweaks.notes;
+        if (std::string s = analysis::cleanComment(text); s.empty()) notes.erase(key); else notes[key] = std::move(s);
+    }
+    commentsChanged();
 }
 
 static void variablesChanged(VA fn) {
@@ -817,6 +873,11 @@ void handleCodeEvent(const CodeView::Event& ev, bool pseudo) {
     using Action = CodeView::Action;
     if (!ev.message.empty()) g.status = ev.message;
     if (ev.action == Action::None) return;
+    if (ev.action == Action::Comment) {
+        if (pseudo) commentPseudocode(ev.row);
+        else commentAddress(g.listing->addressOf(ev.row).value_or(~VA(0)));
+        return;
+    }
     if (ev.action == Action::Rename) { renameFromView(ev.word, pseudo ? kDecompiler : kLinear); return; }
     if (ev.action == Action::Number) {
         const Change change;
@@ -838,6 +899,7 @@ void handleGraphEvent(const GraphView::Event& ev) {
         case Action::None: return;
         case Action::Select: g.disasmView.scrollTo(g.listing->rowForVA(ev.va)); return;
         case Action::Rename: renameFromView(ev.word, kGraph); return;
+        case Action::Comment: commentAddress(ev.va); return;
         case Action::Number:
             if (const i64 r = g.listing->itemRow(ev.va); r >= 0) { flipNumber(g.asmNumbers, r, ev.index, g.listing->markedRow(r), true); g.graph.refresh(); }
             return;
@@ -904,6 +966,7 @@ static analysis::Database collectEdits() {
     db.source = g.sourcePath;
     db.base   = g.image->imageBase();
     db.names  = g.program->names();
+    db.comments = g.program->comments();
     db.cursor = currentPlace().at;
     for (const auto& [rva, e] : g.edits) {
         analysis::Database::FunctionEdits f;
@@ -912,7 +975,8 @@ static analysis::Database collectEdits() {
         for (const auto& [r, line] : e.numbers)
             for (const auto& [i, b] : line) f.numbers.push_back({(u64)r, (u32)i, b.hex, b.value});
         f.variables = e.tweaks.names;
-        if (!f.plain.empty() || !f.numbers.empty() || !f.variables.empty()) db.functions[rva] = std::move(f);
+        f.notes = e.tweaks.notes;
+        if (!f.plain.empty() || !f.numbers.empty() || !f.variables.empty() || !f.notes.empty()) db.functions[rva] = std::move(f);
     }
     for (const auto& [r, line] : g.asmNumbers)
         if (auto va = g.listing->addressOf(r))
@@ -925,6 +989,7 @@ static void applyEdits(const analysis::Database& db) {
         auto& e = g.edits[rva];
         e.tweaks.plain.insert(f.plain.begin(), f.plain.end());
         e.tweaks.names = f.variables;
+        e.tweaks.notes = f.notes;
         e.saved = f.numbers;
     }
     for (const auto& n : db.numbers) {
@@ -973,6 +1038,26 @@ bool saveDatabaseTo(const std::string& path, std::string& err) {
     g.dirty  = false;
     g.status = "Saved " + path;
     return true;
+}
+
+void askLoadPlugin() {
+    wchar_t buf[MAX_PATH * 4] = L"";
+    OPENFILENAMEW ofn = {};
+    ofn.lStructSize = sizeof ofn;
+    ofn.hwndOwner = window::handle();
+    ofn.lpstrFilter = L"Plugins (*.dll)\0*.dll\0";
+    ofn.lpstrFile = buf;
+    ofn.nMaxFile = (DWORD)std::size(buf);
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR;
+    ofn.lpstrTitle = L"Load plugin";
+    if (GetOpenFileNameW(&ofn)) loadPlugin(buf);
+}
+
+void openPluginFolder() {
+    std::error_code ec;
+    std::filesystem::create_directories(pluginFolder(), ec);
+    if (ec) { g.status = "The plugins folder could not be made: " + ec.message(); return; }
+    ShellExecuteW(window::handle(), L"open", pluginFolder().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
 }
 
 void exportC() {

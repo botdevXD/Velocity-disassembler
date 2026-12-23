@@ -18,6 +18,7 @@
 #include <memory>
 #include <optional>
 #include <set>
+#include <shared_mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -133,6 +134,10 @@ struct App {
     Pdb         askPdb = Pdb::None;
     std::string pdbPath;
 
+    struct Comment { VA va = 0, fn = 0; std::string key, text, where; };
+    Comment     comment;
+    std::vector<decomp::Note> notes;
+    bool        openComment = false;
     bool        openRename = false, openGoto = false, openRebase = false, openAbout = false, openMcp = false, openThreads = false;
     VA          renameVA = 0;
     std::string renameFrom;
@@ -206,6 +211,11 @@ std::optional<VA> parseTarget(const std::string& text);
 void askRename(VA va, const std::string& name);
 void renameFromView(const std::string& word, int mode);
 void renamed();
+void commentPseudocode(i64 row);
+void commentAddress(VA va);
+void setComment(VA va, const std::string& text);
+void setNote(VA fn, const std::string& key, const std::string& text);
+void commentsChanged();
 const decomp::Variable* variableNamed(const std::string& word);
 void askRename(const decomp::Variable& v);
 void setVariable(VA fn, const std::string& key, const std::string& name);
@@ -242,6 +252,8 @@ struct Change {
     Change& operator=(const Change&) = delete;
 };
 void programOpened();
+u64  programsOpened();
+std::shared_lock<std::shared_mutex> holdProgram();
 bool readProgram(const std::atomic<bool>& stop, const std::function<void()>& read);
 void interruptDecompiling();
 void finishDecompiling();

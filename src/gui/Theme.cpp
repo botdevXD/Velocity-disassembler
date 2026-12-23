@@ -393,6 +393,19 @@ static void put(const Pen& pen, ImVec2 at, const std::string& s, size_t a, size_
     if (b > a) pen.dl->AddText(pen.font, pen.size, ImVec2(at.x + a * pen.cw, at.y), color, s.c_str() + a, s.c_str() + b);
 }
 
+static void putRest(const Pen& pen, ImVec2 at, const Line& line, size_t from) {
+    const size_t note = line.note >= 0 ? std::clamp((size_t)line.note, from, line.s.size()) : line.s.size();
+    put(pen, at, line.s, from, note, col::kDim);
+    put(pen, at, line.s, note, line.s.size(), col::kComment);
+}
+
+bool commentTyped() {
+    const ImGuiIO& io = ImGui::GetIO();
+    if (io.KeyCtrl || io.KeyAlt || io.WantTextInput) return false;
+    for (const ImWchar c : io.InputQueueCharacters) if (c == ';' || c == '/') return true;
+    return false;
+}
+
 static ImU32 linkColor(const Name k) { return k == Name::Data ? col::kOrange : col::kLilac; }
 
 static size_t wordEnd(const Line& line, size_t i) {
@@ -408,7 +421,7 @@ void drawAsm(const Pen& pen, ImVec2 at, const Line& line, size_t from, const Nam
     for (size_t i = from; i < s.size();) {
         const char ch = s[i];
         if (ch == ' ') { ++i; continue; }
-        if (ch == ';') { put(pen, at, s, i, s.size(), col::kDim); return; }
+        if (ch == ';') { putRest(pen, at, line, i); return; }
         size_t e = i;
         ImU32  c = col::kText2;
         if (const Link* l = line.linkAt((int)i)) {
@@ -454,7 +467,7 @@ void drawC(const Pen& pen, ImVec2 at, const Line& line, const NameKind& kind) {
     for (size_t i = 0; i < s.size();) {
         const char ch = s[i];
         if (ch == ' ') { ++i; continue; }
-        if (ch == '/' && i + 1 < s.size() && s[i + 1] == '/') { put(pen, at, s, i, s.size(), col::kDim); return; }
+        if (ch == '/' && i + 1 < s.size() && s[i + 1] == '/') { putRest(pen, at, line, i); return; }
         size_t e = i;
         ImU32  c = col::kText2;
         if (const Link* l = line.linkAt((int)i)) { e = (size_t)l->to; c = isQuoted(s.substr(i, 2)) ? col::kGreen : linkColor(kind ? kind(markName(l->rva, {})) : Name::None); }

@@ -6,6 +6,7 @@
 #include "analysis/Program.h"
 #include "core/Failure.h"
 #include "core/Log.h"
+#include "core/Names.h"
 #include "core/ThreadPool.h"
 #include "core/Types.h"
 #include "decompiler/Decompiler.h"
@@ -147,7 +148,7 @@ static void printStrings(const analysis::Program& prog, ThreadPool& pool, const 
 static decomp::Tweaks tweaksOf(const analysis::Database& db, const analysis::Program& prog, const analysis::Function& fn) {
     const auto it = db.functions.find(prog.image()->vaToRVA(fn.entry));
     if (it == db.functions.end()) return {};
-    return {{it->second.plain.begin(), it->second.plain.end()}, it->second.variables};
+    return {{it->second.plain.begin(), it->second.plain.end()}, it->second.variables, it->second.notes};
 }
 
 static void exportC(analysis::Program& prog, const analysis::Database& db, ThreadPool& pool, const std::string& path) {
@@ -328,6 +329,7 @@ static int run(int argc, char** argv) {
         std::printf("  --pdb FILE         take names and types from this PDB (\"auto\": the matching one next to the program)\n");
         std::printf("  --rebase 0xBASE    move the image before printing\n");
         std::printf("  --rename 0xVA NAME name a function or address (can be repeated, \"\" for the default)\n");
+        std::printf("  --comment 0xVA TEXT  write a comment at an address\n");
         std::printf("  --save-db FILE     save the names and the file itself as a database\n");
         std::printf("  --xrefs 0xVA       list cross-references to VA (can be repeated)\n");
         std::printf("  --rtti             list the names that come from RTTI: classes, vftables, thrown types\n");
@@ -361,6 +363,7 @@ static int run(int argc, char** argv) {
     VA       newBase  = 0;
     std::string exportC_, exportAsm_, saveDb, pdbPath;
     std::vector<std::pair<VA, std::string>> renames;
+    std::vector<std::pair<VA, std::string>> comments;
 
     for (int i = 2; i < argc; ++i) {
         std::string a = argv[i];
@@ -387,6 +390,10 @@ static int run(int argc, char** argv) {
         else if (a == "--rename" && i + 2 < argc) {
             VA va = std::strtoull(argv[++i], nullptr, 0);
             renames.push_back({va, argv[++i]});
+        }
+        else if (a == "--comment" && i + 2 < argc) {
+            VA va = std::strtoull(argv[++i], nullptr, 0);
+            comments.push_back({va, argv[++i]});
         }
         else if (a == "--save-db" && i + 1 < argc) saveDb = argv[++i];
         else if (a == "--check-listing")           check = true;
@@ -450,6 +457,7 @@ static int run(int argc, char** argv) {
     if (isDb) {
         prog.rebase(db.base, &pool);
         prog.setNames(db.names);
+        prog.setComments(db.comments);
         std::printf("== Database: %zu names, %zu changed functions, base 0x%llX, from %s ==\n", prog.names().size(),
                     db.functions.size(), (unsigned long long)db.base, db.source.c_str());
     }
@@ -458,9 +466,11 @@ static int run(int argc, char** argv) {
         const std::string why = prog.rename(va, name);
         std::printf("rename 0x%llX: %s\n", (unsigned long long)va, why.empty() ? prog.refName(va).c_str() : why.c_str());
     }
+    for (const auto& [va, text] : comments) prog.setComment(img->vaToRVA(va), text);
     if (!saveDb.empty()) {
         db.base  = img->imageBase();
         db.names = prog.names();
+        db.comments = prog.comments();
         const auto t0 = std::chrono::steady_clock::now();
         if (!analysis::saveDatabase(saveDb, db, packed, packedDebug, err)) { VELOCITY_DISM_ERR("save failed: %s", err.c_str()); return 7; }
         std::printf("saved %s in %.0f ms\n", saveDb.c_str(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
@@ -497,7 +507,9 @@ static int run(int argc, char** argv) {
         std::printf("// args 0x%04X stack %u ret %u%s\n", fn->argMask, fn->stackArgs, fn->retPop, fn->noreturn ? " noreturn" : "");
         decomp::Decompiler dec(prog);
         decomp::Details det;
-        std::printf("%s\n", dec.decompile(*fn, tweaksOf(db, prog, *fn), &det).c_str());
+        const decomp::Tweaks tweaks = tweaksOf(db, prog, *fn);
+        const std::string code = dec.decompile(*fn, tweaks, &det);
+        std::printf("%s\n", unmarked(decomp::withNotes(code, decomp::notesOf(prog, *fn, det, tweaks))).c_str());
         if (fields) {
             for (const auto& a : det.args) std::printf("//   %s %s in %s\n", a.type.c_str(), a.name.c_str(), a.where.c_str());
             std::printf("//   returns %s in %s\n", det.ret.c_str(), det.retWhere.empty() ? "nothing" : det.retWhere.c_str());

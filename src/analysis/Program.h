@@ -31,6 +31,7 @@ struct StringLit {
 };
 
 std::string escapeC(const std::string& s);
+std::string cleanComment(const std::string& s);
 
 class Program {
 public:
@@ -63,6 +64,11 @@ public:
     std::optional<VA> named(const std::string& name) const;
     const std::map<RVA, std::string>& names() const { return names_; }
     void        setNames(const std::map<RVA, std::string>& names);
+
+    void setComment(RVA rva, const std::string& text);
+    void setComments(const std::map<RVA, std::string>& all);
+    const std::map<RVA, std::string>& comments() const { return comments_; }
+    const std::string* comment(VA va) const;
 
     void setXrefs(RawVector<XrefRec> sorted) { xrefs_ = std::move(sorted); }
     const RawVector<XrefRec>& xrefs() const { return xrefs_; }
@@ -111,6 +117,7 @@ private:
     std::string plainName(VA va, const char* symbol) const;
     std::map<RVA, std::string>                  names_;
     std::unordered_map<std::string, RVA>        byName_;
+    std::map<RVA, std::string>                  comments_;
     RawVector<XrefRec>                          xrefs_;
     RawVector<DataItem>                         data_;
     Rtti                                        rtti_;

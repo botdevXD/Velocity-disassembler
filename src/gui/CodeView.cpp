@@ -225,6 +225,7 @@ CodeView::Event CodeView::draw(const char* id) {
         if (names && ImGui::IsKeyPressed(ImGuiKey_Enter, false) && !mark_.empty()) { ev.action = Action::Jump; ev.word = mark_; }
         if (names && ImGui::IsKeyPressed(ImGuiKey_X, false) && !mark_.empty()) { ev.action = Action::Xrefs; ev.word = mark_; }
         if (names && ImGui::IsKeyPressed(ImGuiKey_N, false)) { ev.action = Action::Rename; ev.word = mark_; }
+        if (names && commentTyped()) { ev.action = Action::Comment; ev.row = caret_.row; }
     }
 
     auto flip = [&](int index) { ev.action = Action::Number; ev.row = pick_.row; ev.index = index; };
@@ -259,6 +260,11 @@ CodeView::Event CodeView::draw(const char* id) {
                 if (ImGui::MenuItem(("Xrefs to " + brief).c_str(), "X")) { ev.action = Action::Xrefs; ev.word = menuWord_; }
             }
         }
+        if (syntax_ != Syntax::Hex && rows_ > 0) {
+            ImGui::Separator();
+            if (ImGui::MenuItem(line(pick_.row).note >= 0 ? "Edit comment..." : "Add comment...", ";")) { ev.action = Action::Comment; ev.row = pick_.row; }
+        }
+        if (menu_) menu_();
         ImGui::EndPopup();
     }
 

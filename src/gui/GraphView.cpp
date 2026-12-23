@@ -50,9 +50,11 @@ void GraphView::build() {
             std::snprintf(buf, sizeof buf, "%llx", (unsigned long long)in.address);
             Row row{in.address, std::string(buf) + "  " + (rewrite_ ? rewrite_(in.address, asm_->text(in)) : asm_->text(in)), {}};
             if (std::string c = asm_->comment(in); !c.empty()) row.marked += " ; " + (c.size() > 60 ? c.substr(0, 57) + "..." : c);
+            if (const std::string* note = prog_->comment(in.address)) row.marked += "  " + std::string(1, kNoteMark) + "; " + *note;
             row.text = row.marked;
             if (row.text.s.size() > 160) {
                 row.text.s = row.text.s.substr(0, 157) + "...";
+                if (row.text.note > 157) row.text.note = -1;
                 for (Link& l : row.text.links) { l.from = std::min(l.from, 157); l.to = std::min(l.to, 157); }
             }
             widest = std::max(widest, row.text.s.size());
@@ -162,6 +164,8 @@ GraphView::Event GraphView::draw(const char* id, VA cursor) {
         }
         if (pick_.index >= 0 && ImGui::MenuItem(pick_.hex ? "Decimal" : "Hexadecimal", "H")) { ev.action = Action::Number; ev.va = pick_.va; ev.index = pick_.index; }
         if (menuWord_.empty() && ImGui::MenuItem("Rename function...", "N")) ev.action = Action::Rename;
+        if (prog_ && cursor && ImGui::MenuItem(prog_->comment(cursor) ? "Edit comment..." : "Add comment...", ";")) { ev.action = Action::Comment; ev.va = cursor; }
+        if (menu_) menu_();
         ImGui::EndPopup();
     }
     if (hovered && io.MouseWheel != 0) {
@@ -286,10 +290,12 @@ GraphView::Event GraphView::draw(const char* id, VA cursor) {
         menuWord_ = under;
         pick_ = constant;
         if (!under.empty()) mark_ = under;
+        if (underVA) { ev.action = Action::Select; ev.va = underVA; }
     }
     if (ImGui::IsWindowFocused() && !io.WantTextInput && !io.KeyCtrl && !io.KeyAlt) {
         if (ImGui::IsKeyPressed(ImGuiKey_X, false)) { ev.action = Action::Xrefs; ev.word = mark_; }
         if (ImGui::IsKeyPressed(ImGuiKey_N, false)) { ev.action = Action::Rename; ev.word = mark_; }
+        if (commentTyped() && cursor) { ev.action = Action::Comment; ev.va = cursor; }
         if (ImGui::IsKeyPressed(ImGuiKey_Enter, false) && !mark_.empty()) { ev.action = Action::Jump; ev.word = mark_; }
         if (ImGui::IsKeyPressed(ImGuiKey_H, false) && pick_.index >= 0) { ev.action = Action::Number; ev.va = pick_.va; ev.index = pick_.index; pick_.index = -1; }
         const float step = 60 / at_.zoom;

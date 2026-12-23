@@ -11,7 +11,7 @@ namespace velocity_dism::gui {
 class CodeView {
 public:
     enum class Syntax { C, Asm, Hex };
-    enum class Action { None, Jump, Xrefs, Number, Rename };
+    enum class Action { None, Jump, Xrefs, Number, Rename, Comment };
 
     struct Event {
         Action      action = Action::None;
@@ -26,6 +26,7 @@ public:
     void  setContent(i64 rows, std::function<std::string(i64)> row);
     void  refresh(i64 rows);
     void  setWordMenu(std::function<void(const std::string&)> items) { wordMenu_ = std::move(items); }
+    void  setMenu(std::function<void()> items) { menu_ = std::move(items); }
     void  setNameKind(NameKind kind) { nameKind_ = std::move(kind); }
     void  setGlow(std::function<std::pair<int, int>(i64)> columns) { glow_ = std::move(columns); }
     void  scrollTo(i64 row);
@@ -78,6 +79,7 @@ private:
     std::string                     menuWord_;
     Pos                             pick_;
     std::function<void(const std::string&)> wordMenu_;
+    std::function<void()>           menu_;
     NameKind                        nameKind_;
     std::function<std::pair<int, int>(i64)> glow_;
     i64                             page_ = 1;

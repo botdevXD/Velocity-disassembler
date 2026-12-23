@@ -1,5 +1,6 @@
 #include "core/Failure.h"
 #include "gui/App.h"
+#include "gui/Plugins.h"
 #include "gui/Window.h"
 #include "imgui_internal.h"
 #include <algorithm>
@@ -155,6 +156,10 @@ static void drawMenus() {
         ImGui::Separator();
         if (ImGui::MenuItem("Threads...")) g.openThreads = true;
         if (ImGui::MenuItem("MCP server...")) g.openMcp = true;
+        endMenu();
+    }
+    if (beginMenu("Plugins")) {
+        drawPluginMenu();
         endMenu();
     }
     if (beginMenu("Help")) {
@@ -1155,6 +1160,7 @@ static void drawGraph() {
     if (g.graphSpot) { g.graph.restore(*g.graphSpot); g.graphSpot.reset(); }
     if (g.graphReveal) { g.graph.reveal(g.graphReveal); g.graphReveal = 0; }
     g.graph.setWordMenu(renameEntry);
+    g.graph.setMenu(drawPluginEntries);
     handleGraphEvent(g.graph.draw("graph", cursor().value_or(0)));
 }
 
@@ -1179,6 +1185,7 @@ static void drawPane(size_t pane) {
         else if (mode == kLinear) {
             FontScope f(fonts.mono, 13);
             g.disasmView.setWordMenu(renameEntry);
+            g.disasmView.setMenu(drawPluginEntries);
             handleCodeEvent(g.disasmView.draw("linear"), false);
         } else if (g.pseudocode.empty()) note("Select a function to decompile.");
         else {
@@ -1191,6 +1198,7 @@ static void drawPane(size_t pane) {
                 const bool plain = it != g.edits.end() && (it->second.tweaks.plain.count(v->key) || it->second.tweaks.plain.count(v->own));
                 if ((plain || v->pointer) && ImGui::MenuItem(plain ? "Restore pointer type" : "Reset pointer type")) g.retype = w;
             });
+            g.pseudoView.setMenu(drawPluginEntries);
             handleCodeEvent(g.pseudoView.draw("pseudo"), true);
             if (!g.retype.empty() && g.listing) switchType(g.retype);
             g.retype.clear();
@@ -1284,6 +1292,7 @@ static void drawDockSpace() {
         ImGuiID below;
         ImGui::DockBuilderSplitNode(middle, ImGuiDir_Down, 0.27f, &below, &middle);
         ImGui::DockBuilderDockWindow("Results", below);
+        ImGui::DockBuilderDockWindow("Output", below);
         ImGui::DockBuilderDockWindow(kPaneNames[0], middle);
         ImGui::DockBuilderFinish(id);
     } else if (!ImGui::FindWindowByName("Results") && !ImGui::FindWindowSettingsByID(ImHashStr("Results"))) {
@@ -1307,7 +1316,7 @@ static void drawDockSpace() {
             ImGui::DockBuilderFinish(id);
         }
     }
-    for (const char* name : {"Explorer", "Inspector", "Results", kPaneNames[0], kPaneNames[1], kPaneNames[2]})
+    for (const char* name : {"Explorer", "Inspector", "Results", "Output", kPaneNames[0], kPaneNames[1], kPaneNames[2]})
         if (ImGuiWindow* w = ImGui::FindWindowByName(name); w && w->DockNode) {
             const bool bare = w->DockNode->Windows.Size == 1 && !g.showTabs;
             const ImGuiDockNodeFlags f = w->DockNode->LocalFlags & ~ImGuiDockNodeFlags_NoTabBar;

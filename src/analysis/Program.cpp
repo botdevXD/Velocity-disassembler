@@ -450,6 +450,36 @@ void Program::setNames(const std::map<RVA, std::string>& names) {
         if (rva < image_->imageSize() && validName(name) && !byName_.count(name)) setName(rva, name);
 }
 
+std::string cleanComment(const std::string& s) {
+    constexpr size_t kLongest = 4000;
+    std::string out;
+    for (const char c : s) {
+        const char to = (unsigned char)c < ' ' || c == 0x7F ? ' ' : c;
+        if (to != ' ' || (!out.empty() && out.back() != ' ')) out += to;
+    }
+    if (out.size() > kLongest) {
+        out.resize(kLongest);
+        while (!out.empty() && ((unsigned char)out.back() & 0xC0) == 0x80) out.pop_back();
+        if (!out.empty() && (unsigned char)out.back() >= 0xC0) out.pop_back();
+    }
+    while (!out.empty() && out.back() == ' ') out.pop_back();
+    return out;
+}
+
+void Program::setComment(RVA rva, const std::string& text) {
+    if (rva >= image_->imageSize()) return;
+    std::string s = cleanComment(text);
+    if (s.empty()) comments_.erase(rva); else comments_[rva] = std::move(s);
+}
+
+void Program::setComments(const std::map<RVA, std::string>& all) { for (const auto& [rva, text] : all) setComment(rva, text); }
+
+const std::string* Program::comment(VA va) const {
+    if (comments_.empty()) return nullptr;
+    const auto it = comments_.find(image_->vaToRVA(va));
+    return it == comments_.end() ? nullptr : &it->second;
+}
+
 void Program::rebase(VA newBase, ThreadPool* pool) {
     const u64 delta = newBase - image_->imageBase();
     if (delta == 0) return;

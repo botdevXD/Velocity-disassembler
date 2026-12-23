@@ -50,6 +50,7 @@ public:
     virtual void  read(Call& call, const std::function<void(const Open&)>& f) = 0;
     virtual State state() = 0;
     virtual std::vector<std::string> rename(const std::vector<Name>& names) = 0;
+    virtual void  comment(const std::vector<std::pair<VA, std::string>>& comments) = 0;
     virtual std::string save(const std::string& path) = 0;
     virtual void  show(VA va) = 0;
 };

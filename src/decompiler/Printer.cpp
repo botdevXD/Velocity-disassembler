@@ -1573,20 +1573,24 @@ std::string Printer::run() {
     const std::string name = this->name(f_.fn.entry);
     out_ = (f_.fn.noreturn ? "// noreturn\n" : "") + (isBool_ ? "bool " + signature(name).substr(signature(name).find("__")) : signature(name)) + "\n{\n";
 
-    struct Decl { int order; std::string text; };
+    head_ = f_.fn.noreturn ? 1 : 0;
+    struct Decl { int order; std::string text, key; };
     std::vector<Decl> decls;
     auto add = [&](const Name& n) {
         if (!n.used || n.arg >= 0 || n.s.empty()) return;
         std::string d = n.array ? "_BYTE " + n.s + "[" + std::to_string(n.array) + "]" : declare(n.t, n.s);
-        decls.push_back({n.order, d + ";" + (n.note.empty() ? "" : " // " + n.note)});
+        decls.push_back({n.order, d + ";" + (n.note.empty() ? "" : " // " + n.note), n.key});
     };
     for (auto& [c, n] : names_) add(n);
     for (auto& [o, n] : slotNames_) add(n);
     std::sort(decls.begin(), decls.end(), [](const Decl& a, const Decl& b) { return a.order < b.order; });
-    for (auto& d : decls) out_ += "  " + d.text + "\n";
+    for (auto& d : decls) {
+        declared_.push_back({head_ + 2 + (u32)declared_.size(), d.key});
+        out_ += "  " + d.text + "\n";
+    }
     if (!decls.empty()) out_ += "\n";
     const std::string head = out_;
-    const u32 top = row_ = (u32)std::count(out_.begin(), out_.end(), '\n');
+    const u32 top = row_ = body_ = (u32)std::count(out_.begin(), out_.end(), '\n');
     print(body, 1);
     if (std::any_of(single_.begin(), single_.end(), [&](u64 a) { return tables_.count(a) != 0; })) {
         out_ = head;

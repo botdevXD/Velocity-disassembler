@@ -1,5 +1,6 @@
 #include "gui/App.h"
 #include "gui/Window.h"
+#include "gui/Plugins.h"
 #include "imgui_internal.h"
 #include <shellapi.h>
 
@@ -23,6 +24,7 @@ static void shortcuts() {
         return;
     }
     searchKeys(typing);
+    if (!typing) pluginKeys();
     if (io.KeyCtrl && !io.KeyAlt) {
         if (pressed(ImGuiKey_O)) askOpen();
         if (pressed(ImGuiKey_W)) leave(App::Next::Close);
@@ -58,6 +60,7 @@ static void frame() {
     finishDecompiling();
     if (const std::wstring path = window::dropped(); !path.empty()) dropFile(pathText(path));
     serveMcp();
+    servePlugins();
     shortcuts();
 
     static std::string shown;
@@ -70,6 +73,7 @@ static void frame() {
     drawTitleBar();
     drawStatusBar();
     drawPanels();
+    drawPlugins();
     syncViews();
     drawDialogs();
 }
@@ -89,6 +93,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int show) {
     }
 
     window::run(frame);
+    stopPlugins();
     stopMcp();
     stopSearch();
     stopDecompiling();

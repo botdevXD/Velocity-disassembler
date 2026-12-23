@@ -398,6 +398,11 @@ std::string Listing::prefix(VA va) const {
     return buf;
 }
 
+std::string Listing::noteAt(VA va) const {
+    const std::string* note = prog_.comment(va);
+    return note ? "    " + std::string(1, kNoteMark) + "; " + *note : std::string();
+}
+
 std::string Listing::name(VA va) const { return prog_.marked(va, prog_.fullName(va)); }
 std::string Listing::ref(VA va) const { return prog_.marked(va, prog_.refName(va, 0, true)); }
 
@@ -458,7 +463,7 @@ std::string Listing::codeRow(const Function& fn, i64 r) const {
     std::string s = prefix(in.address) + "    " + asm_.text(in);
     std::string c = asm_.comment(in);
     if (!c.empty()) s += "    ; " + c;
-    return s;
+    return s + noteAt(in.address);
 }
 
 std::pair<const BasicBlock*, i64> Listing::insnAt(const Function& fn, i64 r) {
@@ -564,7 +569,7 @@ std::string Listing::dataRow(const Block& b, i64 r) const {
     const std::string pad(s.size() < 24 ? 24 - s.size() : 0, ' ');
     std::string row = prefix(va) + (s.empty() ? s : prog_.marked(va, s)) + pad + " " + dataText(b, r);
     if (const RttiField* f = prog_.rttiAt(rva)) if (const char* note = noteText(f->note); *note) row += std::string("    ; ") + note;
-    return row;
+    return row + noteAt(va);
 }
 
 std::string Listing::dataText(const Block& b, i64 r) const {

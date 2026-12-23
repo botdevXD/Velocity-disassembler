@@ -83,6 +83,7 @@ add_executable(velocity_dism WIN32
   "${CMAKE_SOURCE_DIR}/src/gui/Dialogs.cpp"
   "${CMAKE_SOURCE_DIR}/src/gui/Mcp.cpp"
   "${CMAKE_SOURCE_DIR}/src/gui/Panels.cpp"
+  "${CMAKE_SOURCE_DIR}/src/gui/Plugins.cpp"
   "${CMAKE_SOURCE_DIR}/src/gui/Search.cpp"
   "${CMAKE_SOURCE_DIR}/src/gui/Window.cpp"
   "${CMAKE_SOURCE_DIR}/src/gui/CodeView.cpp"
@@ -92,9 +93,14 @@ add_executable(velocity_dism WIN32
   "${CMAKE_SOURCE_DIR}/src/gui/Theme.cpp"
   "${CMAKE_SOURCE_DIR}/assets/velocity.rc")
 target_link_libraries(velocity_dism PRIVATE velocity_dism_core imgui dwmapi)
+target_include_directories(velocity_dism PRIVATE "${CMAKE_SOURCE_DIR}/sdk")
 
 set_target_properties(velocity_dism PROPERTIES
   RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+
+add_subdirectory(sdk/sig_maker)
+set_target_properties(sig_maker PROPERTIES
+  LIBRARY_OUTPUT_DIRECTORY "$<TARGET_FILE_DIR:velocity_dism>/plugins")
 
 add_executable(graph_check EXCLUDE_FROM_ALL
   "${CMAKE_SOURCE_DIR}/tests/graph/check.cpp"
@@ -117,6 +123,7 @@ add_executable(gui_check EXCLUDE_FROM_ALL
   "${CMAKE_SOURCE_DIR}/src/gui/Dialogs.cpp"
   "${CMAKE_SOURCE_DIR}/src/gui/Mcp.cpp"
   "${CMAKE_SOURCE_DIR}/src/gui/Panels.cpp"
+  "${CMAKE_SOURCE_DIR}/src/gui/Plugins.cpp"
   "${CMAKE_SOURCE_DIR}/src/gui/Search.cpp"
   "${CMAKE_SOURCE_DIR}/src/gui/CodeView.cpp"
   "${CMAKE_SOURCE_DIR}/src/gui/Graph.cpp"
@@ -124,6 +131,13 @@ add_executable(gui_check EXCLUDE_FROM_ALL
   "${CMAKE_SOURCE_DIR}/src/gui/Numbers.cpp"
   "${CMAKE_SOURCE_DIR}/src/gui/Theme.cpp")
 target_link_libraries(gui_check PRIVATE velocity_dism_core imgui)
+target_sources(gui_check PRIVATE "${CMAKE_SOURCE_DIR}/tests/plugins/sigs.cpp")
+target_include_directories(gui_check PRIVATE "${CMAKE_SOURCE_DIR}/sdk" "${CMAKE_SOURCE_DIR}/tests")
+add_library(probe MODULE EXCLUDE_FROM_ALL "${CMAKE_SOURCE_DIR}/tests/plugins/probe.cpp")
+target_include_directories(probe PRIVATE "${CMAKE_SOURCE_DIR}/sdk")
+set_target_properties(probe PROPERTIES
+  LIBRARY_OUTPUT_DIRECTORY "$<TARGET_FILE_DIR:gui_check>/test_plugins")
+add_dependencies(gui_check probe sig_maker)
 set_target_properties(gui_check PROPERTIES
   RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 
