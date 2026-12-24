@@ -11,8 +11,8 @@ You get two programs:
 
 | Program Linux | What it is |
 | --- | --- |
-| `velocity_dism` | The app |
-| `velocity_dism_cli` | The same engine for the command line and scripts |
+| `velocity_dism` | Same as the windows version |
+| `velocity_dism_cli` | Same as the windows version |
 
 ## Features
 
