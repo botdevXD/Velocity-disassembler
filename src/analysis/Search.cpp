@@ -10,6 +10,36 @@
 
 namespace velocity_dism::analysis {
 
+template <class Put>
+static bool putUtf16(const std::string& s, size_t i, size_t end, Put put) {
+    const auto unit = [&](u32 value) {
+        put((u8)value, 0xFF);
+        put((u8)(value >> 8), 0xFF);
+    };
+    while (i < end) {
+        const u8 first = (u8)s[i++];
+        if (first < 0x80) { unit(first); continue; }
+        if (first < 0xC2 || first > 0xF4) return false;
+        const int extra = first < 0xE0 ? 1 : first < 0xF0 ? 2 : 3;
+        if (end - i < (size_t)extra) return false;
+        u32 cp = first & (0x3F >> extra);
+        for (int n = 0; n < extra; ++n) {
+            const u8 next = (u8)s[i++];
+            if ((next & 0xC0) != 0x80) return false;
+            cp = (cp << 6) | (next & 0x3F);
+        }
+        if ((extra == 2 && cp < 0x800) || (extra == 3 && cp < 0x10000) ||
+            (cp >= 0xD800 && cp <= 0xDFFF) || cp > 0x10FFFF) return false;
+        if (cp >= 0x10000) {
+            cp -= 0x10000;
+            unit(0xD800 + (cp >> 10));
+            cp = 0xDC00 + (cp & 0x3FF);
+        }
+        unit(cp);
+    }
+    return true;
+}
+
 std::string parseBytes(const std::string& s, bool wide, Query& q) {
     q.kind = Query::Kind::Bytes;
     q.bytes.clear();
@@ -20,8 +50,14 @@ std::string parseBytes(const std::string& s, bool wide, Query& q) {
         const char c = s[i];
         if (std::isspace((unsigned char)c) || c == ',') { ++i; continue; }
         if (c == '"') {
-            for (++i; i < s.size() && s[i] != '"'; ++i) { put((u8)s[i], 0xFF); if (wide) put(0, 0xFF); }
-            ++i;
+            const size_t end = s.find('"', ++i);
+            if (end == std::string::npos) return "Missing closing quote";
+            if (wide) {
+                if (!putUtf16(s, i, end, put)) return "Invalid UTF-8 in quoted text";
+            } else {
+                for (; i < end; ++i) put((u8)s[i], 0xFF);
+            }
+            i = end + 1;
             continue;
         }
         if ((c == '\\' || c == '0') && i + 1 < s.size() && (s[i + 1] == 'x' || s[i + 1] == 'X')) i += 2;
