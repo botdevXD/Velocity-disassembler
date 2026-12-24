@@ -9,6 +9,7 @@
 #include <atomic>
 #include <functional>
 #include <map>
+#include <optional>
 #include <memory>
 #include <set>
 #include <unordered_map>
@@ -139,7 +140,7 @@ private:
 
     struct RegState { u8 k = 0; i64 v = 0; };
     using State = std::array<RegState, 16>;
-    struct CallInfo { i64 sp = 0; std::vector<Place> args; int stack = 0, fixed = -1; bool known = false, typed = false; std::set<i64> stored; std::map<int, Place> given; };
+    struct CallInfo { i64 sp = 0; std::vector<Place> args; int stack = 0, fixed = -1; bool known = false, typed = false, loose = false; std::set<i64> stored; std::map<int, Place> given; };
 
     void build();
     void emit(const analysis::Function& f, Lifter& lifter, const std::vector<char>& live, std::unordered_map<VA, int>& at, const std::function<bool(int, VA)>& leave);
@@ -161,8 +162,9 @@ private:
     void liftSets();
     void shape();
     std::set<i64> halves_;
+    std::map<i64, std::optional<i64>> parked_;
     std::vector<std::vector<int>> ghosts_;
-    struct Carry { int pushes = 0; std::set<i64> stored; std::map<i64, i64> given; bool done = false; };
+    struct Carry { int pushes = 0, own = 0; std::set<i64> near; std::set<i64> stored; std::map<i64, i64> given; bool done = false; };
     std::vector<Carry> carry_;
     int  newBlock(VA start);
     void link(int from, int to);
@@ -173,6 +175,8 @@ private:
     void transfer(int b, State& s, bool rewrite);
     void collectSlots();
     std::set<i64> savedSlots();
+    int  headOf(int b, i64 from) const;
+    void takePushes(int b, size_t call, CallInfo& c, int most);
     void takeStores(int b, size_t call, CallInfo& c);
     bool saved(int loc) const;
     void placeObjects();

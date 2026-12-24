@@ -213,6 +213,10 @@ if(WIN32)
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 endif()
 
+add_executable(shapes_check EXCLUDE_FROM_ALL "${CMAKE_SOURCE_DIR}/tests/shapes/check.cpp")
+target_link_libraries(shapes_check PRIVATE velocity_dism_core)
+set_target_properties(shapes_check PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+
 add_executable(lines_check EXCLUDE_FROM_ALL "${CMAKE_SOURCE_DIR}/tests/lines/check.cpp")
 target_link_libraries(lines_check PRIVATE velocity_dism_core)
 set_target_properties(lines_check PROPERTIES

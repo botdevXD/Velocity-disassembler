@@ -66,7 +66,7 @@ You get two programs:
 
 **Speed**
 
-- A 160 MB program with 365,000 functions and 26 million instructions opens in 1 to 1.5 seconds on a Ryzen 9 5950X with 16 threads
+- A 160 MB program with 365,000 functions and 26 million instructions opens in about a second on a Ryzen 9 5950X with 16 threads, and 0.75 seconds of that is the analysis
 - Analysis and export run on several threads. The default is half of your logical processors, change it in **Analysis > Threads...**
 
 **Plugins**
@@ -290,7 +290,7 @@ There are 29 tools:
 The checks are not part of the normal build, so name the ones you want:
 
 ```powershell
-cmake --build build --config Release --target gui_check --target graph_check --target codeview_check --target search_check --target pdb_dump --target macho_dump --target constants_check
+cmake --build build --config Release --target gui_check --target graph_check --target codeview_check --target search_check --target pdb_dump --target macho_dump --target constants_check --target shapes_check
 ```
 
 This checks that rebasing preserves import thunks and their return types. Pass a program with import thunks, such as the Release CLI built above:
@@ -328,6 +328,22 @@ This one makes large functions with hundreds of fake jumps and compares their ps
 
 ```powershell
 python tests/fakes/run.py build/bin/Release/velocity_dism_cli.exe
+```
+
+These two assemble 32-bit functions with unusual endings and unusual ways to pass arguments, and check where the functions end and what their calls get:
+
+```powershell
+python tests/ends/run.py build/bin/Release/velocity_dism_cli.exe build/ends
+```
+
+```powershell
+python tests/arguments/run.py build/bin/Release/velocity_dism_cli.exe build/arguments
+```
+
+This one opens every file you give it with one thread and then several times with all of them, and checks that the pseudocode and the disassembly are always the same:
+
+```powershell
+python tests/steady/run.py build/bin/Release/velocity_dism_cli.exe build/steady build/roundtrip/subject.dll
 ```
 
 This one makes libraries look like they were dumped from memory, where all of the data counts as code, and checks that the pseudocode stays the same. It takes any number of them:
@@ -376,7 +392,7 @@ cmake --build build --config Release --target same_check
 build/bin/Release/same_check.exe build/bin/Release/velocity_dism.exe
 ```
 
-On Linux, `gui_check`, `graph_check`, `codeview_check`, `search_check`, `constants_check`, `rebase_check`, `lines_check` and `tests/mcp/run.py` work the same way.
+On Linux, `gui_check`, `graph_check`, `codeview_check`, `search_check`, `constants_check`, `shapes_check`, `rebase_check`, `lines_check` and `tests/mcp/run.py` work the same way.
 
 These four are only for Linux. The first compares what is read from Linux programs with `readelf` and `objdump`, and takes files and folders. The second does the round trip from above with GCC. The third does the same for functions with `try`/`catch` and destructors, where `source=subject` and `random=5` test other functions. The fourth checks the startup code and values that are moved with `push` and `pop`. The options at the end go to the compiler, `-m32 -O2` tests 32-bit code:
 

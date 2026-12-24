@@ -14,6 +14,9 @@ struct FrameEffect {
 };
 
 bool stackProbe(const Image& img, VA target);
+bool stackCheck(const Image& img, VA target);
+bool startsFunction(const Image& img, VA va);
+bool followsPadding(const Image& img, VA va);
 std::optional<FrameEffect> frameEffect(const Image& img, const disasm::Instruction* first, const disasm::Instruction* call);
 
 }

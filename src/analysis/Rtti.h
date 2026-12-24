@@ -1,6 +1,7 @@
 #pragma once
 #include "core/ThreadPool.h"
 #include "image/Image.h"
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -34,6 +35,17 @@ struct Rtti {
 };
 
 const char* noteText(RttiField::Note note);
-Rtti        findRtti(const Image& img, ThreadPool& pool);
+
+class RttiSearch {
+public:
+    RttiSearch(const Image& img, ThreadPool& pool);
+    ~RttiSearch();
+    const std::vector<u32>& callees() const;
+    Rtti names();
+
+private:
+    struct Finder;
+    std::unique_ptr<Finder> finder_;
+};
 
 }

@@ -158,7 +158,11 @@ int main(int argc, char** argv) {
                     const auto r = ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64, o[i].reg.value);
                     if (r >= ZYDIS_REGISTER_RAX && r <= ZYDIS_REGISTER_R15) written |= 1u << (r - ZYDIS_REGISTER_RAX);
                 }
-            known.step(d, o, index++, written);
+            disasm::Lean small;
+            disasm::LeanOperand parts[ZYDIS_MAX_OPERAND_COUNT];
+            disasm::lean(d, small);
+            for (int i = 0; i < d.operand_count; ++i) disasm::lean(o[i], parts[i]);
+            known.step(small, parts, index++, written);
             at += d.length;
         }
         bool any = false;
@@ -166,7 +170,9 @@ int main(int argc, char** argv) {
         for (int k = 0; k < 16; ++k) {
             const u8 jump[2] = {kJumps[k], 0};
             ZydisDecoderDecodeFull(&dec, jump, 2, &d, o);
-            const auto a = known.jump(d);
+            disasm::Lean branch;
+            disasm::lean(d, branch);
+            const auto a = known.jump(branch);
             says[k] = a ? a->taken : -1;
             ++asked;
             any |= a.has_value();

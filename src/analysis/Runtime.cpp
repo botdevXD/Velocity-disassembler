@@ -178,12 +178,15 @@ static constexpr Known kKnown[] = {
 };
 
 static bool matches(const Known& k, const u8* at) {
+    constexpr u64 kPrime = 0x100000001B3ULL;
     u64 h = 0xCBF29CE484222325ULL;
-    for (u32 i = 0, hole = 0; i < k.size; ++i) {
-        while (hole < 4 && k.holes[hole] && i >= k.holes[hole] + 4u) ++hole;
-        const bool open = hole < 4 && k.holes[hole] && i >= k.holes[hole];
-        h = (h ^ (open ? 0 : at[i])) * 0x100000001B3ULL;
+    u32 i = 0;
+    const auto upTo = [&](u32 end) { for (; i < end; ++i) h = (h ^ at[i]) * kPrime; };
+    for (u32 n = 0; n < 4 && k.holes[n]; ++n) {
+        upTo(k.holes[n]);
+        for (const u32 end = std::min<u32>(k.size, k.holes[n] + 4u); i < end; ++i) h *= kPrime;
     }
+    upTo(k.size);
     return h == k.hash;
 }
 
@@ -192,7 +195,9 @@ std::vector<std::pair<u32, std::string>> runtimeNames(const Program& prog, Threa
     const Image& img = *prog.image();
     if (img.format() != Format::PE) return out;
     std::map<u8, std::unordered_multimap<u64, const Known*>> tables;
-    for (const Known& k : kKnown) if (k.x64 == img.is64()) tables[k.at].emplace(k.head, &k);
+    std::vector<u64> maybe(1024, 0);
+    const auto bitOf = [](u64 head) { return head * 0x9E3779B97F4A7C15ull >> 48; };
+    for (const Known& k : kKnown) if (k.x64 == img.is64()) { tables[k.at].emplace(k.head, &k); maybe[bitOf(k.head) >> 6] |= 1ull << (bitOf(k.head) & 63); }
     const FunctionMap& fns = prog.functions();
     std::vector<std::pair<u32, const Known*>> found;
     std::mutex lock;
@@ -203,6 +208,7 @@ std::vector<std::pair<u32, std::string>> runtimeNames(const Program& prog, Threa
             u64 head = 0;
             if (!img.vaInImage(va, at + 8u)) return;
             std::memcpy(&head, img.imageData() + rva + at, 8);
+            if (const u64 bit = bitOf(head); !(maybe[bit >> 6] >> (bit & 63) & 1)) continue;
             for (auto [it, end] = by.equal_range(head); it != end; ++it) {
                 if (!img.vaInImage(va, it->second->size) || !matches(*it->second, img.imageData() + rva)) continue;
                 std::lock_guard<std::mutex> hold(lock);

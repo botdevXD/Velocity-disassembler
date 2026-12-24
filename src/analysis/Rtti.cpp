@@ -2,6 +2,7 @@
 #include "core/Demangle.h"
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cstring>
 #include <functional>
 #include <initializer_list>
@@ -10,6 +11,10 @@
 #include <set>
 #include <string_view>
 #include <unordered_map>
+#if defined(_M_X64) || defined(__SSE2__) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+#include <emmintrin.h>
+#define VELOCITY_DISM_SSE2
+#endif
 
 namespace velocity_dism::analysis {
 
@@ -231,7 +236,9 @@ struct Base {
     i32 mdisp = 0, pdisp = 0, vdisp = 0;
 };
 
-struct Finder {
+}
+
+struct RttiSearch::Finder {
     const Image& img;
     ThreadPool&  pool;
     const u8*    mem;
@@ -326,21 +333,43 @@ struct Finder {
     }
     void field(u32 rva, RttiField::Note note, bool isRef = false, bool start = false, u32 bytes = 4) { field(out, rva, note, isRef, start, bytes); }
 
-    template <class T, class F> void each(const std::vector<T>& list, F&& make) {
-        constexpr size_t kStep = 256;
-        std::vector<Rtti> parts((list.size() + kStep - 1) / kStep);
-        pool.parallelWork(0, parts.size(), 1, [&](size_t i, unsigned) {
-            for (size_t k = i * kStep; k < std::min(list.size(), (i + 1) * kStep); ++k) make(list[k], parts[i]);
-        });
-        size_t fields = out.fields.size(), names = out.names.size();
-        for (const Rtti& p : parts) { fields += p.fields.size(); names += p.names.size(); }
-        out.fields.reserve(fields);
-        out.names.reserve(names);
-        for (Rtti& p : parts) {
-            out.fields.insert(out.fields.end(), p.fields.begin(), p.fields.end());
-            out.names.insert(out.names.end(), std::make_move_iterator(p.names.begin()), std::make_move_iterator(p.names.end()));
-            out.tables += p.tables;
+    std::vector<std::vector<u32>> perRange() const { return std::vector<std::vector<u32>>(ranges.size()); }
+    static std::vector<u32> joined(const std::vector<std::vector<u32>>& parts) {
+        std::vector<u32> all;
+        for (const auto& p : parts) all.insert(all.end(), p.begin(), p.end());
+        std::sort(all.begin(), all.end());
+        all.erase(std::unique(all.begin(), all.end()), all.end());
+        return all;
+    }
+    template <class F> std::vector<u32> only(const std::vector<u32>& list, F&& hit) {
+        std::vector<char> good(list.size(), 0);
+        pool.parallelWork(0, list.size(), 1024, [&](size_t i, unsigned) { good[i] = hit(list[i]); });
+        std::vector<u32> kept;
+        for (size_t i = 0; i < list.size(); ++i) if (good[i]) kept.push_back(list[i]);
+        return kept;
+    }
+
+    template <class F> void smallOrNamed(u32 from, u32 to, F&& hit) const {
+        const u32 named = 2 * ptr;
+        u32 a = from;
+#ifdef VELOCITY_DISM_SSE2
+        const __m128i none = _mm_setzero_si128(), one = _mm_set1_epi32(-1), low = _mm_set1_epi32(0xFFFFFF), text = _mm_set1_epi32('.' | '?' << 8 | 'A' << 16);
+        const auto load = [&](u32 at) { return _mm_loadu_si128(reinterpret_cast<const __m128i*>(mem + at)); };
+        for (; (u64)a + 16 <= to && (u64)a + named + 16 <= size; a += 16) {
+            const __m128i v = load(a);
+            const __m128i small = _mm_or_si128(_mm_cmpeq_epi32(v, none), _mm_cmpeq_epi32(_mm_srli_epi32(_mm_add_epi32(v, one), 8), none));
+            const __m128i name = _mm_cmpeq_epi32(_mm_and_si128(load(a + named), low), text);
+            for (int m = _mm_movemask_ps(_mm_castsi128_ps(_mm_or_si128(small, name))); m; m &= m - 1) hit(a + 4 * std::countr_zero((unsigned)m));
         }
+#endif
+        for (; a + 4 <= to; a += 4) {
+            const bool name = a + (u64)named + 4 <= size && get<u32>(a + named) << 8 == ('.' | '?' << 8 | 'A' << 16) << 8;
+            if (name || get<u32>(a) <= 256) hit(a);
+        }
+    }
+
+    template <class T, class F> void each(const std::vector<T>& list, F&& make) {
+        for (const T& x : list) make(x, out);
     }
     void addType(u32 type) {
         const size_t n = typeName(type);
@@ -569,25 +598,7 @@ struct Finder {
         return best;
     }
 
-    void exceptions(const Bits& kinds, bool any) {
-        if (!any) return;
-        const auto listed = [&](u32 at) {
-            const u32 n = get<u32>(at);
-            if (!n || n > 256 || !fits(at, 4 + 4ull * n)) return false;
-            for (u32 i = 0; i < n; ++i) { const u32 c = ref(at + 4 + 4 * i); if (!c || !kinds.has(c)) return false; }
-            return true;
-        };
-        const std::vector<u32> lists = scan(listed);
-        if (lists.empty()) return;
-        Bits known(size);
-        for (u32 l : lists) known.set(l);
-        const std::vector<u32> throws = scan([&](u32 at) {
-            if (!fits(at, 16) || get<u32>(at) > 0x1F) return false;
-            const u32 l = ref(at + 12);
-            if (!l || !known.has(l)) return false;
-            for (u32 k : {4u, 8u}) if (get<u32>(at + k) && !code(ref(at + k))) return false;
-            return true;
-        });
+    void nameThrows() {
         std::set<u32> doneLists, doneKinds;
         for (u32 t : throws) {
             const u32 list = ref(t + 12), n = get<u32>(list), flags = get<u32>(t);
@@ -614,40 +625,76 @@ struct Finder {
         }
     }
 
-    void microsoft() {
-        Bits kinds(size), found(size);
-        pool.parallelFor(0, ranges.size(), [&](size_t i) {
-            for (u32 a = ranges[i].first; a + 4 <= ranges[i].second; a += 4)
-                if (a + 2ull * ptr + 4 <= size && get<u32>(a + 2 * ptr) << 8 == ('.' | '?' << 8 | 'A' << 16) << 8 && classNamed(a)) classes.set(a);
-        });
+    std::vector<u32> locs, slots, throws, described, callees;
+
+    void search() {
+        if (size < 64) return;
+        if (img.isUnix()) return itanium();
+        Bits kinds(size), found(size), known(size);
+        auto type = perRange(), locator_ = perRange(), list = perRange(), thrown = perRange(), slot_ = perRange();
         std::atomic<bool> any{false};
-        const std::vector<u32> locs = scan([&](u32 at) {
-            if (catchable(at)) { kinds.set(at); any = true; }
-            if (!locator(at)) return false;
-            found.set(at);
+        pool.parallelWork(0, ranges.size(), 1, [&](size_t i, unsigned) {
+            smallOrNamed(ranges[i].first, ranges[i].second, [&](u32 at) {
+                if (at + 2ull * ptr + 4 <= size && get<u32>(at + 2 * ptr) << 8 == ('.' | '?' << 8 | 'A' << 16) << 8 && classNamed(at)) classes.set(at);
+                const u32 v = get<u32>(at);
+                if (v > 256) return;
+                if (catchable(at)) { kinds.set(at); any.store(true, std::memory_order_relaxed); }
+                if (v == (x64 ? 1u : 0u) && fits(at, x64 ? 24 : 20) && (!x64 || get<u32>(at + 20) == at) && ref(at + 12) && ref(at + 16)) locator_[i].push_back(at);
+                if (v && fits(at, 8)) if (const u32 c = ref(at + 4); c && !(c & 3) && catchable(c)) list[i].push_back(at);
+                if (v <= 0x1F && fits(at, 16)) if (const u32 l = ref(at + 12); l && !(l & 3) && fits(l, 8) && get<u32>(l) - 1 < 256) thrown[i].push_back(at);
+            });
+        });
+        locs = only(joined(locator_), [&](u32 at) { return locator(at); });
+        for (const u32 at : locs) found.set(at);
+        auto described_ = perRange();
+        pool.parallelWork(0, ranges.size(), 1, [&](size_t i, unsigned) {
+            for (u32 at = (ranges[i].first + ptr - 1) & ~(ptr - 1); at + 2ull * ptr <= size && at + 4 <= ranges[i].second; at += ptr) {
+                const u64 to = (x64 ? get<u64>(at) : get<u32>(at)) - stored;
+                if (to >= size) continue;
+                if (found.has((u32)to) && pointer(at)) slot_[i].push_back(at);
+                if (fits(at, 2ull * ptr + 3) && mem[at + 2 * ptr] == '.' && typeName(at)) described_[i].push_back(at);
+            }
+        });
+        slots = joined(slot_);
+        described = joined(described_);
+        if (!any) return;
+        const std::vector<u32> lists = only(joined(list), [&](u32 at) {
+            const u32 n = get<u32>(at);
+            if (!fits(at, 4 + 4ull * n)) return false;
+            for (u32 i = 0; i < n; ++i) { const u32 c = ref(at + 4 + 4 * i); if (!c || !kinds.has(c)) return false; }
             return true;
         });
+        for (const u32 l : lists) known.set(l);
+        throws = only(joined(thrown), [&](u32 at) {
+            if (!known.has(ref(at + 12))) return false;
+            for (u32 k : {4u, 8u}) if (get<u32>(at + k) && !code(ref(at + k))) return false;
+            return true;
+        });
+        std::set<u32> doneLists;
+        for (const u32 t : throws) {
+            const u32 l = ref(t + 12);
+            if (!typeName(ref(ref(l + 4) + 4))) continue;
+            callees.push_back(t + 4);
+            if (doneLists.insert(l).second) for (u32 i = 0; i < get<u32>(l); ++i) callees.push_back(ref(l + 4 + 4 * i) + 24);
+        }
+        std::sort(callees.begin(), callees.end());
+        callees.erase(std::unique(callees.begin(), callees.end()), callees.end());
+    }
+
+    void name() {
         for (u32 at : locs) {
             addType(ref(at + 12));
             addHierarchy(ref(at + 16));
             locators[ref(at + 12)].push_back({get<u32>(at + 4), at});
         }
-        exceptions(kinds, any);
-        const std::vector<u32> slots = locs.empty() ? locs : scan([&](u32 at) {
-            if (at % ptr || at + 2ull * ptr > size) return false;
-            const u64 v = x64 ? get<u64>(at) : get<u32>(at);
-            return v >= stored && v - stored < size && found.has((u32)(v - stored)) && pointer(at) != 0;
-        });
+        nameThrows();
         if (const u32 table = typeInfoTable()) {
-            for (u32 at : scan([&](u32 a) { return a % ptr == 0 && pointerIs(a, table) && typeName(a) != 0; })) addType(at);
+            for (const u32 at : described) if (pointerIs(at, table)) addType(at);
             bool own = false;
             for (u32 s : slots) own = own || s + ptr == table;
             if (!own && types.size() > 1) out.names.push_back({table, "??_7type_info@@6B@"});
         }
-        learnPolymorphic();
-        nameClasses();
-        nameTables(slots);
-    }
+        learnPolymorphic();        nameClasses();        nameTables(slots);    }
     bool pointerIs(u32 at, u32 to) const {
         if (!fits(at, ptr)) return false;
         return (x64 ? get<u64>(at) : (u64)get<u32>(at)) == stored + to && pointer(at) == to;
@@ -738,10 +785,9 @@ struct Finder {
         out.classes = named.size();
     }
 
-    Rtti run() {
+    Rtti finish() {
         if (size < 64) return {};
-        if (img.isUnix()) itanium();
-        else microsoft();
+        if (!img.isUnix()) name();
         std::sort(out.fields.begin(), out.fields.end(), [](const RttiField& a, const RttiField& b) { return std::pair(a.rva, !a.start) < std::pair(b.rva, !b.start); });
         std::vector<RttiField> kept;
         kept.reserve(out.fields.size());
@@ -758,8 +804,9 @@ struct Finder {
     }
 };
 
-}
-
-Rtti findRtti(const Image& img, ThreadPool& pool) { return Finder(img, pool).run(); }
+RttiSearch::RttiSearch(const Image& img, ThreadPool& pool) : finder_(std::make_unique<Finder>(img, pool)) { finder_->search(); }
+RttiSearch::~RttiSearch() = default;
+const std::vector<u32>& RttiSearch::callees() const { return finder_->callees; }
+Rtti RttiSearch::names() { return finder_->finish(); }
 
 }

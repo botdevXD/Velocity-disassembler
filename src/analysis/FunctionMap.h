@@ -1,6 +1,9 @@
 #pragma once
 #include "analysis/Cfg.h"
+#include "core/Prefetch.h"
 #include "core/ThreadPool.h"
+#include <algorithm>
+#include <atomic>
 #include <bit>
 #include <compare>
 #include <iterator>
@@ -77,6 +80,11 @@ public:
     Function&       at(size_t i) { return order_[i]->second; }
     const Function& at(size_t i) const { return order_[i]->second; }
 
+    void ahead(size_t i) const {
+        if (i + 16 < order_.size()) prefetch(order_[i + 16]), prefetch(reinterpret_cast<const char*>(order_[i + 16]) + 64);
+        if (i + 8 < order_.size()) prefetch(order_[i + 8]->second.callees.data());
+    }
+
     size_t         count(VA va) const { return indexOf(va) != kNone; }
     iterator       find(VA va) { const size_t i = indexOf(va); return i == kNone ? end() : begin() + i; }
     const_iterator find(VA va) const { const size_t i = indexOf(va); return i == kNone ? end() : begin() + i; }
@@ -85,32 +93,54 @@ public:
     iterator       upper_bound(VA va) { return begin() + firstFrom(va + 1); }
     const_iterator upper_bound(VA va) const { return begin() + firstFrom(va + 1); }
 
-    Entry* grow(size_t n, ThreadPool& pool) {
+    Entry* grow(size_t n) {
         slabs_.push_back(std::make_unique<Slab>(n));
-        Entry* at = slabs_.back()->at;
-        pool.parallelFor(0, n, [&](size_t i) { ::new (static_cast<void*>(at + i)) Entry(); });
-        slabs_.back()->n = n;
-        return at;
+        return slabs_.back()->at;
     }
+    static Function& make(Entry* at, VA va) {
+        Entry* const e = ::new (static_cast<void*>(at)) Entry();
+        e->first = e->second.entry = va;
+        return e->second;
+    }
+    void made() { slabs_.back()->n = slabs_.back()->room; }
 
-    void settle() {
+    void settle(ThreadPool& pool) {
+        constexpr size_t kStep = 4096;
+        std::vector<std::pair<Entry*, Entry*>> parts;
+        for (const auto& s : slabs_)
+            for (size_t i = 0; i < s->n; i += kStep) parts.push_back({s->at + i, s->at + std::min(s->n, i + kStep)});
+        const auto each = [&](auto&& f) {
+            pool.parallelWork(0, parts.size(), 1, [&](size_t i, unsigned) {
+                for (Entry* e = parts[i].first; e != parts[i].second; ++e) if (e->second.end) f(e, i);
+            });
+        };
+        std::vector<std::pair<VA, VA>> ends(parts.size(), {~VA(0), 0});
+        each([&](Entry* e, size_t i) { ends[i] = {std::min(ends[i].first, e->first), std::max(ends[i].second, e->first + 1)}; });
         low_ = ~VA(0);
         high_ = 0;
-        const auto each = [&](auto&& f) {
-            for (const auto& s : slabs_)
-                for (size_t i = 0; i < s->n; ++i) if (!s->at[i].second.insns.empty()) f(s->at + i);
-        };
-        each([&](Entry* e) { low_ = std::min(low_, e->first); high_ = std::max(high_, e->first + 1); });
+        for (const auto& [low, high] : ends) { low_ = std::min(low_, low); high_ = std::max(high_, high); }
         order_.clear();
-        cells_.clear();
-        if (!high_) { low_ = 0; return; }
+        if (!high_) { cells_.clear(); low_ = 0; return; }
         cells_.resize(((high_ - low_) >> 6) + 1);
-        each([&](Entry* e) { cells_[(e->first - low_) >> 6].starts |= 1ull << ((e->first - low_) & 63); });
-        u32 n = 0;
-        for (Cell& c : cells_) { c.before = n; n += std::popcount(c.starts); }
-        order_.resize(n);
-        each([&](Entry* e) { order_[indexOf(e->first)] = e; });
+        const size_t step = 1 << 16, runs = (cells_.size() + step - 1) / step;
+        const auto run = [&](size_t i, auto&& f) { for (size_t k = i * step; k < std::min(cells_.size(), (i + 1) * step); ++k) f(cells_[k]); };
+        pool.parallelWork(0, runs, 1, [&](size_t i, unsigned) { run(i, [](Cell& c) { c = {}; }); });
+        each([&](Entry* e, size_t) { std::atomic_ref<u64>(cells_[(e->first - low_) >> 6].starts).fetch_or(1ull << ((e->first - low_) & 63), std::memory_order_relaxed); });
+        std::vector<u32> count(runs + 1, 0);
+        pool.parallelWork(0, runs, 1, [&](size_t i, unsigned) { u32 n = 0; run(i, [&](const Cell& c) { n += static_cast<u32>(std::popcount(c.starts)); }); count[i + 1] = n; });
+        for (size_t i = 0; i < runs; ++i) count[i + 1] += count[i];
+        pool.parallelWork(0, runs, 1, [&](size_t i, unsigned) { run(i, [n = count[i]](Cell& c) mutable { c.before = n; n += static_cast<u32>(std::popcount(c.starts)); }); });
+        order_.resize(count[runs]);
+        std::atomic<size_t> all{0};
+        for (const auto& s : slabs_)
+            pool.parallelWork(0, (s->n + kStep - 1) / kStep, 1, [&, at = s->at, n = s->n](size_t part, unsigned) {
+                size_t live = 0;
+                for (size_t i = part * kStep; i < std::min(n, (part + 1) * kStep); ++i) if (at[i].second.end) { order_[indexOf(at[i].first)] = at + i; ++live; }
+                all.fetch_add(live, std::memory_order_relaxed);
+            });
+        replaced_ = all > order_.size();
     }
+    bool replaced() const { return replaced_; }
 
     void shift(i64 delta) {
         for (Entry* e : order_) e->first += delta;
@@ -130,6 +160,7 @@ private:
     struct Cell { u64 starts = 0; u32 before = 0; };
 
     std::vector<std::unique_ptr<Slab>> slabs_;
+    bool replaced_ = false;
     std::vector<Entry*> order_;
     std::vector<Cell>   cells_;
     VA low_ = 0, high_ = 0;

@@ -39,6 +39,50 @@ bool stackProbe(const Image& img, VA target) {
     return is(kNew) || is(kAligned) || is(kOld) || is(kOlder);
 }
 
+bool stackCheck(const Image& img, VA target) {
+    if (img.is64() || !img.vaInImage(target, 12)) return false;
+    const u8* p = img.ptrFromVA(target);
+    if (p[0] != 0x3B || p[1] != 0x0D) return false;
+    p += 6;
+    if (*p == 0xF2) ++p;
+    if (*p != 0x75) return false;
+    p += 2;
+    return p[0] == 0xC3 || (p[0] == 0xF2 && p[1] == 0xC3);
+}
+
+static bool callsHelper(const Image& img, VA va) {
+    if (!img.vaInImage(va, 16)) return false;
+    const u8* p = img.ptrFromVA(va);
+    const size_t at = p[0] == 0x6A && p[2] == 0x68 ? 7 : p[0] == 0x68 && p[5] == 0x68 ? 10 : 0;
+    if (!at || p[at] != 0xE8) return false;
+    i32 by;
+    std::memcpy(&by, p + at + 1, 4);
+    const VA helper = static_cast<u32>(va + at + 5 + static_cast<u32>(by));
+    static constexpr u8 kLink[] = {0x64, 0xFF, 0x35, 0, 0, 0, 0};
+    return img.vaInImage(helper, 12) && *img.ptrFromVA(helper) == 0x68 && !std::memcmp(img.ptrFromVA(helper) + 5, kLink, sizeof kLink);
+}
+
+bool startsFunction(const Image& img, VA va) {
+    const u64 rva = img.vaToRVA(va);
+    if (img.is64() || rva < 3 || !img.vaInImage(va, 5)) return false;
+    const u8* const p = img.ptrFromVA(va);
+    const bool hot = p[0] == 0x8B && p[1] == 0xFF && p[2] == 0x55 && p[3] == 0x8B && p[4] == 0xEC;
+    const bool frame = hot || (p[0] == 0x55 && ((p[1] == 0x8B && p[2] == 0xEC) || (p[1] == 0x89 && p[2] == 0xE5)));
+    const u8* const before = img.imageData() + rva;
+    const bool after = before[-1] == 0xCC || before[-1] == 0xC3 || (before[-3] == 0xC2 && !before[-1]);
+    return frame ? hot || after || !(va & 15) : after && callsHelper(img, va);
+}
+
+bool followsPadding(const Image& img, VA va) {
+    const u64 rva = img.vaToRVA(va);
+    if (img.is64() || va & 15 || rva < 32 || !img.vaInImage(va, 5)) return false;
+    const u8* const at = img.imageData() + rva;
+    int n = 0;
+    while (n < 15 && at[-1 - n] == 0xCC) ++n;
+    const u8* const p = at - n;
+    return n >= 2 && !(p[-2] == 0xEB && p[-1] == n);
+}
+
 std::optional<FrameEffect> frameEffect(const Image& img, const disasm::Instruction* first, const disasm::Instruction* call) {
     if (img.is64() || !call->hasTarget) return std::nullopt;
     const u8* at = img.ptrFromRVA(img.vaToRVA(call->target));

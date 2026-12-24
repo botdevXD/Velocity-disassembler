@@ -52,13 +52,10 @@ struct SwitchTable {
 };
 
 struct Function {
-    VA          entry = 0;
-    VA          end   = 0;
-    std::string name;
-
-    std::span<disasm::Instruction> insns;
-    std::span<BasicBlock>          blocks;
-    std::span<VA>                  callees;
+    VA entry = 0;
+    VA end   = 0;
+    std::span<VA>         callees;
+    std::span<BasicBlock> blocks;
 
     bool hasUnresolvedIndirect = false;
     bool cut = false;
@@ -67,8 +64,13 @@ struct Function {
     bool emptyRax = false;
     bool funclet  = false;
     bool bareRax = false;
-    VA   slot = 0;
+    bool returns = false;
+    bool leads   = false;
+    u16  argMask = 0;
 
+    std::span<disasm::Instruction> insns;
+    VA          slot = 0;
+    std::string name;
     std::vector<SwitchTable> switches;
 
     const disasm::Instruction& jump() const { return insns.back(); }
@@ -77,7 +79,6 @@ struct Function {
         return nullptr;
     }
 
-    u16 argMask = 0;
     u16 argPass = 0;
     u32 inMask = 0;
     u32 outMask = 0;

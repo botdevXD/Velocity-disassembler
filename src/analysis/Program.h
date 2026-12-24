@@ -1,6 +1,7 @@
 #pragma once
 #include "analysis/Cfg.h"
 #include "analysis/FunctionMap.h"
+#include "core/ZeroVector.h"
 #include "analysis/Guards.h"
 #include "analysis/Rtti.h"
 #include "core/Arena.h"
@@ -54,6 +55,7 @@ public:
 
     std::string nameForVA(VA va) const;
     std::string fullName(VA va) const;
+    std::string unnamed(VA entry) const;
     std::string defaultName(VA entry) const;
     static std::string shown(const std::string& symbol);
     std::string symbolName(VA va) const;
@@ -86,10 +88,10 @@ public:
     void setDataItems(RawVector<DataItem> sorted) { data_ = std::move(sorted); }
     const RawVector<DataItem>& dataItems() const { return data_; }
     u8   accessAt(VA va) const;
-    void clearCodeMap() { codeMap_.assign(image_->imageSize() / 64 + 1, 0); }
+    void clearCodeMap() { codeMap_.reset(image_->imageSize() / 64 + 1); }
     void markCode(u32 from, u32 to);
     bool isCodeByte(VA va) const;
-    const std::vector<u64>& codeMap() const { return codeMap_; }
+    const ZeroVector<u64>& codeMap() const { return codeMap_; }
 
     struct MadeString { u32 bytes = 0; bool wide = false; };
     std::string makeString(VA va);
@@ -135,7 +137,7 @@ private:
     RawVector<DataItem>                         data_;
     Rtti                                        rtti_;
     std::vector<Guarded>                        guards_;
-    std::vector<u64>                            codeMap_;
+    ZeroVector<u64>                             codeMap_;
 };
 
 }

@@ -205,6 +205,10 @@ const char* Image::kind() const {
     return is64() ? "PE32+ x86-64" : "PE32 x86";
 }
 
+size_t Image::symbolFrom(u32 rva) const {
+    return static_cast<size_t>(std::lower_bound(syms_.begin(), syms_.end(), rva, [](const Sym& s, u32 r) { return s.rva < r; }) - syms_.begin());
+}
+
 const char* Image::symbolForVA(VA va) const {
     if (!vaInImage(va)) return nullptr;
     const u32 rva = static_cast<u32>(va - imageBase_);

@@ -38,7 +38,7 @@ public:
 private:
     class Marks {
     public:
-        void reset(VA base, u64 size) { base_ = base; bits_.assign(size / 64 + 1, 0); size_ = size; }
+        void reset(VA base, u64 size) { base_ = base; bits_.reset(size / 64 + 1); size_ = size; }
         bool has(VA va) const {
             const u64 at = va - base_;
             return at < size_ ? bits_[at >> 6] >> (at & 63) & 1 : !far_.empty() && far_.count(va) != 0;
@@ -53,7 +53,7 @@ private:
         }
 
     private:
-        std::vector<u64> bits_;
+        ZeroVector<u64> bits_;
         std::unordered_set<VA> far_;
         VA  base_ = 0;
         u64 size_ = 0;
@@ -70,11 +70,19 @@ private:
         u32 used = 0, usedCount = 0;
         u32 tails = 0, tailsCount = 0;
         u32 handed = 0, handedCount = 0;
+        u32 goes = 0, path = 0, calls = 0, jumps = 0, assumed = 0;
+        u32 low = 0, high = 0;
+        u32 sites = 0, sitesCount = 0;
     };
+    struct Site { u32 insn, target; };
+    struct Seeds { std::vector<VA> list; Marks seen; };
     struct Worker;
     using Items = std::vector<std::pair<const FunctionMap::Entry*, std::vector<Item>>>;
 
-    std::vector<VA> collectSeeds() const;
+    Seeds           startSeeds() const;
+    std::vector<VA> collectSeeds(Seeds seeds, const std::vector<u32>& callees) const;
+    void                     settle(Items& items);
+    std::vector<const Item*> itemsOf(const Items& items);
     std::vector<VA> pointerSeeds(const Items& items);
     std::vector<VA> gapSeeds(bool first);
     std::vector<VA> sweep(bool first);
@@ -85,19 +93,19 @@ private:
     void            keepRefs();
     void            discover(std::vector<VA> batch, Items& items, AnalyzerStats& stats, bool again);
     void            findThrows();
-    void            findExits();
+    void            findExits(const std::vector<const Item*>& home);
     std::vector<VA> lastCalls() const;
     void            peek(std::vector<VA>& batch, Items& items);
     VA              slotOf(const disasm::Instruction& in, const disasm::Disassembler& dis) const;
     bool            endsItself(const disasm::Instruction* insns, size_t at, const disasm::Disassembler& dis) const;
-    bool            findNoReturn(const std::vector<u32>& changed, size_t known);
-    std::vector<u32> stale(bool jumps);
+    bool            findNoReturn(const std::vector<u32>& changed, size_t known, const Items& items);
+    std::vector<u32> stale(bool jumps, const Items& items);
     std::vector<VA> rebuild(const std::vector<u32>& which, Items& items);
-    void            findEmptyReturns(const Items& items);
+    void            findEmptyReturns(const std::vector<const Item*>& home);
     using Tails = std::vector<std::pair<VA, VA>>;
     void            countStackArgs();
     void            passStackArgs(Tails tails);
-    void            spreadFacts();
+    void            spreadFacts(const std::vector<const Item*>& home);
     void            findHanded();
     std::pair<u16, u16> givenAt(const Function& f, size_t call, Worker& w) const;
     void            unixRanges() const;
@@ -107,6 +115,7 @@ private:
     Item            analyzeOne(Function& fn, Worker& w);
     void            findBased(const Function& fn, Worker& w);
     void            touch(u32 rva);
+    bool            isDead(VA va) const;
 
     struct Range { u32 begin, end, owner; };
     mutable std::vector<Range> ranges_;
@@ -116,9 +125,12 @@ private:
     std::vector<VA>              cleanups_;
     std::unordered_set<VA>       deadSlots_, throwSlots_, selfSlots_, endSlots_;
     std::vector<VA>              throws_, exits_;
+    std::vector<u32>             throwSites_;
+    bool                         throwsKnown_ = false;
     std::unordered_set<VA>       atExit_;
     std::vector<u32>             writes_;
     Marks                        dead_;
+    std::vector<u64>             deadPages_;
     std::vector<VA>              made_;
     VA                           leaver_ = 0;
     Program&    prog_;
@@ -126,7 +138,7 @@ private:
     Marks       known_;
     u64         reach_ = 0;
     bool        apart_ = true, retired_ = false, spread_ = false, settled_ = false;
-    std::vector<u64> touched_;
+    ZeroVector<u64> touched_;
     std::vector<std::unique_ptr<Worker>> workers_;
 };
 

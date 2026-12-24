@@ -2337,13 +2337,14 @@ const analysis::Function* Flow::callee(const Expr& call) const {
 
 void Flow::transfer(int b, State& s, bool rewrite) {
     auto& st = B[b].st;
-    int pushes = 0;
+    int pushes = 0, own = 0;
+    std::set<i64> near;
     u32 written = 0;
     std::set<i64> stored;
     std::map<i64, i64> given;
     RegState raxBefore;
     int lastCall = -1;
-    if (!carry_.empty() && !x64 && traps.empty()) {
+    if (!carry_.empty() && !x64 && (traps.empty() || (B[b].pred.size() > 1 && !B[b].apart))) {
         bool all = !B[b].pred.empty();
         for (const int p : B[b].pred) all &= carry_[p].done;
         if (all) {
@@ -2362,6 +2363,11 @@ void Flow::transfer(int b, State& s, bool rewrite) {
             given = carry_[B[b].pred[0]].given;
         }
     }
+    if (!carry_.empty() && !x64 && B[b].pred.size() == 1)
+        if (const Block& p = B[B[b].pred[0]]; p.term == Block::T::Next || (p.term == Block::T::Branch && !p.st.empty() && (isThrow(*p.st.back()) || isTry(*p.st.back())))) {
+            own = carry_[B[b].pred[0]].own;
+            near = carry_[B[b].pred[0]].near;
+        }
     for (size_t i = 0; i < st.size(); ++i) {
         Stmt& x = *st[i];
         if (x.dead) continue;
@@ -2370,6 +2376,8 @@ void Flow::transfer(int b, State& s, bool rewrite) {
         if (rewrite) { x.e = e; x.addr = a; }
         if (x.k == SK::Assign && x.def < 16) {
             RegState n{3, 0};
+            if (!x64 && x.def == kRsp && e->k == EK::Load && e->w == ptr && e->a[0]->k == EK::StackAddr)
+                if (const auto it = parked_.find((i64)e->a[0]->imm); it != parked_.end() && it->second) n = {1, *it->second};
             if (e->k == EK::StackAddr) n = {1, (i64)e->imm};
             else if (e->k == EK::Const && !e->isAddr) n = {2, (i64)e->imm};
             if (x.def == kRsp && n.k != 1 && e->k == EK::Bin && e->a[0]->k == EK::StackAddr) {
@@ -2391,13 +2399,21 @@ void Flow::transfer(int b, State& s, bool rewrite) {
             s[x.def] = n;
             written |= 1u << x.def;
         } else if (x.k == SK::Store && a->k == EK::StackAddr) {
+            if (!x64 && !rewrite) {
+                const std::optional<i64> at = e->k == EK::StackAddr && raw->k == EK::Var && raw->var == kRsp ? std::optional<i64>((i64)e->imm) : std::nullopt;
+                if (const auto [it, fresh] = parked_.try_emplace((i64)a->imm, at); !fresh && it->second != at) it->second.reset();
+            }
             stored.insert((i64)a->imm);
+            for (int k = 0; !x64 && k < x.w; k += 4) {
+                stored.insert((i64)a->imm + k);
+                near.insert((i64)a->imm + k);
+            }
             if (e->k == EK::StackAddr) given[(i64)a->imm] = (i64)e->imm; else given.erase((i64)a->imm);
             const bool push = i && st[i - 1]->k == SK::Assign && st[i - 1]->def == kRsp && s[kRsp].k == 1 && (i64)a->imm == s[kRsp].v;
             const bool saves = raw->k == EK::Var && b == entry_ && raw->var < 16 && !(written >> raw->var & 1) &&
                                (raw->var == kRbx || raw->var == kRbp || raw->var == kRsi || raw->var == kRdi);
             const bool keeps = raw->k == EK::Var && raw->var < 16 && s[raw->var].k == 4;
-            if (push && !saves && !keeps) ++pushes;
+            if (push && !saves && !keeps) { ++pushes; ++own; }
         } else if (x.k == SK::Call && x.e->k == EK::Call) {
             if (rewrite)
                 for (size_t k = i; k-- > 0 && k + 4 > i;)
@@ -2437,8 +2453,9 @@ void Flow::transfer(int b, State& s, bool rewrite) {
                 } else ci.args = placesOf(*f, false);
                 if (!x64 && p) pops = f->retPop;
                 else if (!x64) {
-                    ci.stack = std::max<int>(ci.stack, f->retPop / 4);
+                    if (f->retPop) ci.stack = f->retPop / 4;
                     if (!f->retPop && fix > 0) ci.stack = std::max(ci.stack, std::min<int>((int)fix / 4, pushes));
+                    if (f->noreturn && !ci.stack && s[kRsp].k == 1) while (ci.stack < (own ? own : 16) && near.count(s[kRsp].v + 4 * ci.stack)) ++ci.stack;
                     pops = f->retPop;
                 }
             } else if (!x64) {
@@ -2463,7 +2480,8 @@ void Flow::transfer(int b, State& s, bool rewrite) {
                 for (const Place& q : ci.args)
                     if (q.loc >= 0 && q.loc < 16 && s[q.loc].k == 1) { taken_.insert(s[q.loc].v); if (ci.known) bare_.insert(s[q.loc].v); }
                 ci.stored = stored;
-                if (!x64 && prog.image()->isUnix() && !x.w && s[kRsp].k == 1) takeStores(b, i, ci);
+                if (!x64 && !x.w && s[kRsp].k == 1) takeStores(b, i, ci);
+                if (!x64 && !x.w && s[kRsp].k != 1) takePushes(b, i, ci, fix > 0 ? static_cast<int>(fix) / 4 : f && ci.known ? std::max<int>(ci.stack, f->retPop / 4) : 16);
                 calls_[&x] = ci;
             }
             raxBefore = s[kRax];
@@ -2471,7 +2489,8 @@ void Flow::transfer(int b, State& s, bool rewrite) {
             if (x.def == kRax) s[kRax] = {3, 0};
             for (int c : x.clob) if (c < 16) s[c] = {3, 0};
             if (s[kRsp].k == 1 && !x.w) s[kRsp].v += pops;
-            pushes = 0;
+            pushes = own = 0;
+            near.clear();
             stored.clear();
             given.clear();
         } else {
@@ -2479,15 +2498,97 @@ void Flow::transfer(int b, State& s, bool rewrite) {
             if (x.k == SK::Call && x.def >= 0 && x.def < 16) s[x.def] = {3, 0};
         }
     }
-    if (!carry_.empty()) carry_[b] = {pushes, std::move(stored), std::move(given), true};
+    if (!carry_.empty()) carry_[b] = {pushes, own, std::move(near), std::move(stored), std::move(given), true};
+}
+
+static bool isZeroAt(const std::vector<std::unique_ptr<Stmt>>& st, size_t at, const ExprPtr& e) {
+    if (e->k == EK::Const) return !e->imm && !e->isAddr;
+    if (e->k != EK::Var) return false;
+    while (at-- > 0) {
+        const Stmt& s = *st[at];
+        if (s.dead) continue;
+        if (std::find(s.clob.begin(), s.clob.end(), e->var) != s.clob.end()) return false;
+        if (s.def == e->var) return s.k == SK::Assign && s.e->k == EK::Const && !s.e->imm && !s.e->isAddr;
+    }
+    return false;
+}
+
+void Flow::takePushes(int b, size_t call, CallInfo& c, int most) {
+    c.loose = true;
+    c.stack = 0;
+    i64 at = 0;
+    const auto offset = [&](const ExprPtr& e) -> std::optional<i64> {
+        if (e->k == EK::Var && e->var == kRsp) return 0;
+        if (e->k == EK::Bin && (e->op == Op::Add || e->op == Op::Sub) && e->a[0]->k == EK::Var && e->a[0]->var == kRsp && e->a[1]->k == EK::Const) return e->op == Op::Add ? signedOf(e->a[1]->imm, 4) : -signedOf(e->a[1]->imm, 4);
+        return std::nullopt;
+    };
+    std::set<i64> closed;
+    size_t i = call;
+    for (int hops = 0;;) {
+        if (!i) {
+            if (B[b].pred.size() != 1 || ++hops > 8 || B[B[b].pred[0]].term != Block::T::Next) break;
+            b = B[b].pred[0];
+            i = B[b].st.size();
+            continue;
+        }
+        Stmt& s = *B[b].st[--i];
+        if (s.dead) continue;
+        if (s.k == SK::Call && s.e->k == EK::Call) break;
+        if (s.k == SK::Assign && s.def == kRsp) {
+            const auto by = offset(s.e);
+            if (!by) break;
+            at -= *by;
+            continue;
+        }
+        const auto to = s.k == SK::Store ? offset(s.addr) : std::nullopt;
+        if (!to) continue;
+        const i64 off = at + *to;
+        if (off < 0 || off & 3 || off / 4 + s.w / 4 > most || (s.w != 4 && s.w != 8) || s.e->w != s.w || !closed.insert(off).second || (s.w == 8 && !closed.insert(off + 4).second)) continue;
+        const int loc = nLocs_++;
+        c.given[static_cast<int>(off / 4)] = {loc, -1, 0, s.w, s.e->fp};
+        s.k = SK::Assign;
+        s.def = loc;
+        s.addr = nullptr;
+    }
+    for (auto own = c.given.find(0); own != c.given.end(); own = c.given.find(c.stack)) c.stack += own->second.w / 4;
+}
+
+int Flow::headOf(int b, i64 from) const {
+    const auto& pred = B[b].pred;
+    if (pred.size() != 2) return -1;
+    const auto side = [&](int p, int head) {
+        if (p == head) return true;
+        if (B[p].pred.size() != 1 || B[p].pred[0] != head || B[p].succ.size() != 1) return false;
+        return std::all_of(B[p].st.begin(), B[p].st.end(), [&](const StmtPtr& s) {
+            return s->dead || (s->k == SK::Assign && s->def != kRsp) || (s->k == SK::Store && s->addr->k == EK::StackAddr && (i64)s->addr->imm + s->w <= from);
+        });
+    };
+    for (const int head : {pred[0], pred[1], B[pred[0]].pred.size() == 1 ? B[pred[0]].pred[0] : -1})
+        if (head >= 0 && head != b && B[head].term == Block::T::Branch && B[head].succ.size() == 2 && side(pred[0], head) && side(pred[1], head)) return head;
+    return -1;
 }
 
 void Flow::takeStores(int b, size_t call, CallInfo& c) {
-    auto& st = B[b].st;
     const i64 end = c.sp + 4 * c.stack;
     std::set<i64> closed;
-    for (size_t i = call; i-- > 0;) {
-        Stmt& s = *st[i];
+    size_t i = call;
+    for (int hops = 0;;) {
+        if (!i) {
+            if (++hops > 16) break;
+            if (const int head = headOf(b, c.sp); head >= 0) {
+                b = head;
+                i = B[b].st.size();
+                continue;
+            }
+            if (B[b].pred.size() != 1) break;
+            const Block& p = B[B[b].pred[0]];
+            if (p.term != Block::T::Next && !(p.term == Block::T::Branch && !p.st.empty() && (isThrow(*p.st.back()) || isTry(*p.st.back())))) break;
+            b = B[b].pred[0];
+            i = p.st.size();
+            continue;
+        }
+        auto& st = B[b].st;
+        Stmt& s = *st[--i];
         if (s.dead) continue;
         if (s.k == SK::Call && s.e->k == EK::Call) break;
         bool whole = true;
@@ -2500,12 +2601,17 @@ void Flow::takeStores(int b, size_t call, CallInfo& c) {
         if (s.k != SK::Store || s.addr->k != EK::StackAddr) continue;
         const i64 at = (i64)s.addr->imm;
         if (at + s.w <= c.sp || at >= end) continue;
-        whole = !((at - c.sp) & 3) && (s.w == 4 || s.w == 8) && at >= c.sp && at + s.w <= end && s.e->w == s.w;
+        const bool zeros = s.w == 16 && isZeroAt(st, i, s.e);
+        whole = !((at - c.sp) & 3) && (s.w == 4 || s.w == 8 || s.w == 16) && at >= c.sp && at + s.w <= end && s.e->w == s.w;
         for (i64 k = at & ~3ll; k < at + s.w; k += 4) whole &= !closed.count(k);
         for (i64 k = at & ~3ll; k < at + s.w; k += 4) closed.insert(k);
         if (!whole) continue;
         const int loc = nLocs_++;
-        c.given[(int)((at - c.sp) / 4)] = {loc, -1, 0, s.w, s.e->fp};
+        if (zeros) {
+            for (int k = 0; k < 4; ++k) c.given[(int)((at - c.sp) / 4) + k] = {loc, -1, 0, 4, false};
+            s.e = mkConst(0, 4);
+            s.w = 4;
+        } else c.given[(int)((at - c.sp) / 4)] = {loc, -1, 0, s.w, s.e->fp};
         s.k = SK::Assign;
         s.def = loc;
         s.addr = nullptr;
@@ -2539,7 +2645,7 @@ void Flow::stackPass() {
     }
 
     const bool loose = !x64 && prog.image()->isUnix();
-    if (!traps.empty() || loose) carry_.resize(n);
+    if (!traps.empty() || !x64) carry_.resize(n);
     std::vector<State> in(n);
     std::vector<char> seen(n, 0), weak(n, 0);
     for (auto& r : in[0]) r = {3, 0};
@@ -2666,6 +2772,12 @@ void Flow::collectSlots() {
         scan(s.e);
     });
     for (const auto& [call, c] : calls_) {
+        for (int k = 0; !x64 && c.known && !c.typed && !c.loose && !call->w && k < c.stack; ++k) {
+            const i64 off = c.sp + ptr * k;
+            const auto lent = taken_.upper_bound(off);
+            if (c.given.count(k) || c.stored.count(off) || lent == taken_.begin() || *std::prev(lent) < c.sp) continue;
+            note(off, ptr);
+        }
         if (!call->w || !c.known) continue;
         const auto pass = [&](i64 off) {
             const auto after = slots.upper_bound(off);
@@ -2682,8 +2794,12 @@ void Flow::collectSlots() {
         Slot& s = it->second;
         s.local = s.w > 0 && s.w <= 16 && !(s.w & (s.w - 1)) && (!escaped(s.off) || kept.count(s.off));
     }
+    std::set<i64> passed;
+    for (const auto& [call, c] : calls_) for (int k = 0; !x64 && !c.typed && !c.loose && k < c.stack; ++k) if (!c.given.count(k)) passed.insert(c.sp + (call->w ? ptr : 0) - ptr + abi.firstStack + ptr * k);
     for (auto it = slots.begin(); it != slots.end(); ++it) {
         auto nx = std::next(it);
+        if (it->second.w > ptr)
+            for (auto in = nx; in != slots.end() && in->first < it->first + it->second.w; ++in) if (passed.count(in->first)) it->second.local = in->second.local = false;
         if (nx == slots.end() || it->second.off + it->second.w <= nx->second.off) continue;
         const auto after = std::next(nx);
         if (it->second.local && nx->second.local && it->second.w == 8 && nx->first == it->first + 4 && least[nx->first] == 4 && nx->second.w == 4 && least[it->first] >= 4 &&
@@ -2697,7 +2813,7 @@ void Flow::collectSlots() {
     for (auto it = slots.begin(); it != slots.end();) {
         auto nx = std::next(it);
         if (nx != slots.end() && !nx->second.taken && it->second.w > nx->second.w &&
-            nx->first + nx->second.w <= it->first + it->second.w) { slots.erase(nx); continue; }
+            nx->first + nx->second.w <= it->first + it->second.w && !passed.count(nx->first)) { slots.erase(nx); continue; }
         it = nx;
     }
     if (!x64)
@@ -2888,15 +3004,16 @@ void Flow::attachArgs() {
         for (int k = 0;; ++k) {
             if (const auto own = c.given.find(k); own != c.given.end() && k < c.stack) {
                 a.push_back(softVar(own->second.loc, own->second.w, own->second.fp));
-                if (own->second.w == 8) ++k;
+                k += std::max(own->second.w / ptr, 1) - 1;
                 continue;
             }
+            if (c.loose) break;
             const i64 off = entrySp + abi.firstStack + ptr * k;
             if (c.known || !x64 ? k >= c.stack : !c.stored.count(off) || loaded_.count(off) || taken_.count(off)) break;
             auto it = slots.find(off);
             if (it == slots.end() || !it->second.w) break;
             a.push_back(it->second.local ? softVar(it->second.loc, it->second.w) : mkLoad(mkStack(off, ptr), it->second.w));
-            if (!x64 && it->second.w == 8) ++k;
+            if (!x64) k += std::max(it->second.w / ptr, 1) - 1;
         }
     });
 }

@@ -508,8 +508,10 @@ const Function* Program::functionContaining(VA va) const {
 
 std::string Program::defaultName(VA entry) const {
     if (const char* s = image_->symbolForVA(entry)) return s;
-    return entry == image_->entryPoint() ? "start" : hexName("sub", entry);
+    return unnamed(entry);
 }
+
+std::string Program::unnamed(VA entry) const { return entry == image_->entryPoint() ? "start" : hexName("sub", entry); }
 
 std::optional<VA> Program::named(const std::string& name) const {
     auto it = byName_.find(name);

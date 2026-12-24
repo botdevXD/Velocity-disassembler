@@ -147,7 +147,7 @@ void Constants::setReg(ZydisRegister r, const Bits& b) {
     regs_ |= 1u << n;
 }
 
-Constants::Bits Constants::address(const ZydisDecodedOperand& op) const {
+Constants::Bits Constants::address(const LeanOperand& op) const {
     const auto& m = op.mem;
     if (m.base == ZYDIS_REGISTER_RIP || m.base == ZYDIS_REGISTER_EIP) return {};
     Bits r;
@@ -162,7 +162,7 @@ Constants::Bits Constants::address(const ZydisDecodedOperand& op) const {
     return x64_ ? r : cut(r, 32);
 }
 
-Constants::Place Constants::place(const ZydisDecodedOperand& op) const {
+Constants::Place Constants::place(const LeanOperand& op) const {
     const auto& m = op.mem;
     if (m.index != ZYDIS_REGISTER_NONE || m.base == ZYDIS_REGISTER_RIP || m.base == ZYDIS_REGISTER_EIP) return {0, 0, false};
     if (m.base == ZYDIS_REGISTER_NONE) return {kAbsolute, m.disp.value, true};
@@ -182,7 +182,7 @@ Constants::Bits Constants::loadAt(int base, i64 at, int size) const {
     return cut({}, size * 8);
 }
 
-Constants::Bits Constants::load(const ZydisDecodedOperand& op, u32 index) const {
+Constants::Bits Constants::load(const LeanOperand& op, u32 index) const {
     const int size = op.size / 8;
     if (op.mem.segment == ZYDIS_REGISTER_GS || op.mem.segment == ZYDIS_REGISTER_FS || windows_) {
         const bool segment = op.mem.segment == ZYDIS_REGISTER_GS;
@@ -234,14 +234,14 @@ void Constants::storeAt(int base, i64 at, int size, const Bits& b, bool others) 
     if (size == 8) s.bits.kind = b.kind;
 }
 
-void Constants::store(const ZydisDecodedOperand& op, const Bits& b) {
+void Constants::store(const LeanOperand& op, const Bits& b) {
     if (op.mem.segment == ZYDIS_REGISTER_GS || op.mem.segment == ZYDIS_REGISTER_FS) return;
     const Place p = place(op);
     if (p.known) storeAt(p.base, p.at, op.size / 8, b, true);
     else slots_ = 0;
 }
 
-Constants::Bits Constants::read(const ZydisDecodedOperand& op, int w, u32 index) const {
+Constants::Bits Constants::read(const LeanOperand& op, int w, u32 index) const {
     switch (op.type) {
         case ZYDIS_OPERAND_TYPE_REGISTER: return reg(op.reg.value);
         case ZYDIS_OPERAND_TYPE_MEMORY:   return load(op, index);
@@ -257,7 +257,7 @@ Constants::Bits Constants::read(const ZydisDecodedOperand& op, int w, u32 index)
     }
 }
 
-void Constants::write(const ZydisDecodedOperand& op, const Bits& b) {
+void Constants::write(const LeanOperand& op, const Bits& b) {
     if (op.type == ZYDIS_OPERAND_TYPE_REGISTER) setReg(op.reg.value, b);
     else if (op.type == ZYDIS_OPERAND_TYPE_MEMORY) store(op, b);
 }
@@ -316,7 +316,7 @@ std::optional<bool> Constants::condition(int cc) const {
     return r;
 }
 
-std::optional<Constants::Answer> Constants::jump(const ZydisDecodedInstruction& d) const {
+std::optional<Constants::Answer> Constants::jump(const Lean& d) const {
     if (d.mnemonic == ZYDIS_MNEMONIC_JRCXZ || d.mnemonic == ZYDIS_MNEMONIC_JECXZ) {
         const int  w = d.mnemonic == ZYDIS_MNEMONIC_JRCXZ ? 64 : 32;
         const Bits c = reg(w == 64 ? ZYDIS_REGISTER_RCX : ZYDIS_REGISTER_ECX);
@@ -333,13 +333,13 @@ std::optional<Constants::Answer> Constants::jump(const ZydisDecodedInstruction& 
     return Answer{*r, flags_.since};
 }
 
-bool Constants::plain(const ZydisDecodedInstruction& d, const ZydisDecodedOperand* o) {
+bool Constants::plain(const Lean& d, const LeanOperand* o) {
     const auto held = [&](ZydisRegister r) { const int n = kRegisters.number[r]; return n >= 0 && (regs_ >> n & 1); };
-    const auto open = [&](const ZydisDecodedOperand& op) {
+    const auto open = [&](const LeanOperand& op) {
         if (op.type == ZYDIS_OPERAND_TYPE_REGISTER) return !held(op.reg.value);
         return op.type == ZYDIS_OPERAND_TYPE_MEMORY && !slots_ && op.mem.segment != ZYDIS_REGISTER_GS && !held(op.mem.base);
     };
-    const auto lose = [&](const ZydisDecodedOperand& op) {
+    const auto lose = [&](const LeanOperand& op) {
         if (op.type != ZYDIS_OPERAND_TYPE_REGISTER) return op.type == ZYDIS_OPERAND_TYPE_MEMORY && !slots_;
         const int n = kRegisters.number[op.reg.value];
         if (n < 0 || slots_ || (kRegisters.width[op.reg.value] < 32 && (regs_ >> n & 1))) return false;
@@ -374,7 +374,58 @@ bool Constants::plain(const ZydisDecodedInstruction& d, const ZydisDecodedOperan
     }
 }
 
-void Constants::step(const ZydisDecodedInstruction& d, const ZydisDecodedOperand* o, u32 index, u32 written, bool absolute) {
+Constants::Step Constants::stepOf(const Lean& d, const LeanOperand* o) {
+    Step s;
+    s.maker = kMakers.any[d.mnemonic];
+    bool ok = true;
+    const auto holds = [&](ZydisRegister r) { if (const int n = kRegisters.number[r]; n >= 0) s.holds |= static_cast<u16>(1u << n); };
+    const auto opens = [&](const LeanOperand& op) {
+        if (op.type == ZYDIS_OPERAND_TYPE_REGISTER) holds(op.reg.value);
+        else if (op.type == ZYDIS_OPERAND_TYPE_MEMORY && op.mem.segment != ZYDIS_REGISTER_GS) holds(op.mem.base);
+        else ok = false;
+    };
+    const auto loses = [&](const LeanOperand& op) {
+        if (op.type != ZYDIS_OPERAND_TYPE_REGISTER) { ok &= op.type == ZYDIS_OPERAND_TYPE_MEMORY; return; }
+        const int n = kRegisters.number[op.reg.value];
+        if (n < 0) { ok = false; return; }
+        if (kRegisters.width[op.reg.value] < 32) s.holds |= static_cast<u16>(1u << n);
+        s.loses |= static_cast<u16>(1u << n);
+    };
+    const bool two = d.operand_count_visible == 2;
+    const auto m = d.mnemonic;
+    u8 kind = Step::kPlain;
+    switch (m) {
+        case ZYDIS_MNEMONIC_MOV: ok = two; if (ok) { opens(o[1]); loses(o[0]); } break;
+        case ZYDIS_MNEMONIC_LEA:
+            if (o[1].mem.base != ZYDIS_REGISTER_RIP) {
+                ok = o[1].mem.base != ZYDIS_REGISTER_NONE && (o[1].mem.index == ZYDIS_REGISTER_NONE || o[1].mem.scale < 2);
+                holds(o[1].mem.base);
+                holds(o[1].mem.index);
+            }
+            loses(o[0]);
+            break;
+        case ZYDIS_MNEMONIC_PUSH: opens(o[0]); s.loses |= 1u << 4; break;
+        case ZYDIS_MNEMONIC_POP:  loses(o[0]); s.loses |= 1u << 4; break;
+        case ZYDIS_MNEMONIC_TEST: case ZYDIS_MNEMONIC_CMP: case ZYDIS_MNEMONIC_ADD: case ZYDIS_MNEMONIC_SUB: case ZYDIS_MNEMONIC_AND: case ZYDIS_MNEMONIC_OR: case ZYDIS_MNEMONIC_XOR: {
+            const bool logic = m != ZYDIS_MNEMONIC_CMP && m != ZYDIS_MNEMONIC_ADD && m != ZYDIS_MNEMONIC_SUB;
+            ok = two;
+            if (!ok) break;
+            opens(o[0]);
+            if (o[1].type != ZYDIS_OPERAND_TYPE_IMMEDIATE) opens(o[1]);
+            else if (logic || !d.raw.imm[0].size) ok = false;
+            else s.bits = static_cast<u8>(o[0].size);
+            if ((m == ZYDIS_MNEMONIC_XOR || m == ZYDIS_MNEMONIC_SUB) && o[0].type == o[1].type && o[0].type == ZYDIS_OPERAND_TYPE_REGISTER && o[0].reg.value == o[1].reg.value) ok = false;
+            if (m != ZYDIS_MNEMONIC_TEST && m != ZYDIS_MNEMONIC_CMP) loses(o[0]);
+            kind = logic ? Step::kLogic : Step::kCompares;
+            break;
+        }
+        default: ok = false; break;
+    }
+    s.kind = ok ? kind : static_cast<u8>(Step::kFull);
+    return s;
+}
+
+void Constants::step(const Lean& d, const LeanOperand* o, u32 index, u32 written, bool absolute) {
     if (!regs_ && !slots_ && !flags_.k && !flags_.stepping && !kMakers.any[d.mnemonic]) return;
     index_ = index;
     address_ = absolute;

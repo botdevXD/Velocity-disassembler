@@ -1,20 +1,20 @@
 #pragma once
 #include "analysis/Program.h"
+#include "disasm/Lean.h"
 #include "image/Image.h"
 #include <Zydis/Zydis.h>
 #include <optional>
 
 namespace velocity_dism::analysis {
 
-inline std::optional<VA> memTarget(const Image& img, VA insnVA,
-                                   const ZydisDecodedInstruction& d,
-                                   const ZydisDecodedOperand& op) {
+template <class D, class O>
+std::optional<VA> memTarget(const Image& img, VA insnVA, const D& d, const O& op) {
     const auto& m = op.mem;
     if (m.base == ZYDIS_REGISTER_RIP || m.base == ZYDIS_REGISTER_EIP)
         return insnVA + d.length + static_cast<u64>(m.disp.value);
     if (m.segment == ZYDIS_REGISTER_FS || m.segment == ZYDIS_REGISTER_GS) return std::nullopt;
     if (const Image::Based* b = img.basedAt(insnVA)) return img.rvaToVA(b->to);
-    if (!m.disp.has_displacement) return std::nullopt;
+    if (!disasm::displaced(op)) return std::nullopt;
     RVA at = img.vaToRVA(insnVA) + d.raw.disp.offset;
     if (!img.is64()) {
         if (m.base == ZYDIS_REGISTER_EBX && d.mnemonic == ZYDIS_MNEMONIC_JMP)
@@ -28,9 +28,8 @@ inline std::optional<VA> memTarget(const Image& img, VA insnVA,
     return std::nullopt;
 }
 
-inline std::optional<VA> immTarget(const Image& img, VA insnVA,
-                                   const ZydisDecodedInstruction& d,
-                                   const ZydisDecodedOperand& op) {
+template <class D, class O>
+std::optional<VA> immTarget(const Image& img, VA insnVA, const D& d, const O& op) {
     if (op.imm.is_relative) return std::nullopt;
     RVA at = img.vaToRVA(insnVA) + d.raw.imm[0].offset;
     if (!img.is64() && d.raw.imm[0].size == 32)
@@ -50,11 +49,10 @@ inline u8 accessBit(int bits) {
          : bits >= 128 ? kAcc16 : 0;
 }
 
-template <class F>
-void forEachDataRef(const Image& img, VA insnVA, const ZydisDecodedInstruction& d,
-                    const ZydisDecodedOperand* ops, F&& f) {
+template <class D, class O, class F>
+void forEachDataRef(const Image& img, VA insnVA, const D& d, const O* ops, F&& f) {
     for (int i = 0; i < d.operand_count_visible; ++i) {
-        const ZydisDecodedOperand& op = ops[i];
+        const O& op = ops[i];
         if (op.type == ZYDIS_OPERAND_TYPE_MEMORY) {
             if (auto va = memTarget(img, insnVA, d, op); va && img.vaInImage(*va))
                 f(*va, op.mem.type == ZYDIS_MEMOP_TYPE_AGEN ? static_cast<u8>(kAccAddr)

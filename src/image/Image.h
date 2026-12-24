@@ -114,6 +114,8 @@ public:
     const char* symbolForVA(VA va) const;
     struct Symbol { u32 rva = 0; const char* name = nullptr; };
     size_t symbolCount() const { return syms_.size(); }
+    size_t symbolFrom(u32 rva) const;
+    u32    symbolRva(size_t i) const { return syms_[i].rva; }
     Symbol symbol(size_t i) const { return {syms_[i].rva, pool_.data() + syms_[i].name}; }
     std::optional<VA> symbolNamed(const std::string& name) const;
     void addSymbols(const std::vector<std::pair<u32, std::string>>& add, bool replace);
@@ -136,6 +138,7 @@ public:
 
     struct Based { u32 at = 0, to = 0; bool index = false; };
     const Based* basedAt(VA insn) const;
+    bool hasBased() const { return !based_.empty(); }
     void setBased(std::vector<Based> sorted) { based_ = std::move(sorted); }
 
 private:

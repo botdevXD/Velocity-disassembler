@@ -137,4 +137,17 @@ private:
     unsigned                          threads_ = 0;
 };
 
+template <class T>
+class Later {
+public:
+    template <class F> Later(ThreadPool& pool, F&& make) : result_(pool.submit(std::forward<F>(make))) {}
+    ~Later() { if (result_.valid()) result_.wait(); }
+    Later(const Later&) = delete;
+    Later& operator=(const Later&) = delete;
+    T get() { return result_.get(); }
+
+private:
+    std::future<T> result_;
+};
+
 }
