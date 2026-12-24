@@ -10,7 +10,7 @@ You get two programs:
 | `velocity_dism_cli.exe (if built for Windows Variant)` | The same engine for the command line and scripts |
 | --- | --- |
 | `velocity_dism (if built for Linux)` | The app |
-| `velocity_dism_cli (if built for  Linux)` | The same engine for the command line and scripts |
+| `velocity_dism_cli (if built for Linux)` | The same engine for the command line and scripts |
 
 On Linux they have the same names without `.exe`.
 
