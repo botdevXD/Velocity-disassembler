@@ -1,10 +1,14 @@
 #include "velocity_sdk.h"
+#ifdef _WIN32
 #include <windows.h>
+#pragma warning(disable : 4717)
+#else
+#include <dlfcn.h>
+#endif
+#include <cstdio>
 #include <cstring>
 #include <stdexcept>
 #include <string>
-
-#pragma warning(disable : 4717)
 
 static const VdApi* vd = nullptr;
 static VdPlugin*    self = nullptr;
@@ -14,11 +18,17 @@ static char         g_input[64] = "text";
 static volatile int* volatile g_nowhere = nullptr;
 
 static std::string stem() {
+#ifdef _WIN32
     HMODULE me = nullptr;
     GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)&stem, &me);
     char b[MAX_PATH] = "";
     GetModuleFileNameA(me, b, sizeof b);
     std::string s = b;
+#else
+    Dl_info me{};
+    dladdr((void*)&stem, &me);
+    std::string s = me.dli_fname ? me.dli_fname : "";
+#endif
     s = s.substr(s.find_last_of("\\/") + 1);
     return s.substr(0, s.find('.'));
 }
@@ -31,7 +41,7 @@ static const char* VD_CALL cell(void* user, uint64_t row, int column) {
     static char b[32];
     if (user && row == 3) crash();
     if (column == 2) return nullptr;
-    wsprintfA(b, "%d.%d", (int)row, column);
+    std::snprintf(b, sizeof b, "%d.%d", (int)row, column);
     return b;
 }
 

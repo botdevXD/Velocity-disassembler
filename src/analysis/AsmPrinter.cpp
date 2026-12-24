@@ -9,11 +9,11 @@ AsmPrinter::AsmPrinter(const Program& prog) : prog_(prog), dis_(prog.image()->bi
     ZydisFormatterSetProperty(&fmt_, ZYDIS_FORMATTER_PROP_FORCE_SEGMENT, ZYAN_FALSE);
     ZydisFormatterSetProperty(&fmt_, ZYDIS_FORMATTER_PROP_ADDR_PADDING_ABSOLUTE, ZYDIS_PADDING_DISABLED);
     ZydisFormatterSetHook(&fmt_, ZYDIS_FORMATTER_FUNC_FORMAT_OPERAND_MEM,
-                          reinterpret_cast<const void**>(&oldMem_));
+                          (const void**)&oldMem_);
     ZydisFormatterSetHook(&fmt_, ZYDIS_FORMATTER_FUNC_FORMAT_OPERAND_IMM,
-                          reinterpret_cast<const void**>(&oldImm_));
+                          (const void**)&oldImm_);
     ZydisFormatterSetHook(&fmt_, ZYDIS_FORMATTER_FUNC_PRINT_ADDRESS_ABS,
-                          reinterpret_cast<const void**>(&oldAddr_));
+                          (const void**)&oldAddr_);
 }
 
 ZyanStatus AsmPrinter::append(ZydisFormatterBuffer* buf, Ctx& ctx, std::string text) {

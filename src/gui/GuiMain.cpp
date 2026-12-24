@@ -3,9 +3,13 @@
 #include "gui/Plugins.h"
 #include "gui/Debug.h"
 #include "imgui_internal.h"
+#ifdef _WIN32
+#include <windows.h>
 #include <shellapi.h>
-
 #pragma comment(lib, "shell32.lib")
+#else
+#include "core/Stack.h"
+#endif
 
 using namespace velocity_dism;
 using namespace velocity_dism::gui;
@@ -59,7 +63,7 @@ static void frame() {
     if (std::exchange(first, false) && mcpSettings.autostart) { std::string why; startMcp(why); }
     finishAnalysis();
     finishDecompiling();
-    if (const std::wstring path = window::dropped(); !path.empty()) dropFile(pathText(path));
+    if (const auto path = window::dropped(); !path.empty()) dropFile(pathText(path));
     serveMcp();
     servePlugins();
     serveDebugger();
@@ -70,7 +74,7 @@ static void frame() {
     if (!g.imagePath.empty()) title += " - " + g.imagePath;
     if (g.dirty) title += " *";
     if (g.analyzing.load()) title += " (analyzing...)";
-    if (title != shown) SetWindowTextA(window::handle(), (shown = title).c_str());
+    if (title != shown) window::setTitle(shown = title);
 
     drawTitleBar();
     drawStatusBar();
@@ -82,19 +86,15 @@ static void frame() {
     drawDialogs();
 }
 
-int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int show) {
-    if (!window::create(inst, show, L"Velocity Dism")) return 1;
+static int start(const std::filesystem::path& file) {
+    if (!window::create(kAppName)) return 1;
     ImGuiIO& io = ImGui::GetIO();
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_DockingEnable;
     io.ConfigWindowsMoveFromTitleBarOnly = true;
     setupTheme(window::scale());
     addSettings();
 
-    int argc = 0;
-    if (LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc)) {
-        if (argc > 1) openFile(pathText(argv[1]));
-        LocalFree(argv);
-    }
+    if (!file.empty()) openFile(pathText(file));
 
     window::run(frame);
     stopDebugger();
@@ -106,3 +106,20 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int show) {
     window::destroy();
     return 0;
 }
+
+#ifdef _WIN32
+int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
+    int argc = 0;
+    std::filesystem::path file;
+    if (LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc)) {
+        if (argc > 1) file = argv[1];
+        LocalFree(argv);
+    }
+    return start(file);
+}
+#else
+int main(int argc, char** argv) {
+    useLargeStacks();
+    return start(argc > 1 ? argv[1] : "");
+}
+#endif

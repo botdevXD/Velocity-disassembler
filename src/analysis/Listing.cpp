@@ -142,24 +142,29 @@ void Listing::addItems(ThreadPool* pool) {
     spread(pool, runs.size(), 1, [&](size_t i) { std::copy_n(runs[i].from, runs[i].n, items_.begin() + runs[i].to); });
 }
 
-void Listing::findPointed(ThreadPool* pool) {
+void Listing::addPointed(u64 rva, std::vector<u32>& out) const {
     const Image& img = *prog_.image();
     const int ptr = img.is64() ? 8 : 4;
-    const u32 kind = (u32)(ptr == 8 ? Item::Q : Item::D);
+    u64 v = 0;
+    if (rva + ptr > img.imageSize()) return;
+    std::memcpy(&v, img.imageData() + rva, (size_t)ptr);
+    if (const auto to = v ? img.absToVA(rva, v, ptr) : std::nullopt; to && !prog_.isCodeByte(*to)) out.push_back((u32)img.vaToRVA(*to));
+}
+
+void Listing::addPointedInString(u64 from, u64 to, std::vector<u32>& out) const {
+    const u64 ptr = prog_.image()->is64() ? 8 : 4;
+    for (u64 p = (from - std::min<u64>(from, ptr - 1) + ptr - 1) / ptr * ptr; p < to; p += ptr) addPointed(p, out);
+}
+
+void Listing::findPointed(ThreadPool* pool) {
+    const u32 kind = (u32)(prog_.image()->is64() ? Item::Q : Item::D);
     constexpr size_t kStep = 1u << 17;
-    const auto target = [&](u64 rva, std::vector<u32>& out) {
-        u64 v = 0;
-        if (rva + ptr > img.imageSize()) return;
-        std::memcpy(&v, img.imageData() + rva, (size_t)ptr);
-        if (const auto to = v ? img.absToVA(rva, v, ptr) : std::nullopt; to && !prog_.isCodeByte(*to)) out.push_back((u32)img.vaToRVA(*to));
-    };
     std::vector<std::vector<u32>> found((items_.size() + kStep - 1) / kStep);
     if (!found.empty())
-        for (const auto& [rva, s] : prog_.madeStrings())
-            for (u64 p = (rva - std::min<u64>(rva, ptr - 1) + ptr - 1) / ptr * ptr; p < rva + s.bytes; p += ptr) target(p, found[0]);
+        for (const auto& [rva, s] : prog_.madeStrings()) addPointedInString(rva, rva + s.bytes, found[0]);
     spread(pool, found.size(), 1, [&](size_t n) {
         for (size_t i = n * kStep; i < std::min(items_.size(), (n + 1) * kStep); ++i) {
-            if (items_[i] >> 29 == kind) target(items_[i] & kRvaMask, found[n]);
+            if (items_[i] >> 29 == kind) addPointed(items_[i] & kRvaMask, found[n]);
         }
         std::sort(found[n].begin(), found[n].end());
         found[n].erase(std::unique(found[n].begin(), found[n].end()), found[n].end());
@@ -173,7 +178,7 @@ void Listing::findPointed(ThreadPool* pool) {
             found[a] = std::move(both);
             found[b] = {};
         });
-    if (!found.empty()) pointed_ = std::move(found[0]);
+    pointed_ = found.empty() ? std::vector<u32>() : std::move(found[0]);
     pointed_.shrink_to_fit();
 }
 
@@ -412,7 +417,7 @@ RVA Listing::addData(RVA from, RVA to, RVA stop, const Section& sec, std::vector
     return p;
 }
 
-std::optional<Listing::Moved> Listing::remake(RVA from, RVA to) {
+std::optional<Listing::Moved> Listing::remake(RVA from, RVA to, ThreadPool* pool) {
     auto b = std::upper_bound(blocks_.begin(), blocks_.end(), (u32)from, [](u32 v, const Block& x) { return v < x.rva; });
     while (b != blocks_.begin() && (--b)->kind != BlockKind::Data) if (b->kind == BlockKind::Section) return std::nullopt;
     if (b == blocks_.end() || b->kind != BlockKind::Data || from >= b->end || !b->count) return std::nullopt;
@@ -437,6 +442,17 @@ std::optional<Listing::Moved> Listing::remake(RVA from, RVA to) {
         if (at != meet.end() && (*at & kRvaMask) == p) { end = behind + (at - meet.begin()); break; }
         if (all) break;
     }
+    const u32 kind = (u32)(prog_.image()->is64() ? Item::Q : Item::D);
+    const auto pointed = [&](auto at, auto stop, bool text) {
+        std::vector<u32> all;
+        for (; at != stop; ++at) if (*at >> 29 == kind) addPointed(*at & kRvaMask, all);
+        if (text) addPointedInString(from, to, all);
+        std::sort(all.begin(), all.end());
+        all.erase(std::unique(all.begin(), all.end()), all.end());
+        return all;
+    };
+    const bool made = prog_.madeStringAt(prog_.image()->rvaToVA(from)) != nullptr;
+    const bool others = pointed(first, end, !made) != pointed(fresh.begin(), fresh.end(), made);
     Moved m{b->row + (first - items), end - first, (i64)fresh.size()};
     const size_t at = (size_t)(first - items_.begin());
     if (m.after > m.before) items_.insert(end, (size_t)(m.after - m.before), 0u);
@@ -449,6 +465,7 @@ std::optional<Listing::Moved> Listing::remake(RVA from, RVA to) {
         if (b->kind == BlockKind::Data) b->index = (u32)((i64)b->index + by);
     }
     rows_ += by;
+    if (others) findPointed(pool);
     return m;
 }
 

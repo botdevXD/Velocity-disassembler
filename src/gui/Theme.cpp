@@ -3,13 +3,18 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include "gui/Module.h"
+#endif
 
 namespace velocity_dism::gui {
 
@@ -21,12 +26,22 @@ float px(float v) { return v * g_scale; }
 
 static std::string findFont(const std::vector<std::string>& wanted) {
     namespace fs = std::filesystem;
-    char buf[MAX_PATH * 2] = {0};
     std::vector<fs::path> dirs;
+    std::error_code ec;
+#ifdef _WIN32
+    char buf[MAX_PATH * 2] = {0};
     if (GetModuleFileNameA(nullptr, buf, sizeof buf)) dirs.push_back(fs::path(buf).parent_path() / "fonts");
     if (GetEnvironmentVariableA("LOCALAPPDATA", buf, sizeof buf)) dirs.push_back(fs::path(buf) / "Microsoft/Windows/Fonts");
     if (GetWindowsDirectoryA(buf, sizeof buf)) dirs.push_back(fs::path(buf) / "Fonts");
-    std::error_code ec;
+#else
+    dirs.push_back(module::program().parent_path() / "fonts");
+    std::vector<fs::path> roots = {"/usr/local/share/fonts", "/usr/share/fonts"};
+    if (const char* home = std::getenv("HOME")) roots.insert(roots.begin(), {fs::path(home) / ".local/share/fonts", fs::path(home) / ".fonts"});
+    for (const fs::path& root : roots) {
+        dirs.push_back(root);
+        for (fs::recursive_directory_iterator it(root, fs::directory_options::skip_permission_denied, ec), end; !ec && it != end; it.increment(ec)) if (it->is_directory(ec)) dirs.push_back(it->path());
+    }
+#endif
     for (const std::string& w : wanted)
         for (const fs::path& d : dirs)
             if (fs::exists(d / w, ec)) return (d / w).string();
@@ -70,9 +85,9 @@ void setupTheme(float dpiScale) {
         useDesignSize(path, cfg);
         return atlas->AddFontFromFileTTF(path.c_str(), 13.0f, &cfg);
     };
-    fonts.ui   = load({"DMSans-Medium.ttf", "DMSans_18pt-Medium.ttf", "DMSans_24pt-Medium.ttf", "DMSans-Regular.ttf", "segoeui.ttf"});
-    fonts.bold = load({"DMSans-Bold.ttf", "DMSans_18pt-Bold.ttf", "DMSans_24pt-Bold.ttf", "seguisb.ttf", "segoeuib.ttf"});
-    fonts.mono = load({"JetBrainsMono-Regular.ttf", "CascadiaMono.ttf", "consola.ttf"});
+    fonts.ui   = load({"DMSans-Medium.ttf", "DMSans_18pt-Medium.ttf", "DMSans_24pt-Medium.ttf", "DMSans-Regular.ttf", "segoeui.ttf", "NotoSans-Regular.ttf", "DejaVuSans.ttf", "LiberationSans-Regular.ttf"});
+    fonts.bold = load({"DMSans-Bold.ttf", "DMSans_18pt-Bold.ttf", "DMSans_24pt-Bold.ttf", "seguisb.ttf", "segoeuib.ttf", "NotoSans-SemiBold.ttf", "NotoSans-Bold.ttf", "DejaVuSans-Bold.ttf", "LiberationSans-Bold.ttf"});
+    fonts.mono = load({"JetBrainsMono-Regular.ttf", "CascadiaMono.ttf", "consola.ttf", "NotoSansMono-Regular.ttf", "DejaVuSansMono.ttf", "LiberationMono-Regular.ttf"});
     if (!fonts.mono) fonts.mono = atlas->AddFontDefault();
     if (!fonts.ui)   fonts.ui   = fonts.mono;
     if (!fonts.bold) fonts.bold = fonts.ui;

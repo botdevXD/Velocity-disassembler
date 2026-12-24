@@ -3,8 +3,12 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#ifdef _WIN32
 #include <windows.h>
 #include <compressapi.h>
+#else
+#include "core/Xpress.h"
+#endif
 
 namespace velocity_dism::analysis {
 
@@ -27,6 +31,57 @@ static u64 hashOf(const void* data, size_t n) {
     return h;
 }
 
+#ifdef _WIN32
+
+static bool packBlock(std::span<const u8> raw, std::vector<u8>& out) {
+    COMPRESSOR_HANDLE h = nullptr;
+    if (!CreateCompressor(COMPRESS_ALGORITHM_XPRESS_HUFF, nullptr, &h)) return false;
+    std::vector<u8> buf(raw.size() + 0x10000);
+    SIZE_T got = 0;
+    BOOL done = Compress(h, raw.data(), raw.size(), buf.data(), buf.size(), &got);
+    if (!done && GetLastError() == ERROR_INSUFFICIENT_BUFFER) {
+        buf.resize(got);
+        done = Compress(h, raw.data(), raw.size(), buf.data(), buf.size(), &got);
+    }
+    CloseCompressor(h);
+    if (done) out.assign(buf.begin(), buf.begin() + got);
+    return done;
+}
+
+static bool unpackBlock(const std::vector<u8>& packed, u8* out, size_t size) {
+    DECOMPRESSOR_HANDLE h = nullptr;
+    if (!CreateDecompressor(COMPRESS_ALGORITHM_XPRESS_HUFF, nullptr, &h)) return false;
+    SIZE_T got = 0;
+    const bool done = Decompress(h, packed.data(), packed.size(), out, size, &got) && got == size;
+    CloseDecompressor(h);
+    return done;
+}
+
+static bool replaceFile(const std::string& from, const std::string& to, std::string& why) {
+    if (MoveFileExA(from.c_str(), to.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) return true;
+    why = "error " + std::to_string(GetLastError());
+    return false;
+}
+
+#else
+
+static bool packBlock(std::span<const u8> raw, std::vector<u8>& out) {
+    const std::vector<u8> packed = xpress::pack(raw);
+    out.assign(packed.begin(), packed.end());
+    return true;
+}
+
+static bool unpackBlock(const std::vector<u8>& packed, u8* out, size_t size) { return xpress::unpack(packed, out, size); }
+
+static bool replaceFile(const std::string& from, const std::string& to, std::string& why) {
+    std::error_code ec;
+    std::filesystem::rename(from, to, ec);
+    if (ec) why = ec.message();
+    return !ec;
+}
+
+#endif
+
 bool packFile(std::span<const u8> raw, PackedFile& out, ThreadPool& pool, std::string& err) {
     out.size = raw.size();
     out.blocks.assign((raw.size() + PackedFile::kBlock - 1) / PackedFile::kBlock, {});
@@ -36,18 +91,7 @@ bool packFile(std::span<const u8> raw, PackedFile& out, ThreadPool& pool, std::s
         const size_t n = std::min(PackedFile::kBlock, raw.size() - i * PackedFile::kBlock);
         PackedFile::Block& b = out.blocks[i];
         b.hash = hashOf(p, n);
-        COMPRESSOR_HANDLE h = nullptr;
-        if (!CreateCompressor(COMPRESS_ALGORITHM_XPRESS_HUFF, nullptr, &h)) { ok = false; return; }
-        std::vector<u8> buf(n + 0x10000);
-        SIZE_T got = 0;
-        BOOL done = Compress(h, p, n, buf.data(), buf.size(), &got);
-        if (!done && GetLastError() == ERROR_INSUFFICIENT_BUFFER) {
-            buf.resize(got);
-            done = Compress(h, p, n, buf.data(), buf.size(), &got);
-        }
-        CloseCompressor(h);
-        if (done) b.data.assign(buf.begin(), buf.begin() + got);
-        else ok = false;
+        if (!packBlock({p, n}, b.data)) ok = false;
     });
     if (!ok) { err = "could not compress the file"; out = {}; }
     return ok;
@@ -59,12 +103,8 @@ bool unpackFile(const PackedFile& in, FileBytes& raw, ThreadPool& pool, std::str
     pool.parallelFor(0, in.blocks.size(), [&](size_t i) {
         u8* p = raw.data() + i * PackedFile::kBlock;
         const size_t n = std::min<size_t>(PackedFile::kBlock, raw.size() - i * PackedFile::kBlock);
-        DECOMPRESSOR_HANDLE h = nullptr;
-        if (!CreateDecompressor(COMPRESS_ALGORITHM_XPRESS_HUFF, nullptr, &h)) { ok = false; return; }
-        SIZE_T got = 0;
         const PackedFile::Block& b = in.blocks[i];
-        if (!Decompress(h, b.data.data(), b.data.size(), p, n, &got) || got != n || hashOf(p, n) != b.hash) ok = false;
-        CloseDecompressor(h);
+        if (!unpackBlock(b.data, p, n) || hashOf(p, n) != b.hash) ok = false;
     });
     if (!ok) { err = "the database is damaged (the stored file does not unpack)"; raw = {}; }
     return ok;
@@ -276,8 +316,8 @@ bool saveDatabase(const std::string& path, const Database& db, const PackedFile&
             return false;
         }
     }
-    if (!MoveFileExA(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        err = "cannot replace " + path + " (error " + std::to_string(GetLastError()) + ")";
+    if (std::string why; !replaceFile(tmp, path, why)) {
+        err = "cannot replace " + path + " (" + why + ")";
         std::filesystem::remove(tmp, ec);
         return false;
     }

@@ -42,9 +42,48 @@ jobs:
           archive: false
           if-no-files-found: error
 
+  linux:
+    name: Build Linux
+    needs: build
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install SDL3
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libsdl3-dev
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: Velocity-Disassembler.win.x64.7z
+          path: windows
+
+      - name: Configure
+        run: cmake -S . -B build
+
+      - name: Build
+        run: cmake --build build --parallel $(nproc)
+
+      - name: Decompile the Windows version
+        run: |
+          7z x -owindows windows/Velocity-Disassembler.win.x64.7z
+          build/bin/velocity_dism_cli windows/velocity_dism.exe --export-c build/check.c
+
+      - name: Pack
+        run: |
+          strip build/bin/velocity_dism build/bin/velocity_dism_cli build/bin/plugins/sig_maker.so
+          tar -czf Velocity-Disassembler.linux.x64.tar.gz -C build/bin velocity_dism velocity_dism_cli plugins
+
+      - uses: actions/upload-artifact@v7
+        with:
+          path: Velocity-Disassembler.linux.x64.tar.gz
+          archive: false
+          if-no-files-found: error
+
   release:
     name: Release
-    needs: build
+    needs: [build, linux]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -82,4 +121,4 @@ jobs:
           else
             changes '## %s%n%n%b' > notes.md
           fi
-          gh release create "$tag" files/*.7z --target "$GITHUB_SHA" --title "Velocity Disassembler $tag" --notes-file notes.md
+          gh release create "$tag" files/*.7z files/*.tar.gz --target "$GITHUB_SHA" --title "Velocity Disassembler $tag" --notes-file notes.md

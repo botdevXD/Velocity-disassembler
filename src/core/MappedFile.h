@@ -16,8 +16,10 @@ public:
     u64       size() const { return size_; }
 
 private:
+#ifdef _WIN32
     void*     file_ = nullptr;
     void*     map_ = nullptr;
+#endif
     const u8* data_ = nullptr;
     u64       size_ = 0;
 };

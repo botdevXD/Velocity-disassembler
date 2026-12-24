@@ -4,12 +4,16 @@
 #include "gui/App.h"
 #include "gui/Window.h"
 #include "imgui_internal.h"
+#ifdef _WIN32
 #include <windows.h>
+#endif
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <map>
+#include <thread>
 
 namespace velocity_dism::gui {
 
@@ -80,7 +84,8 @@ std::string hex(u64 v, int digits = 0) {
 int digits() { return g_shot.now && !g_shot.now->x64 ? 8 : debug().x64() ? 16 : 8; }
 int word() { return debug().x64() ? 8 : 4; }
 
-std::wstring wide(const std::string& s, UINT page) {
+#ifdef _WIN32
+std::wstring wide(const std::string& s, UINT page = CP_UTF8) {
     std::wstring w(s.size(), L'\0');
     w.resize((size_t)std::max(0, MultiByteToWideChar(page, 0, s.c_str(), (int)s.size(), w.data(), (int)w.size())));
     return w;
@@ -90,6 +95,11 @@ std::string utf8(const std::wstring& w) {
     s.resize((size_t)std::max(0, WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), s.data(), (int)s.size(), nullptr, nullptr)));
     return s;
 }
+std::string pathUtf8(const std::string& path) { return utf8(wide(path, CP_ACP)); }
+#else
+std::wstring wide(const std::string& s) { return {s.begin(), s.end()}; }
+std::string pathUtf8(const std::string& path) { return path; }
+#endif
 
 std::string lower(std::string s) {
     for (char& c : s) c = (char)std::tolower((unsigned char)c);
@@ -880,7 +890,7 @@ bool enter() { return !ImGui::IsAnyItemActive() && (ImGui::IsKeyPressed(ImGuiKey
 Identity identity() {
     Identity id;
     if (!g.image || g.image->format() != Format::PE) return id;
-    id.file = utf8(wide(fileOf(g.sourcePath), CP_ACP));
+    id.file = pathUtf8(fileOf(g.sourcePath));
     Headers h;
     const Reader read = [](u64 at, void* to, size_t n) {
         const u64 size = g.image->imageSize();
@@ -959,6 +969,8 @@ std::optional<u64> parseLive(const std::string& text) {
     return any ? std::optional<u64>(sum) : std::nullopt;
 }
 
+bool debuggerWorks() { return canDebug(true) || canDebug(false); }
+
 bool debugStopped() { return g_shot.state == State::Stopped; }
 
 std::string debugStatus() { return g_shot.state == State::None ? "" : settled() ? "Debugger: stopped" : "Debugger: running"; }
@@ -1006,7 +1018,7 @@ void loadBreakpoints(const std::vector<analysis::Database::Point>& all) {
 void debugOpened() {
     debug().setIdentity(identity());
     loadBreakpoints({});
-    const std::string path = g.image->format() == Format::PE && !g.image->isDll() ? utf8(wide(g.sourcePath, CP_ACP)) : "";
+    const std::string path = g.image->format() == Format::PE && !g.image->isDll() ? pathUtf8(g.sourcePath) : "";
     if (g_launchFor == g.sourcePath) return;
     g_launch = {};
     g_launchFor = g.sourcePath;
@@ -1031,7 +1043,7 @@ void serveDebugger() {
 void stopDebugger() {
     if (debug().state() == State::None) return;
     if (debug().attached()) debug().detach(); else debug().kill();
-    for (int i = 0; i < 300 && debug().state() != State::None; ++i) Sleep(10);
+    for (int i = 0; i < 300 && debug().state() != State::None; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
 }
 
 bool startDebugging(const Launch& what) {
@@ -1052,6 +1064,7 @@ bool startDebugging(const Launch& what) {
 }
 
 void toggleBreakpoint(VA va) {
+    if (!debuggerWorks()) return;
     if (!g.program || !g.image->vaInImage(va)) return;
     const Place at{"", g.image->vaToRVA(va)};
     bool gone = false;
@@ -1095,6 +1108,7 @@ static void breakpointHere() {
 }
 
 void debugKeys() {
+    if (!debuggerWorks()) return;
     const ImGuiIO& io = ImGui::GetIO();
     const auto pressed = [](ImGuiKey k, bool again = false) { return ImGui::IsKeyPressed(k, again); };
     const bool plain = !io.KeyCtrl && !io.KeyAlt && !io.KeyShift, ctrl = io.KeyCtrl && !io.KeyAlt && !io.KeyShift;
@@ -1139,6 +1153,7 @@ void drawDebugMenu() {
 }
 
 void drawDebugEntries() {
+    if (!debuggerWorks()) return;
     const auto va = addressHere();
     if (!va || !g.image->vaInImage(*va)) return;
     ImGui::Separator();
@@ -1184,7 +1199,7 @@ void drawDebugStart() {
     bool ok = !first && enter();
     ok |= field("##path", "Program", "Path of the .exe", g_launch.path, sizeof g_launch.path, first && !known, 92);
     ImGui::SameLine();
-    if (pushButton("Browse...", false, 84)) if (const std::string p = askProgram(); !p.empty()) std::snprintf(g_launch.path, sizeof g_launch.path, "%s", utf8(wide(p, CP_ACP)).c_str());
+    if (pushButton("Browse...", false, 84)) if (const std::string p = askProgram(); !p.empty()) std::snprintf(g_launch.path, sizeof g_launch.path, "%s", pathUtf8(p).c_str());
     ok |= field("##arguments", "Arguments", "None", g_launch.arguments, sizeof g_launch.arguments, first && known);
     ok |= field("##folder", "Start in", "The program's own folder", g_launch.folder, sizeof g_launch.folder);
     if (!why.empty()) colored(why, col::kRed);
@@ -1193,9 +1208,9 @@ void drawDebugStart() {
     if (pushButton("Cancel", false, 90) || ImGui::IsKeyPressed(ImGuiKey_Escape, false)) ImGui::CloseCurrentPopup();
     else if (ok) {
         Launch l;
-        l.path = wide(g_launch.path, CP_UTF8);
-        l.arguments = wide(g_launch.arguments, CP_UTF8);
-        l.folder = wide(g_launch.folder, CP_UTF8);
+        l.path = wide(g_launch.path);
+        l.arguments = wide(g_launch.arguments);
+        l.folder = wide(g_launch.folder);
         if (l.path.empty()) why = "Choose a program first";
         else if (startDebugging(l)) ImGui::CloseCurrentPopup();
         else why = g.status;

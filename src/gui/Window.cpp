@@ -1,8 +1,10 @@
 #include "gui/Window.h"
+#include "gui/Logo.h"
 #include "imgui_impl_dx11.h"
 #include "imgui_impl_win32.h"
+#include <windows.h>
 #include <algorithm>
-#include <cmath>
+#include <commdlg.h>
 #include <d3d11.h>
 #include <dwmapi.h>
 #include <shellapi.h>
@@ -13,6 +15,7 @@
 #pragma comment(lib, "dxgi.lib")
 #pragma comment(lib, "dwmapi.lib")
 #pragma comment(lib, "shell32.lib")
+#pragma comment(lib, "comdlg32.lib")
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND, UINT, WPARAM, LPARAM);
 
@@ -32,13 +35,16 @@ static TitleBar                g_bar;
 static std::function<void()>   g_frame;
 static constexpr UINT_PTR      kTimer = 1;
 
-HWND  handle()    { return g_hwnd; }
+void* handle()    { return g_hwnd; }
 float scale()     { return g_dpi; }
 bool  maximized() { return IsZoomed(g_hwnd) != 0; }
 void  minimize()  { ShowWindow(g_hwnd, SW_MINIMIZE); }
 void  toggleMaximized() { ShowWindow(g_hwnd, maximized() ? SW_RESTORE : SW_MAXIMIZE); }
 bool  closeAsked() { const bool c = g_close; g_close = false; return c; }
-std::wstring dropped() { return std::exchange(g_dropped, {}); }
+std::filesystem::path dropped() { return std::exchange(g_dropped, {}); }
+void  setTitle(const std::string& title) { SetWindowTextA(g_hwnd, title.c_str()); }
+void  quit() { PostQuitMessage(0); }
+void  wake() { PostMessageW(g_hwnd, WM_NULL, 0, 0); }
 void  setTitleBar(TitleBar bar) { g_bar = std::move(bar); }
 
 static void createTarget() {
@@ -194,8 +200,8 @@ static LRESULT CALLBACK proc(HWND h, UINT msg, WPARAM w, LPARAM l) {
     return DefWindowProcW(h, msg, w, l);
 }
 
-bool create(HINSTANCE inst, int show, const wchar_t* title) {
-    g_inst = inst;
+bool create(const char* title) {
+    const HINSTANCE inst = g_inst = GetModuleHandleW(nullptr);
     ImGui_ImplWin32_EnableDpiAwareness();
     WNDCLASSEXW wc = {};
     wc.cbSize = sizeof(wc);
@@ -214,7 +220,7 @@ bool create(HINSTANCE inst, int show, const wchar_t* title) {
     GetMonitorInfoW(mon, &mi);
     const int maxW = mi.rcWork.right - mi.rcWork.left, maxH = mi.rcWork.bottom - mi.rcWork.top;
     const int w = std::min((int)(1440 * g_dpi), maxW), h = std::min((int)(1020 * g_dpi), maxH);
-    g_hwnd = CreateWindowW(wc.lpszClassName, title, WS_OVERLAPPEDWINDOW, mi.rcWork.left + (maxW - w) / 2, mi.rcWork.top + (maxH - h) / 2, w, h,
+    g_hwnd = CreateWindowW(wc.lpszClassName, std::filesystem::path(title).c_str(), WS_OVERLAPPEDWINDOW, mi.rcWork.left + (maxW - w) / 2, mi.rcWork.top + (maxH - h) / 2, w, h,
                            nullptr, nullptr, inst, nullptr);
     if (!g_hwnd) return false;
     const BOOL dark = TRUE;
@@ -231,7 +237,7 @@ bool create(HINSTANCE inst, int show, const wchar_t* title) {
     ImGui::CreateContext();
     ImGui_ImplWin32_Init(g_hwnd);
     ImGui_ImplDX11_Init(g_device, g_ctx);
-    ShowWindow(g_hwnd, show);
+    ShowWindow(g_hwnd, SW_SHOWDEFAULT);
     UpdateWindow(g_hwnd);
     return true;
 }
@@ -257,8 +263,8 @@ ImTextureRef logo(int size) {
     if (g_logo.size == size) return ImTextureRef((ImTextureID)(intptr_t)g_logo.view);
     if (g_logo.view) { g_logo.view->Release(); g_logo.view = nullptr; }
     g_logo.size = size;
-    constexpr int kFull = 256;
-    std::vector<unsigned char> in(kFull * kFull * 4), out((size_t)size * size * 4);
+    constexpr int kFull = kLogoSize;
+    std::vector<unsigned char> in(kFull * kFull * 4);
     if (HICON icon = (HICON)LoadImageW(g_inst, MAKEINTRESOURCEW(1), IMAGE_ICON, kFull, kFull, 0)) {
         ICONINFO ii = {};
         if (GetIconInfo(icon, &ii)) {
@@ -276,29 +282,9 @@ ImTextureRef logo(int size) {
         }
         DestroyIcon(icon);
     }
-    int x0 = kFull, y0 = kFull, x1 = 0, y1 = 0;
-    for (int y = 0; y < kFull; ++y)
-        for (int x = 0; x < kFull; ++x)
-            if (in[(y * kFull + x) * 4 + 3] > 8) { x0 = std::min(x0, x); x1 = std::max(x1, x + 1); y0 = std::min(y0, y); y1 = std::max(y1, y + 1); }
-    if (x0 >= x1) return ImTextureRef((ImTextureID)0);
-    const float side = (float)std::max(x1 - x0, y1 - y0), left = (x0 + x1 - side) / 2, top = (y0 + y1 - side) / 2, step = side / size;
-    for (int y = 0; y < size; ++y)
-        for (int x = 0; x < size; ++x) {
-            double sum[4] = {0}, area = 0;
-            const float ax = left + x * step, ay = top + y * step;
-            for (int sy = (int)std::floor(ay); sy < ay + step; ++sy)
-                for (int sx = (int)std::floor(ax); sx < ax + step; ++sx) {
-                    const double part = (std::min<double>(sx + 1, ax + step) - std::max<double>(sx, ax)) * (std::min<double>(sy + 1, ay + step) - std::max<double>(sy, ay));
-                    area += part;
-                    if (sx < 0 || sy < 0 || sx >= kFull || sy >= kFull) continue;
-                    const unsigned char* p = &in[(sy * kFull + sx) * 4];
-                    for (int c = 0; c < 3; ++c) sum[c] += part * p[2 - c] * p[3];
-                    sum[3] += part * p[3];
-                }
-            unsigned char* o = &out[((size_t)y * size + x) * 4];
-            for (int c = 0; c < 3; ++c) o[c] = sum[3] > 0 ? (unsigned char)std::lround(sum[c] / sum[3]) : 0;
-            o[3] = (unsigned char)std::lround(sum[3] / area);
-        }
+    for (size_t i = 0; i < in.size(); i += 4) std::swap(in[i], in[i + 2]);
+    const std::vector<unsigned char> out = shrinkLogo(in, size);
+    if (out.empty()) return ImTextureRef((ImTextureID)0);
     D3D11_TEXTURE2D_DESC td = {};
     td.Width = td.Height = (UINT)size;
     td.MipLevels = td.ArraySize = 1;
@@ -314,5 +300,29 @@ ImTextureRef logo(int size) {
     }
     return ImTextureRef((ImTextureID)(intptr_t)g_logo.view);
 }
+
+static std::filesystem::path ask(const Ask& a, bool save) {
+    std::wstring filters;
+    for (const Filter& f : a.filters) for (const char* s : {f.name, f.patterns}) filters += std::filesystem::path(s).wstring() + L'\0';
+    filters += L'\0';
+    const std::wstring title = std::filesystem::path(a.title).wstring(), ending = std::filesystem::path(a.ending ? a.ending : "").wstring();
+    std::wstring path = save ? a.at.wstring() : L"";
+    path.resize(32768);
+    OPENFILENAMEW ofn = {};
+    ofn.lStructSize = sizeof ofn;
+    ofn.hwndOwner = g_hwnd;
+    ofn.lpstrFilter = filters.c_str();
+    ofn.lpstrFile = path.data();
+    ofn.nMaxFile = (DWORD)path.size();
+    ofn.lpstrInitialDir = save || a.at.empty() ? nullptr : a.at.c_str();
+    ofn.lpstrDefExt = a.ending ? ending.c_str() : nullptr;
+    ofn.lpstrTitle = title.c_str();
+    ofn.Flags = OFN_NOCHANGEDIR | (save ? OFN_OVERWRITEPROMPT : OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST);
+    return (save ? GetSaveFileNameW(&ofn) : GetOpenFileNameW(&ofn)) ? path.c_str() : L"";
+}
+std::filesystem::path askOpen(const Ask& a) { return ask(a, false); }
+std::filesystem::path askSave(const Ask& a) { return ask(a, true); }
+
+void openFolder(const std::filesystem::path& folder) { ShellExecuteW(g_hwnd, L"open", folder.c_str(), nullptr, nullptr, SW_SHOWNORMAL); }
 
 }

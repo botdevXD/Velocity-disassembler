@@ -1,5 +1,6 @@
 #include "analysis/Constants.h"
 #include <Zydis/Zydis.h>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -7,7 +8,11 @@
 #include <random>
 #include <string>
 #include <vector>
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include <sys/mman.h>
+#endif
 
 using namespace velocity_dism;
 using analysis::Constants;
@@ -106,20 +111,30 @@ static void instruction(Code& c, int& pushed) {
     if (!c.add(q) && before) return;
 }
 
-extern "C" using Run = u64 (*)(const u64* regs, u64* stack);
+#ifdef _WIN32
+using Run = u64 (*)(const u64* regs, u64* stack);
+static void* codePage() { return VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE); }
+#else
+using Run = u64 (__attribute__((ms_abi)) *)(const u64* regs, u64* stack);
+static void* codePage() {
+    void* const p = mmap(nullptr, 4096, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    return p == MAP_FAILED ? nullptr : p;
+}
+#endif
 
 int main(int argc, char** argv) {
     g_rng.seed(argc > 1 ? std::strtoull(argv[1], nullptr, 0) : 1);
     const double seconds = argc > 2 ? std::atof(argv[2]) : 10;
     ZydisDecoder dec;
     ZydisDecoderInit(&dec, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64);
-    u8* page = static_cast<u8*>(VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+    u8* page = static_cast<u8*>(codePage());
     if (!page) return 2;
     static const u8 kJumps[] = {0x70, 0x71, 0x72, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7A, 0x7B, 0x7C, 0x7D, 0x7E, 0x7F};
     size_t programs = 0, answers = 0, wrong = 0, asked = 0;
     std::map<u8, size_t> per;
-    const ULONGLONG end = GetTickCount64() + static_cast<ULONGLONG>(seconds * 1000);
-    while (GetTickCount64() < end && wrong < 5) {
+    using Clock = std::chrono::steady_clock;
+    const auto end = Clock::now() + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(seconds));
+    while (Clock::now() < end && wrong < 5) {
         ++programs;
         Code body;
         int pushed = 0;

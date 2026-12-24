@@ -47,26 +47,45 @@ if(NOT imgui_POPULATED)
 endif()
 
 set(IMGUI_DIR "${imgui_SOURCE_DIR}")
+if(WIN32)
+  set(IMGUI_BACKENDS
+    ${IMGUI_DIR}/backends/imgui_impl_win32.cpp
+    ${IMGUI_DIR}/backends/imgui_impl_dx11.cpp)
+  set(IMGUI_LIBRARIES d3d11 dxgi)
+else()
+  find_package(SDL3 3.4 REQUIRED CONFIG)
+  set(IMGUI_BACKENDS
+    ${IMGUI_DIR}/backends/imgui_impl_sdl3.cpp
+    ${IMGUI_DIR}/backends/imgui_impl_sdlrenderer3.cpp)
+  set(IMGUI_LIBRARIES SDL3::SDL3)
+endif()
 add_library(imgui STATIC
   ${IMGUI_DIR}/imgui.cpp
   ${IMGUI_DIR}/imgui_demo.cpp
   ${IMGUI_DIR}/imgui_draw.cpp
   ${IMGUI_DIR}/imgui_tables.cpp
   ${IMGUI_DIR}/imgui_widgets.cpp
-  ${IMGUI_DIR}/backends/imgui_impl_win32.cpp
-  ${IMGUI_DIR}/backends/imgui_impl_dx11.cpp
+  ${IMGUI_BACKENDS}
 )
 target_include_directories(imgui PUBLIC ${IMGUI_DIR} ${IMGUI_DIR}/backends)
-target_link_libraries(imgui PUBLIC d3d11 dxgi)
+target_link_libraries(imgui PUBLIC ${IMGUI_LIBRARIES})
 
 file(GLOB_RECURSE VELOCITY_DISM_CORE_SOURCES CONFIGURE_DEPENDS
   "${CMAKE_SOURCE_DIR}/src/*.cpp")
 list(FILTER VELOCITY_DISM_CORE_SOURCES EXCLUDE REGEX ".*/app/.*")
 list(FILTER VELOCITY_DISM_CORE_SOURCES EXCLUDE REGEX ".*/gui/.*")
+if(WIN32)
+  list(FILTER VELOCITY_DISM_CORE_SOURCES EXCLUDE REGEX ".*/debugger/None.cpp")
+else()
+  list(FILTER VELOCITY_DISM_CORE_SOURCES EXCLUDE REGEX ".*/debugger/Debugger.cpp")
+endif()
 
 add_library(velocity_dism_core STATIC ${VELOCITY_DISM_CORE_SOURCES})
 target_include_directories(velocity_dism_core PUBLIC "${CMAKE_SOURCE_DIR}/src")
-target_link_libraries(velocity_dism_core PUBLIC Zydis cabinet ws2_32)
+target_link_libraries(velocity_dism_core PUBLIC Zydis)
+if(WIN32)
+  target_link_libraries(velocity_dism_core PUBLIC cabinet ws2_32)
+endif()
 
 find_package(Threads REQUIRED)
 target_link_libraries(velocity_dism_core PUBLIC Threads::Threads)
@@ -77,6 +96,14 @@ target_link_libraries(velocity_dism_cli PRIVATE velocity_dism_core)
 set_target_properties(velocity_dism_cli PROPERTIES
   RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 
+if(WIN32)
+  set(MODULE_SOURCE "${CMAKE_SOURCE_DIR}/src/gui/ModuleWindows.cpp")
+  set(WINDOW_SOURCES "${CMAKE_SOURCE_DIR}/src/gui/Window.cpp" "${CMAKE_SOURCE_DIR}/assets/velocity.rc")
+else()
+  set(MODULE_SOURCE "${CMAKE_SOURCE_DIR}/src/gui/ModuleLinux.cpp")
+  set(WINDOW_SOURCES "${CMAKE_SOURCE_DIR}/src/gui/WindowSdl.cpp")
+endif()
+
 add_executable(velocity_dism WIN32
   "${CMAKE_SOURCE_DIR}/src/gui/GuiMain.cpp"
   "${CMAKE_SOURCE_DIR}/src/gui/App.cpp"
@@ -86,14 +113,18 @@ add_executable(velocity_dism WIN32
   "${CMAKE_SOURCE_DIR}/src/gui/Panels.cpp"
   "${CMAKE_SOURCE_DIR}/src/gui/Plugins.cpp"
   "${CMAKE_SOURCE_DIR}/src/gui/Search.cpp"
-  "${CMAKE_SOURCE_DIR}/src/gui/Window.cpp"
+  "${CMAKE_SOURCE_DIR}/src/gui/Logo.cpp"
   "${CMAKE_SOURCE_DIR}/src/gui/CodeView.cpp"
   "${CMAKE_SOURCE_DIR}/src/gui/Graph.cpp"
   "${CMAKE_SOURCE_DIR}/src/gui/GraphView.cpp"
   "${CMAKE_SOURCE_DIR}/src/gui/Numbers.cpp"
   "${CMAKE_SOURCE_DIR}/src/gui/Theme.cpp"
-  "${CMAKE_SOURCE_DIR}/assets/velocity.rc")
-target_link_libraries(velocity_dism PRIVATE velocity_dism_core imgui dwmapi)
+  ${MODULE_SOURCE}
+  ${WINDOW_SOURCES})
+target_link_libraries(velocity_dism PRIVATE velocity_dism_core imgui ${CMAKE_DL_LIBS})
+if(WIN32)
+  target_link_libraries(velocity_dism PRIVATE dwmapi)
+endif()
 target_include_directories(velocity_dism PRIVATE "${CMAKE_SOURCE_DIR}/sdk")
 
 set_target_properties(velocity_dism PROPERTIES
@@ -114,8 +145,9 @@ add_executable(codeview_check EXCLUDE_FROM_ALL
   "${CMAKE_SOURCE_DIR}/tests/codeview/check.cpp"
   "${CMAKE_SOURCE_DIR}/src/gui/CodeView.cpp"
   "${CMAKE_SOURCE_DIR}/src/gui/Numbers.cpp"
-  "${CMAKE_SOURCE_DIR}/src/gui/Theme.cpp")
-target_link_libraries(codeview_check PRIVATE velocity_dism_core imgui)
+  "${CMAKE_SOURCE_DIR}/src/gui/Theme.cpp"
+  ${MODULE_SOURCE})
+target_link_libraries(codeview_check PRIVATE velocity_dism_core imgui ${CMAKE_DL_LIBS})
 set_target_properties(codeview_check PROPERTIES
   RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 
@@ -131,27 +163,40 @@ add_executable(gui_check EXCLUDE_FROM_ALL
   "${CMAKE_SOURCE_DIR}/src/gui/Graph.cpp"
   "${CMAKE_SOURCE_DIR}/src/gui/GraphView.cpp"
   "${CMAKE_SOURCE_DIR}/src/gui/Numbers.cpp"
-  "${CMAKE_SOURCE_DIR}/src/gui/Theme.cpp")
-target_link_libraries(gui_check PRIVATE velocity_dism_core imgui)
+  "${CMAKE_SOURCE_DIR}/src/gui/Theme.cpp"
+  ${MODULE_SOURCE})
+target_link_libraries(gui_check PRIVATE velocity_dism_core imgui ${CMAKE_DL_LIBS})
 target_sources(gui_check PRIVATE "${CMAKE_SOURCE_DIR}/tests/plugins/sigs.cpp")
 target_include_directories(gui_check PRIVATE "${CMAKE_SOURCE_DIR}/sdk" "${CMAKE_SOURCE_DIR}/tests")
 add_library(probe MODULE EXCLUDE_FROM_ALL "${CMAKE_SOURCE_DIR}/tests/plugins/probe.cpp")
 target_include_directories(probe PRIVATE "${CMAKE_SOURCE_DIR}/sdk")
 set_target_properties(probe PROPERTIES
   LIBRARY_OUTPUT_DIRECTORY "$<TARGET_FILE_DIR:gui_check>/test_plugins")
-add_dependencies(gui_check probe sig_maker debugger_target)
+add_dependencies(gui_check probe sig_maker)
+set_target_properties(probe PROPERTIES PREFIX "")
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+  target_compile_options(probe PRIVATE -fno-gnu-unique)
+endif()
 set_target_properties(gui_check PROPERTIES
   RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 
-add_executable(debugger_target EXCLUDE_FROM_ALL "${CMAKE_SOURCE_DIR}/tests/debugger/target.cpp")
-target_compile_options(debugger_target PRIVATE /GS-)
-set_target_properties(debugger_target PROPERTIES
-  RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
-add_executable(debugger_check EXCLUDE_FROM_ALL "${CMAKE_SOURCE_DIR}/tests/debugger/check.cpp")
-target_link_libraries(debugger_check PRIVATE velocity_dism_core)
-add_dependencies(debugger_check debugger_target)
-set_target_properties(debugger_check PROPERTIES
-  RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+if(WIN32)
+  add_executable(debugger_target EXCLUDE_FROM_ALL "${CMAKE_SOURCE_DIR}/tests/debugger/target.cpp")
+  target_compile_options(debugger_target PRIVATE /GS-)
+  set_target_properties(debugger_target PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+  add_executable(debugger_check EXCLUDE_FROM_ALL "${CMAKE_SOURCE_DIR}/tests/debugger/check.cpp")
+  target_link_libraries(debugger_check PRIVATE velocity_dism_core)
+  add_dependencies(debugger_check debugger_target)
+  set_target_properties(debugger_check PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+  add_dependencies(gui_check debugger_target)
+
+  add_executable(same_check EXCLUDE_FROM_ALL "${CMAKE_SOURCE_DIR}/tests/same/check.cpp")
+  target_link_libraries(same_check PRIVATE velocity_dism_core)
+  set_target_properties(same_check PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+endif()
 
 add_executable(lines_check EXCLUDE_FROM_ALL "${CMAKE_SOURCE_DIR}/tests/lines/check.cpp")
 target_link_libraries(lines_check PRIVATE velocity_dism_core)

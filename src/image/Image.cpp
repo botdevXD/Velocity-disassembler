@@ -2,13 +2,22 @@
 #include <algorithm>
 #include <atomic>
 #include <cstring>
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 namespace velocity_dism {
 
 static constexpr size_t kMaxFileSize = 1024u * 1024 * 1024;
 
 namespace {
+
+#ifdef _WIN32
 
 struct Handle {
     HANDLE h;
@@ -18,29 +27,69 @@ struct Handle {
     Handle& operator=(const Handle&) = delete;
 };
 
-}
-
-FileBytes readFile(const std::string& path, std::string& err, ThreadPool* pool) {
-    const Handle file(CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr));
-    if (!file.h) { err = "cannot open file: " + path; return {}; }
-    LARGE_INTEGER size;
-    if (!GetFileSizeEx(file.h, &size) || size.QuadPart <= 0) { err = "empty or unreadable file"; return {}; }
-    if (static_cast<u64>(size.QuadPart) > kMaxFileSize) { err = "file too large (max 1 GB)"; return {}; }
-
-    constexpr size_t kPiece = 4u << 20;
-    FileBytes buf(static_cast<size_t>(size.QuadPart));
-    std::atomic<bool> ok{true};
-    const auto piece = [&](size_t i, unsigned) {
-        const u64 at = static_cast<u64>(i) * kPiece;
-        const DWORD want = static_cast<DWORD>(std::min<u64>(kPiece, buf.size() - at));
+class Source {
+public:
+    explicit Source(const std::string& path) : file_(CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr)) {}
+    explicit operator bool() const { return file_.h != nullptr; }
+    i64 size() const { LARGE_INTEGER n; return GetFileSizeEx(file_.h, &n) ? n.QuadPart : 0; }
+    bool read(u64 at, u8* to, size_t want) const {
         const Handle event(CreateEventA(nullptr, TRUE, FALSE, nullptr));
         OVERLAPPED ov{};
         ov.Offset = static_cast<DWORD>(at);
         ov.OffsetHigh = static_cast<DWORD>(at >> 32);
         ov.hEvent = event.h;
         DWORD got = 0;
-        const bool began = event.h && (ReadFile(file.h, buf.data() + at, want, nullptr, &ov) || GetLastError() == ERROR_IO_PENDING);
-        if (!began || !GetOverlappedResult(file.h, &ov, &got, TRUE) || got != want) ok = false;
+        const bool began = event.h && (ReadFile(file_.h, to, static_cast<DWORD>(want), nullptr, &ov) || GetLastError() == ERROR_IO_PENDING);
+        return began && GetOverlappedResult(file_.h, &ov, &got, TRUE) && got == want;
+    }
+
+private:
+    Handle file_;
+};
+
+#else
+
+class Source {
+public:
+    explicit Source(const std::string& path) : file_(open(path.c_str(), O_RDONLY | O_CLOEXEC)) {}
+    ~Source() { if (file_ >= 0) close(file_); }
+    Source(const Source&) = delete;
+    Source& operator=(const Source&) = delete;
+    explicit operator bool() const { return file_ >= 0; }
+    i64 size() const { struct stat info {}; return !fstat(file_, &info) && S_ISREG(info.st_mode) ? static_cast<i64>(info.st_size) : 0; }
+    bool read(u64 at, u8* to, size_t want) const {
+        while (want) {
+            const ssize_t got = pread(file_, to, want, static_cast<off_t>(at));
+            if (got < 0 && errno == EINTR) continue;
+            if (got <= 0) return false;
+            at += static_cast<u64>(got);
+            to += got;
+            want -= static_cast<size_t>(got);
+        }
+        return true;
+    }
+
+private:
+    int file_;
+};
+
+#endif
+
+}
+
+FileBytes readFile(const std::string& path, std::string& err, ThreadPool* pool) {
+    const Source file(path);
+    if (!file) { err = "cannot open file: " + path; return {}; }
+    const i64 size = file.size();
+    if (size <= 0) { err = "empty or unreadable file"; return {}; }
+    if (static_cast<u64>(size) > kMaxFileSize) { err = "file too large (max 1 GB)"; return {}; }
+
+    constexpr size_t kPiece = 4u << 20;
+    FileBytes buf(static_cast<size_t>(size));
+    std::atomic<bool> ok{true};
+    const auto piece = [&](size_t i, unsigned) {
+        const u64 at = static_cast<u64>(i) * kPiece;
+        if (!file.read(at, buf.data() + at, static_cast<size_t>(std::min<u64>(kPiece, buf.size() - at)))) ok = false;
     };
     const size_t pieces = (buf.size() + kPiece - 1) / kPiece;
     if (pool) pool->parallelWork(0, pieces, 1, piece);
@@ -63,6 +112,7 @@ std::unique_ptr<Image> Image::fromBytes(std::span<const u8> raw, const std::stri
     const u32 magic = img->raw_.size() < 4 ? 0 : p[0] | p[1] << 8 | p[2] << 16 | (u32)p[3] << 24;
     const bool mach = magic == 0xFEEDFACF || magic == 0xFEEDFACE || magic == 0xCFFAEDFE || magic == 0xCEFAEDFE ||
                       magic == 0xBEBAFECA || magic == 0xBFBAFECA;
+    if (magic == 0x464C457F) { err = "this is a Linux program (ELF), only Windows and Mac programs can be opened"; return nullptr; }
     if (mach ? !img->parseMachO(err) : !img->parse(err, pool)) return nullptr;
     img->raw_ = {};
     return img;

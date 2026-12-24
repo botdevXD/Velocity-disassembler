@@ -75,7 +75,7 @@ struct OptionalHeader32 {
     u32 SizeOfHeapCommit;
     u32 LoaderFlags;
     u32 NumberOfRvaAndSizes;
-    DataDirectory DataDirectory[kNumDirectoryEntries];
+    pe::DataDirectory DataDirectory[kNumDirectoryEntries];
 };
 
 struct OptionalHeader64 {
@@ -108,7 +108,7 @@ struct OptionalHeader64 {
     u64 SizeOfHeapCommit;
     u32 LoaderFlags;
     u32 NumberOfRvaAndSizes;
-    DataDirectory DataDirectory[kNumDirectoryEntries];
+    pe::DataDirectory DataDirectory[kNumDirectoryEntries];
 };
 
 struct SectionHeader {

@@ -1,5 +1,6 @@
 #pragma once
 #include "imgui.h"
+#include <filesystem>
 #include <string>
 #include <vector>
 
@@ -22,11 +23,11 @@ void stopPlugins();
 std::vector<PluginRow> pluginRows();
 void switchPlugin(size_t i, bool on);
 void reloadPlugins();
-bool loadPlugin(const std::wstring& path);
+bool loadPlugin(const std::filesystem::path& path);
 void askLoadPlugin();
 void openPluginFolder();
-std::wstring pluginFolder();
-void setPluginFolder(const std::wstring& path);
+std::filesystem::path pluginFolder();
+void setPluginFolder(const std::filesystem::path& path);
 
 void pluginRenamed();
 void pluginCommented();

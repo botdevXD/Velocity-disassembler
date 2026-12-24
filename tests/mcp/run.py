@@ -1,6 +1,7 @@
 import concurrent.futures as cf, http.client, json, os, re, shutil, socket, struct, subprocess, sys, tempfile, time
 
 exes, files = os.path.abspath(sys.argv[1]), [os.path.abspath(f) for f in sys.argv[2:]]
+end = '.exe' if os.name == 'nt' else ''
 bad = 0
 def need(ok, what):
     global bad
@@ -48,7 +49,7 @@ class App:
         self.dir = tempfile.mkdtemp(prefix='velocity_mcp_')
         self.file = os.path.join(self.dir, os.path.basename(file)); shutil.copy(file, self.file)
         open(os.path.join(self.dir, 'imgui.ini'), 'w').write(f'[Velocity][MCP]\nPort={port}\nAutostart=1\n')
-        self.p = subprocess.Popen([os.path.join(exes, 'velocity_dism.exe'), self.file], cwd=self.dir)
+        self.p = subprocess.Popen([os.path.join(exes, 'velocity_dism' + end), self.file], cwd=self.dir)
     def client(self, port):
         end, said = time.time() + 20, 'nobody is there'
         while time.time() < end:
@@ -105,7 +106,7 @@ def protocol(port, c):
 num = lambda a: int(a, 16)
 
 def answers(c, app, dirname):
-    cli = lambda *a: subprocess.run([os.path.join(exes, 'velocity_dism_cli.exe'), app.file, *a], capture_output=True, cwd=dirname)
+    cli = lambda *a: subprocess.run([os.path.join(exes, 'velocity_dism_cli' + end), app.file, *a], capture_output=True, cwd=dirname)
     s = c.tool('survey_binary')
     need(c.tool('survey_binary', detail_level='minimal')['statistics'] == s['statistics'], 'minimal survey')
     base = num(s['metadata']['base_address'])

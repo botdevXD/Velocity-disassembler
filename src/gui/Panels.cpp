@@ -8,6 +8,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <optional>
 #include <utility>
 
@@ -159,7 +160,7 @@ static void drawMenus() {
         if (ImGui::MenuItem("MCP server...")) g.openMcp = true;
         endMenu();
     }
-    if (beginMenu("Debugger")) {
+    if (debuggerWorks() && beginMenu("Debugger")) {
         drawDebugMenu();
         endMenu();
     }

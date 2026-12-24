@@ -5,12 +5,19 @@
 #include <stdint.h>
 
 #define VD_SDK_VERSION 1
+
+#ifdef _WIN32
 #define VD_CALL __cdecl
+#define VD_VISIBLE __declspec(dllexport)
+#else
+#define VD_CALL
+#define VD_VISIBLE __attribute__((visibility("default")))
+#endif
 
 #ifdef __cplusplus
-#define VD_EXPORT extern "C" __declspec(dllexport)
+#define VD_EXPORT extern "C" VD_VISIBLE
 #else
-#define VD_EXPORT __declspec(dllexport)
+#define VD_EXPORT VD_VISIBLE
 #endif
 
 typedef struct VdPlugin VdPlugin;

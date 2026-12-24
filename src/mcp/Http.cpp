@@ -1,13 +1,49 @@
+#ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#else
+#include <arpa/inet.h>
+#include <cerrno>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
 #include "mcp/Http.h"
 #include <algorithm>
 #include <cctype>
 #include <charconv>
 #include <chrono>
+#include <cstring>
 #include <memory>
 
 namespace velocity_dism::mcp {
+
+#ifdef _WIN32
+
+static constexpr int kSend = 0, kOnlySend = SD_SEND;
+static int  lastError() { return WSAGetLastError(); }
+static int  waitFor(SOCKET s, int ms) { WSAPOLLFD p{s, POLLRDNORM, 0}; return WSAPoll(&p, 1, ms); }
+static bool isTaken(int why) { return why == WSAEADDRINUSE || why == WSAEACCES; }
+static bool startSockets(std::string& err) {
+    static const int ready = [] { WSADATA d; return WSAStartup(MAKEWORD(2, 2), &d); }();
+    if (ready) err = "Windows Sockets do not start (error " + std::to_string(ready) + ")";
+    return !ready;
+}
+
+#else
+
+using SOCKET = int;
+static constexpr SOCKET INVALID_SOCKET = -1;
+static constexpr int kSend = MSG_NOSIGNAL, kOnlySend = SHUT_WR;
+static int  closesocket(SOCKET s) { return close(s); }
+static int  lastError() { return errno; }
+static int  waitFor(SOCKET s, int ms) { pollfd p{s, POLLIN, 0}; return poll(&p, 1, ms); }
+static bool isTaken(int why) { return why == EADDRINUSE || why == EACCES; }
+static bool startSockets(std::string&) { return true; }
+
+#endif
 
 static constexpr size_t kMostHead = 64 << 10, kMostBody = 16 << 20, kMostClients = 64;
 static constexpr auto   kIdle = std::chrono::minutes(5);
@@ -68,29 +104,26 @@ public:
     }
     bool send(const std::string& s) {
         for (size_t at = 0; at < s.size();) {
-            const int n = ::send(s_, s.data() + at, (int)std::min<size_t>(s.size() - at, 1 << 20), 0);
+            const int n = (int)::send(s_, s.data() + at, (int)std::min<size_t>(s.size() - at, 1 << 20), kSend);
             if (n <= 0) return false;
             at += (size_t)n;
         }
         return true;
     }
     void finish() {
-        shutdown(s_, SD_SEND);
+        shutdown(s_, kOnlySend);
         in_.clear();
         for (int i = 0; i < 20 && ready(100); ++i) { char b[4096]; if (recv(s_, b, sizeof b, 0) <= 0) break; }
     }
     bool tooLong = false;
 
 private:
-    bool ready(int ms) const {
-        WSAPOLLFD p{s_, POLLRDNORM, 0};
-        return WSAPoll(&p, 1, ms) != 0;
-    }
+    bool ready(int ms) const { return waitFor(s_, ms) != 0; }
     bool more() {
         const auto from = std::chrono::steady_clock::now();
         while (!ready(100)) if (stop_ || std::chrono::steady_clock::now() - from > kIdle) return false;
         char b[16384];
-        const int n = recv(s_, b, sizeof b, 0);
+        const int n = (int)recv(s_, b, sizeof b, 0);
         if (n > 0) in_.append(b, (size_t)n);
         return n > 0;
     }
@@ -170,19 +203,21 @@ void HttpServer::serve(std::uintptr_t socket) {
     closesocket((SOCKET)socket);
 }
 
-static bool isTaken(int why) { return why == WSAEADDRINUSE || why == WSAEACCES; }
-
 template <class Address>
 static int open(const Address& at, SOCKET& s) {
     const int family = ((const sockaddr&)at).sa_family;
     s = ::socket(family, SOCK_STREAM, IPPROTO_TCP);
-    if (s == INVALID_SOCKET) return WSAGetLastError();
-    const BOOL alone = TRUE;
-    const DWORD only6 = 0;
-    setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (const char*)&alone, sizeof alone);
+    if (s == INVALID_SOCKET) return lastError();
+    const int alone = 1, only6 = 0;
+#ifdef _WIN32
+    constexpr int kAlone = SO_EXCLUSIVEADDRUSE;
+#else
+    constexpr int kAlone = SO_REUSEADDR;
+#endif
+    setsockopt(s, SOL_SOCKET, kAlone, (const char*)&alone, sizeof alone);
     if (family == AF_INET6) setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY, (const char*)&only6, sizeof only6);
     if (!bind(s, (const sockaddr*)&at, sizeof at)) return 0;
-    const int why = WSAGetLastError();
+    const int why = lastError();
     closesocket(s);
     return why;
 }
@@ -190,7 +225,7 @@ static int open(const Address& at, SOCKET& s) {
 static int openLocal(int port, SOCKET& s) {
     sockaddr_in at{};
     at.sin_family = AF_INET;
-    at.sin_port = htons((u_short)port);
+    at.sin_port = htons((unsigned short)port);
     sockaddr_in6 at6{};
     at6.sin6_family = AF_INET6;
     at6.sin6_port = at.sin_port;
@@ -205,8 +240,7 @@ static int openLocal(int port, SOCKET& s) {
 
 bool HttpServer::start(int port, Handler handler, std::string& err) {
     stop();
-    static const int ready = [] { WSADATA d; return WSAStartup(MAKEWORD(2, 2), &d); }();
-    if (ready) { err = "Windows Sockets do not start (error " + std::to_string(ready) + ")"; return false; }
+    if (!startSockets(err)) return false;
     int why = 0;
     for (int p = port; p > 0 && p <= 65535; ++p) {
         SOCKET s;
@@ -219,7 +253,7 @@ bool HttpServer::start(int port, Handler handler, std::string& err) {
             thread_ = std::thread([this] { listen(); });
             return true;
         }
-        if (!why) { why = WSAGetLastError(); closesocket(s); }
+        if (!why) { why = lastError(); closesocket(s); }
         if (!isTaken(why)) break;
     }
     err = isTaken(why) ? "No port from " + std::to_string(port) + " up is free" : "The port cannot be opened (error " + std::to_string(why) + ")";
@@ -229,12 +263,11 @@ bool HttpServer::start(int port, Handler handler, std::string& err) {
 void HttpServer::listen() {
     while (!stopping()) {
         clients_.remove_if([](Client& c) { if (!c.done) return false; c.thread.join(); return true; });
-        WSAPOLLFD p{(SOCKET)socket_, POLLRDNORM, 0};
-        if (WSAPoll(&p, 1, 100) <= 0) continue;
+        if (waitFor((SOCKET)socket_, 100) <= 0) continue;
         const SOCKET s = accept((SOCKET)socket_, nullptr, nullptr);
         if (s == INVALID_SOCKET) continue;
         if (clients_.size() >= kMostClients) { closesocket(s); continue; }
-        const BOOL now = TRUE;
+        const int now = 1;
         setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const char*)&now, sizeof now);
         Client& c = clients_.emplace_back();
         try {

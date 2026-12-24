@@ -1,6 +1,6 @@
 # Velocity Dism SDK
 
-A plugin is a DLL that Velocity Dism loads. It can read the open program, rename things, add commands to the **Plugins** menu and show its own windows.
+A plugin is a DLL that Velocity Dism loads, or an `.so` file on Linux. It can read the open program, rename things, add commands to the **Plugins** menu and show its own windows.
 
 Everything is in one header, [velocity_sdk.h](velocity_sdk.h). It is plain C, so any language that can make a DLL with C exports works.
 
@@ -59,6 +59,8 @@ Put `hello.dll` into the `plugins` folder next to `velocity_dism.exe` (**Plugins
 The plugin needs the same size as the app: a 64-bit DLL for the x64 version, a 32-bit DLL for the x86 version.
 
 ### While you work on it
+
+On Linux the same `CMakeLists.txt` makes `libhello.so`. Build it with GCC's `-fno-gnu-unique`, or the old version can stay loaded after a reload.
 
 Windows locks a DLL while it is loaded. Untick the plugin in **Plugins > Manage plugins...**, build it, and tick it again. Velocity Dism can stay open.
 
@@ -123,7 +125,7 @@ These work on every thread.
 | `copy(text)` | Puts text on the clipboard |
 | `setting(self, key)`, `set_setting(self, key, value)` | Settings that are still there next time. Null deletes one |
 | `run_on_window(self, run, user)` | Runs a function on the window's thread soon. Works on every thread |
-| `window_handle()` | The `HWND`, for your own Windows dialogs |
+| `window_handle()` | The `HWND`, for your own Windows dialogs. On Linux it is the `SDL_Window*` |
 
 ## Your own windows
 

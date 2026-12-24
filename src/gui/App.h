@@ -14,6 +14,7 @@
 #include "gui/Theme.h"
 #include "image/Image.h"
 #include <atomic>
+#include <filesystem>
 #include <map>
 #include <memory>
 #include <optional>
@@ -176,7 +177,7 @@ void openWith(const std::string& path, const std::string& pdb = {});
 void askOpen();
 void askLoadPdb();
 void loadPdb(const std::string& path);
-std::string pathText(const std::wstring& path);
+std::string pathText(const std::filesystem::path& path);
 void dropFile(const std::string& path);
 void reanalyze(const std::string& pdb = {});
 void finishAnalysis();

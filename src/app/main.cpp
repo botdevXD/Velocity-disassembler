@@ -9,6 +9,7 @@
 #include "core/Names.h"
 #include "core/ThreadPool.h"
 #include "core/Types.h"
+#include "core/Stack.h"
 #include "decompiler/Decompiler.h"
 #include "disasm/Disassembler.h"
 #include "image/Image.h"
@@ -535,6 +536,7 @@ static int run(int argc, char** argv) {
 }
 
 int main(int argc, char** argv) {
+    velocity_dism::useLargeStacks();
     try {
         return run(argc, argv);
     } catch (const std::exception& e) {

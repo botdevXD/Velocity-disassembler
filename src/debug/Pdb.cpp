@@ -510,7 +510,7 @@ std::string findFor(const std::string& program) {
     std::vector<fs::path> where;
     std::error_code ec;
     const fs::path exe(program), made(id->path);
-    if (made.has_filename()) where.push_back(exe.parent_path() / made.filename());
+    if (const std::string name = id->path.substr(id->path.find_last_of("\\/") + 1); !name.empty()) where.push_back(exe.parent_path() / name);
     where.push_back(fs::path(exe).replace_extension(".pdb"));
     const std::string root = made.root_name().string();
     if (made.is_absolute() && root.size() == 2 && root[1] == ':') where.push_back(made);

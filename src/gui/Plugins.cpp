@@ -3,18 +3,20 @@
 #include "analysis/DataRefs.h"
 #include "core/Failure.h"
 #include "gui/App.h"
+#include "gui/Module.h"
 #include "gui/Window.h"
 #include "imgui_internal.h"
 #include "velocity_sdk.h"
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cstring>
 #include <deque>
 #include <filesystem>
 #include <fstream>
-#include <malloc.h>
 #include <mutex>
 #include <shared_mutex>
+#include <thread>
 #include <tuple>
 
 struct VdPlugin {
@@ -35,7 +37,7 @@ struct VdPlugin {
     };
     std::filesystem::path                path;
     std::string                          file, name, version, author, about, problem;
-    HMODULE                              module = nullptr;
+    void*                                module = nullptr;
     void (VD_CALL* unload)() = nullptr;
     void (VD_CALL* event)(int) = nullptr;
     bool                                 on = true, running = false, chosen = false;
@@ -62,14 +64,14 @@ struct Call {
 
 static std::vector<std::unique_ptr<VdPlugin>> g_plugins;
 static std::map<std::string, Settings>        g_settings;
-static std::wstring                           g_folder;
-static DWORD                                  g_window = 0;
+static fs::path                               g_folder;
+static std::thread::id                        g_window;
 static bool                                   g_drawing = false, g_reload = false;
 static int                                    g_disabled = 0;
 static VdPlugin::Window*                      g_drawn = nullptr;
-static DWORD                                  g_cellCrash = 0;
+static unsigned                               g_cellCrash = 0;
 static std::vector<std::pair<std::string, bool>> g_switches;
-static std::vector<std::wstring>              g_chosen;
+static std::vector<fs::path>                  g_chosen;
 static std::vector<Call>                      g_commands;
 static std::mutex                             g_callsLock;
 static std::deque<Call>                       g_calls;
@@ -84,12 +86,11 @@ static VA                                     g_base = 0;
 static bool                                   g_renamed = false, g_commented = false;
 static thread_local std::string               t_error;
 
-static bool onWindow() { return GetCurrentThreadId() == g_window; }
+static bool onWindow() { return std::this_thread::get_id() == g_window; }
 
-static std::string utf8(const std::wstring& s) {
-    std::string out((size_t)std::max(0, WideCharToMultiByte(CP_UTF8, 0, s.c_str(), (int)s.size(), nullptr, 0, nullptr, nullptr)), 0);
-    WideCharToMultiByte(CP_UTF8, 0, s.c_str(), (int)s.size(), out.data(), (int)out.size(), nullptr, nullptr);
-    return out;
+static std::string utf8(const fs::path& p) {
+    const std::u8string s = p.u8string();
+    return {s.begin(), s.end()};
 }
 
 static void write(const std::string& text) {
@@ -105,22 +106,10 @@ static void write(const std::string& text) {
     if (g_output.size() > kMost) g_output.erase(g_output.begin(), g_output.begin() + (ptrdiff_t)(g_output.size() - kMost / 2));
 }
 
-static int stopped(DWORD code, DWORD& out) { out = code; return EXCEPTION_EXECUTE_HANDLER; }
-
-static bool shielded(void (*run)(void*), void* with, DWORD& code) {
-    __try {
-        run(with);
-        return true;
-    } __except (stopped(GetExceptionCode(), code)) {
-        if (code == EXCEPTION_STACK_OVERFLOW) _resetstkoflw();
-        return false;
-    }
-}
-
 template <class F>
-static bool shield(F&& f, DWORD& code) {
+static bool shield(F&& f, unsigned& code) {
     using Plain = std::remove_reference_t<F>;
-    return shielded([](void* p) { (*static_cast<Plain*>(p))(); }, const_cast<void*>(static_cast<const void*>(&f)), code);
+    return module::shielded([](void* p) { (*static_cast<Plain*>(p))(); }, const_cast<void*>(static_cast<const void*>(&f)), code);
 }
 
 static void forget(VdPlugin& p) {
@@ -132,10 +121,8 @@ static void forget(VdPlugin& p) {
     std::erase_if(g_calls, [&](const Call& c) { return c.plugin == &p; });
 }
 
-static void crashed(VdPlugin& p, DWORD code, const std::string& where) {
-    char b[24];
-    std::snprintf(b, sizeof b, "0x%08lX", code);
-    p.problem = code == 0xE06D7363 ? "Stopped: it threw an error nobody caught in " + where : "Crashed in " + where + " (" + b + ")";
+static void crashed(VdPlugin& p, unsigned code, const std::string& where) {
+    p.problem = module::thrown(code) ? "Stopped: it threw an error nobody caught in " + where : "Crashed in " + where + " (" + module::crashText(code) + ")";
     forget(p);
     g.status = p.name + " crashed and is turned off";
     write("[" + p.name + "] " + p.problem);
@@ -143,7 +130,7 @@ static void crashed(VdPlugin& p, DWORD code, const std::string& where) {
 
 template <class F>
 static bool enter(VdPlugin& p, const std::string& where, F&& f) {
-    DWORD code = 0;
+    unsigned code = 0;
     if (shield(f, code)) return true;
     crashed(p, code, where);
     return false;
@@ -541,7 +528,7 @@ static ImGuiKeyChord chordOf(const std::string& text, std::string& why) {
         if (key != ImGuiKey_None) { key = ImGuiKey_None; break; }
         for (int k = ImGuiKey_NamedKey_BEGIN; k < ImGuiKey_NamedKey_END && key == ImGuiKey_None; ++k) {
             const char* const known = ImGui::GetKeyName((ImGuiKey)k);
-            if (low.size() == std::strlen(known) && !_strnicmp(low.c_str(), known, low.size())) key = (ImGuiKey)k;
+            if (std::equal(low.begin(), low.end(), known, known + std::strlen(known), [](char a, char b) { return std::tolower((unsigned char)a) == std::tolower((unsigned char)b); })) key = (ImGuiKey)k;
         }
         if (key == ImGuiKey_None) break;
     }
@@ -602,7 +589,7 @@ static int VD_CALL apiRunOnWindow(VdPlugin* self, VdCallback run, void* user) {
         const std::lock_guard lock(g_callsLock);
         g_calls.push_back({self, run, user, "run_on_window"});
     }
-    PostMessageW(window::handle(), WM_NULL, 0, 0);
+    window::wake();
     return 1;
 }
 
@@ -714,7 +701,7 @@ static int64_t VD_CALL uiTable(const char* id, const char* const* columns, int c
             for (int c = 0; c < count; ++c) {
                 ImGui::TableSetColumnIndex(c);
                 const char* text = nullptr;
-                DWORD code = 0;
+                unsigned code = 0;
                 std::string shown;
                 if (!g_cellCrash && !shield([&] { if ((text = cell(user, (uint64_t)r, c))) shown = text; }, code)) g_cellCrash = code;
                 if (!c) {
@@ -739,56 +726,6 @@ static const VdApi kApi = {
     apiComment, apiSetComment,
 };
 
-static std::string systemError(DWORD code) {
-    char b[300] = "";
-    DWORD n = FormatMessageA(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, nullptr, code, 0, b, sizeof b, nullptr);
-    while (n && (b[n - 1] == '\n' || b[n - 1] == '\r' || b[n - 1] == '.' || b[n - 1] == ' ')) b[--n] = 0;
-    return n ? b : "error " + std::to_string(code);
-}
-
-enum class Look { Fine, OtherSize, NoPlugin, Unreadable };
-
-static Look lookAt(const fs::path& path) {
-    std::error_code ec;
-    const uintmax_t size = fs::file_size(path, ec);
-    if (ec || size > (256u << 20)) return Look::Unreadable;
-    std::vector<char> file((size_t)size);
-    std::ifstream in(path, std::ios::binary);
-    if (!in.read(file.data(), (std::streamsize)file.size())) return Look::Unreadable;
-    const auto at = [&](u64 where, auto& to) {
-        if (where > file.size() || sizeof to > file.size() - (size_t)where) return false;
-        std::memcpy(&to, file.data() + where, sizeof to);
-        return true;
-    };
-    IMAGE_DOS_HEADER dos;
-    DWORD mark = 0;
-    IMAGE_FILE_HEADER head;
-    WORD magic = 0;
-    if (!at(0, dos) || dos.e_magic != IMAGE_DOS_SIGNATURE || dos.e_lfanew < 0 || !at((u64)dos.e_lfanew, mark) || mark != IMAGE_NT_SIGNATURE) return Look::Unreadable;
-    const u64 optional = (u64)dos.e_lfanew + 4 + sizeof head;
-    if (!at(optional - sizeof head, head) || !at(optional, magic)) return Look::Unreadable;
-    const bool x64 = magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC;
-    std::vector<IMAGE_SECTION_HEADER> sections(head.NumberOfSections);
-    for (size_t i = 0; i < sections.size(); ++i) if (!at(optional + head.SizeOfOptionalHeader + i * sizeof sections[0], sections[i])) return Look::Unreadable;
-    const auto offset = [&](DWORD rva) -> u64 {
-        for (const auto& x : sections) if (rva >= x.VirtualAddress && rva - x.VirtualAddress < x.SizeOfRawData) return (u64)x.PointerToRawData + (rva - x.VirtualAddress);
-        return ~0ull;
-    };
-    IMAGE_DATA_DIRECTORY dir;
-    IMAGE_EXPORT_DIRECTORY table;
-    if (!at(optional + (x64 ? offsetof(IMAGE_OPTIONAL_HEADER64, DataDirectory) : offsetof(IMAGE_OPTIONAL_HEADER32, DataDirectory)), dir) || !dir.VirtualAddress || !at(offset(dir.VirtualAddress), table)) return Look::NoPlugin;
-    bool info = false, load = false;
-    for (DWORD i = 0; i < std::min<DWORD>(table.NumberOfNames, 65536) && !(info && load); ++i) {
-        DWORD name = 0;
-        char text[16];
-        if (!at(offset(table.AddressOfNames) + i * 4ull, name) || !at(offset(name), text)) continue;
-        info |= !std::memcmp(text, "vd_plugin_info", 15);
-        load |= !std::memcmp(text, "vd_plugin_load", 15);
-    }
-    if (!info || !load) return Look::NoPlugin;
-    return head.Machine == (sizeof(void*) == 8 ? IMAGE_FILE_MACHINE_AMD64 : IMAGE_FILE_MACHINE_I386) ? Look::Fine : Look::OtherSize;
-}
-
 static std::string shortened(const char* s, const char* otherwise) {
     std::string t = s && s[0] ? s : otherwise;
     for (char& c : t) if ((unsigned char)c < ' ') c = ' ';
@@ -799,7 +736,7 @@ static void release(VdPlugin& p) {
     if (p.running && p.unload) enter(p, "vd_plugin_unload", [&] { p.unload(); });
     forget(p);
     p.windows.clear();
-    if (p.module) FreeLibrary(p.module);
+    if (p.module) module::close(p.module);
     p.module = nullptr;
     p.unload = nullptr;
     p.event = nullptr;
@@ -810,24 +747,19 @@ static void begin(VdPlugin& p) {
     p.problem.clear();
     const char* const mine = sizeof(void*) == 8 ? "64-bit" : "32-bit";
     const char* const other = sizeof(void*) == 8 ? "32-bit" : "64-bit";
-    switch (lookAt(p.path)) {
+    using module::Look;
+    switch (module::look(p.path)) {
         case Look::OtherSize: p.problem = std::string("This is a ") + other + " plugin and Velocity Dism is running as " + mine; return;
         case Look::NoPlugin: p.problem = "This is not a Velocity Dism plugin: it does not export vd_plugin_info and vd_plugin_load"; return;
-        case Look::Unreadable: p.problem = "The file could not be read or is no DLL"; return;
+        case Look::Unreadable: p.problem = "The file could not be read or is no " + std::string(module::kFile); return;
         case Look::Fine: break;
     }
-    DWORD before = 0, error = 0, code = 0;
-    SetThreadErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX, &before);
-    const bool calm = shield([&] {
-        p.module = LoadLibraryExW(p.path.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
-        if (!p.module) error = GetLastError();
-    }, code);
-    SetThreadErrorMode(before, nullptr);
-    if (!p.module || !calm) { p.problem = "Windows did not load it: " + systemError(calm ? error : code); return; }
-    const auto info = reinterpret_cast<const VdPluginInfo* (VD_CALL*)()>(GetProcAddress(p.module, "vd_plugin_info"));
-    const auto load = reinterpret_cast<int (VD_CALL*)(const VdApi*, VdPlugin*)>(GetProcAddress(p.module, "vd_plugin_load"));
-    p.unload = reinterpret_cast<void (VD_CALL*)()>(GetProcAddress(p.module, "vd_plugin_unload"));
-    p.event = reinterpret_cast<void (VD_CALL*)(int)>(GetProcAddress(p.module, "vd_plugin_event"));
+    p.module = module::open(p.path, p.problem);
+    if (!p.module) return;
+    const auto info = reinterpret_cast<const VdPluginInfo* (VD_CALL*)()>(module::find(p.module, "vd_plugin_info"));
+    const auto load = reinterpret_cast<int (VD_CALL*)(const VdApi*, VdPlugin*)>(module::find(p.module, "vd_plugin_load"));
+    p.unload = reinterpret_cast<void (VD_CALL*)()>(module::find(p.module, "vd_plugin_unload"));
+    p.event = reinterpret_cast<void (VD_CALL*)(int)>(module::find(p.module, "vd_plugin_event"));
     const auto drop = [&](const std::string& why) {
         const std::string was = p.problem;
         p.unload = nullptr;
@@ -855,7 +787,7 @@ static void begin(VdPlugin& p) {
 }
 
 static VdPlugin* known(const fs::path& path) {
-    for (auto& p : g_plugins) if (!_wcsicmp(p->path.c_str(), path.c_str())) return p.get();
+    for (auto& p : g_plugins) if (module::same(p->path, path)) return p.get();
     return nullptr;
 }
 
@@ -863,31 +795,27 @@ static VdPlugin& remember(const fs::path& path) {
     if (VdPlugin* p = known(path)) return *p;
     auto p = std::make_unique<VdPlugin>();
     p->path = path;
-    p->file = p->name = utf8(path.filename().wstring());
+    p->file = p->name = utf8(path.filename());
     const auto it = g_settings.find(p->file);
     p->on = it == g_settings.end() || !it->second.off;
     return *g_plugins.emplace_back(std::move(p));
 }
 
-std::wstring pluginFolder() {
-    if (g_folder.empty()) {
-        std::wstring exe(32768, L'\0');
-        exe.resize(GetModuleFileNameW(nullptr, exe.data(), (DWORD)exe.size()));
-        g_folder = (fs::path(exe).parent_path() / L"plugins").wstring();
-    }
+fs::path pluginFolder() {
+    if (g_folder.empty()) g_folder = module::program().parent_path() / "plugins";
     return g_folder;
 }
 
-void setPluginFolder(const std::wstring& path) { g_folder = path; }
+void setPluginFolder(const fs::path& path) { g_folder = path; }
 
 static void scan() {
     std::error_code ec;
     std::vector<fs::path> files;
     for (fs::directory_iterator it(pluginFolder(), ec), end; !ec && it != end; it.increment(ec))
-        if (!_wcsicmp(it->path().extension().c_str(), L".dll") && it->is_regular_file(ec)) files.push_back(it->path());
+        if (module::same(it->path().extension(), module::kEnding) && it->is_regular_file(ec)) files.push_back(it->path());
     std::sort(files.begin(), files.end());
     for (const fs::path& f : files) {
-        if (!known(f) && lookAt(f) == Look::NoPlugin) continue;
+        if (!known(f) && module::look(f) == module::Look::NoPlugin) continue;
         VdPlugin& p = remember(f);
         if (p.on && !p.running) begin(p);
     }
@@ -916,7 +844,7 @@ void reloadPlugins() { g_reload = true; }
 
 void switchPlugin(size_t i, bool on) { if (i < g_plugins.size()) g_switches.push_back({g_plugins[i]->file, on}); }
 
-bool loadPlugin(const std::wstring& path) {
+bool loadPlugin(const fs::path& path) {
     if (path.empty()) return false;
     g_chosen.push_back(path);
     return true;
@@ -935,7 +863,7 @@ static void tell(int event) {
 void servePlugins() {
     static bool first = true;
     if (std::exchange(first, false)) {
-        g_window = GetCurrentThreadId();
+        g_window = std::this_thread::get_id();
         scan();
         announce();
     }
@@ -949,7 +877,7 @@ void servePlugins() {
             if (on) begin(*p); else { release(*p); p->problem.clear(); }
             g.status = p->name + (!on ? " is off" : p->running ? " is on" : " did not start: " + p->problem);
         }
-    for (const std::wstring& path : std::exchange(g_chosen, {})) {
+    for (const fs::path& path : std::exchange(g_chosen, {})) {
         std::error_code ec;
         VdPlugin& p = remember(fs::absolute(path, ec));
         p.on = p.chosen = true;
@@ -1036,7 +964,7 @@ void pluginKeys() {
 std::vector<PluginRow> pluginRows() {
     std::vector<PluginRow> out;
     for (const auto& p : g_plugins) {
-        PluginRow r{p->file, utf8(p->path.wstring()), p->name, p->version, p->author, p->about, p->problem, {}, p->commands.size(), p->on, p->running};
+        PluginRow r{p->file, utf8(p->path), p->name, p->version, p->author, p->about, p->problem, {}, p->commands.size(), p->on, p->running};
         for (const auto& c : p->commands) if (!c.note.empty()) r.notes.push_back(c.title + ": " + c.note);
         out.push_back(std::move(r));
     }

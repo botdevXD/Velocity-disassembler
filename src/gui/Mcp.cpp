@@ -1,4 +1,3 @@
-#include <winsock2.h>
 #include "gui/App.h"
 #include "gui/Debug.h"
 #include "gui/Plugins.h"
@@ -6,6 +5,7 @@
 #include "imgui_internal.h"
 #include "mcp/Server.h"
 #include <condition_variable>
+#include <cstring>
 #include <deque>
 #include <filesystem>
 #include <mutex>
@@ -78,7 +78,7 @@ static void onWindow(std::function<void()> f) {
     std::unique_lock lock(g_workMtx);
     if (g_closed) throw mcp::Error("Velocity Dism is closing");
     g_work.push_back(w);
-    PostMessageW(window::handle(), WM_NULL, 0, 0);
+    window::wake();
     const bool started = g_workDone.wait_for(lock, std::chrono::seconds(20), [&] { return w->state != Work::Waiting; });
     if (!started) { w->state = Work::Dropped; throw mcp::Error("The window is busy, a dialog may be open"); }
     g_workDone.wait(lock, [&] { return w->state == Work::Done || w->state == Work::Dropped; });
@@ -120,7 +120,7 @@ public:
                 try { if (!call.cancelled) { f(open); return; } } catch (const mcp::Changed&) {}
             }
             if (call.cancelled) throw mcp::Error("Cancelled");
-            Sleep(1);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
         throw mcp::Error("The program kept changing");
     }

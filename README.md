@@ -1,6 +1,6 @@
 # Velocity Dism
 
-A disassembler and decompiler for Windows and Intel Mac programs, written in C++20. It opens 32-bit and 64-bit binaries, finds the functions, and shows them as a graph, as a listing of the whole image, or as C pseudocode.
+A disassembler and decompiler for Windows and Intel Mac programs, written in C++20. It runs on Windows and Linux. It opens 32-bit and 64-bit binaries, finds the functions, and shows them as a graph, as a listing of the whole image, or as C pseudocode.
 
 You get two programs:
 
@@ -8,6 +8,8 @@ You get two programs:
 | --- | --- |
 | `velocity_dism.exe` | The app |
 | `velocity_dism_cli.exe` | The same engine for the command line and scripts |
+
+On Linux they have the same names without `.exe`.
 
 ## Features
 
@@ -47,7 +49,7 @@ You get two programs:
 - C++ classes are read from RTTI: vftables, type descriptors, base classes and thrown types get their names without a PDB, and every field is labelled. Mac programs get their type info and vtables named the same way
 - Export all pseudocode to a `.c` file or the whole disassembly to a text file
 
-**Debugger**
+**Debugger** (Windows only)
 
 - Start a program or attach to a running one, 32-bit and 64-bit. It works on the normal Windows debug API, without a driver
 - Breakpoints from the linear view, the graph and the pseudocode, saved in the database. Up to four hardware breakpoints, which also stop when memory is written or read
@@ -62,7 +64,7 @@ You get two programs:
 
 **Plugins**
 
-- Write your own plugins as DLLs with the [SDK](sdk/README.md). They can read the program, add commands and shortcuts and show their own windows
+- Write your own plugins as DLLs, or `.so` files on Linux, with the [SDK](sdk/README.md). They can read the program, add commands and shortcuts and show their own windows
 - A sig maker comes with it: byte signatures for an instruction, a function or the places that refer to it, in four formats, and a search for signatures
 
 **MCP server**
@@ -70,6 +72,8 @@ You get two programs:
 - AI clients that speak MCP can read the program you have open, see [MCP server](#mcp-server)
 
 ## Build
+
+This part is about Windows. For Linux see [Linux](#linux).
 
 You need:
 
@@ -110,12 +114,48 @@ If you already have the sources of Zydis (with its `dependencies/zycore` submodu
 cmake -S . -B build -DFETCHCONTENT_SOURCE_DIR_ZYDIS=C:/src/zydis -DFETCHCONTENT_SOURCE_DIR_IMGUI=C:/src/imgui
 ```
 
+### Linux
+
+It needs SDL3 3.4 and GCC 15, or newer. Arch, Ubuntu 26.04 and Debian testing have both. Debian 13 and Ubuntu 24.04 are too old. It is tested on Arch.
+
+Install what it needs on Arch:
+
+```bash
+sudo pacman -S --needed base-devel cmake git sdl3 ttf-jetbrains-mono noto-fonts
+```
+
+Or on Ubuntu and Debian:
+
+```bash
+sudo apt install build-essential cmake git libsdl3-dev fonts-jetbrains-mono fonts-noto-core
+```
+
+Run this in the folder with `CMakeLists.txt`:
+
+```bash
+cmake -S . -B build
+```
+
+```bash
+cmake --build build --parallel $(nproc)
+```
+
+```bash
+./build/bin/velocity_dism
+```
+
+- **Desktops:** it runs on Wayland and X11
+- **File dialogs:** they come from your desktop through `xdg-desktop-portal`, or from `zenity`. Without either one, drop files on the window or pass the path on the command line
+- **Ready-made version:** the `linux` file of a [release](https://github.com/botdevXD/Velocity-disassembler/releases) runs on the same systems and only needs SDL3 and the fonts. SDL3 is called `sdl3` on Arch and `libsdl3-0` on Ubuntu and Debian
+- **Fonts:** it uses JetBrains Mono and Noto Sans, or DejaVu and Liberation if they are missing
+- **Differences:** the debugger is missing, and plugins are `.so` files. Everything else is the same, and a database made on one system opens on the other
+
 ### Releases
 
-GitHub builds every push to `main` for x64 and x86. If the version in `assets/velocity.rc` has no release yet, it also makes one:
+GitHub builds every push to `main` for Windows x64 and x86 and for Linux. If the version in `assets/velocity.rc` has no release yet, it also makes one:
 
 1. Change the version in `assets/velocity.rc`, for example to `1.0.7`.
-2. Commit and push. When both builds are done, the release `v1.0.7` is online with `Velocity-Disassembler.win.x64.7z` and `Velocity-Disassembler.win.x86.7z`.
+2. Commit and push. When all builds are done, the release `v1.0.7` is online with `Velocity-Disassembler.win.x64.7z`, `Velocity-Disassembler.win.x86.7z` and `Velocity-Disassembler.linux.x64.tar.gz`.
 
 The descriptions of the commits since the last release become its notes. If a build fails, nothing is released. The **Actions** tab shows why, and has the files of every push. The steps are in `.github/workflows/release.yml`.
 
@@ -197,7 +237,7 @@ To connect Claude Code, for example:
 claude mcp add --transport http velocity http://127.0.0.1:13337/mcp
 ```
 
-There are 28 tools:
+There are 29 tools:
 
 - **Overview:** `server_health`, `survey_binary`, `list_funcs`, `lookup_funcs`, `list_globals`, `imports`, `exports`
 - **Code:** `decompile`, `disasm`, `analyze_function`, `basic_blocks`, `callees`, `callgraph`, `xrefs_to`
@@ -209,7 +249,8 @@ There are 28 tools:
 
 - x86 and x86-64 only. Files with nothing but ARM code are refused with a message
 - 32-bit Mac programs are read, but this is not tested
-- The debugger runs Windows programs on this PC only, and the 32-bit version of the app can only debug 32-bit programs. It doesn't hide: a program that looks for a debugger finds one
+- Linux programs (ELF) can't be opened yet
+- The debugger only works on Windows. It runs Windows programs on this PC only, and the 32-bit version of the app can only debug 32-bit programs. It doesn't hide: a program that looks for a debugger finds one
 - No patching of files, no scripting, and types can't be edited by hand
 - Big programs need memory: one of 160 MB takes about 2.3 GB while it loads
 - A function is analyzed up to 300,000 instructions. The pseudocode says so when the rest is missing
@@ -221,13 +262,14 @@ There are 28 tools:
 
 | Folder | Holds |
 | --- | --- |
+| `src/core` | Threads, JSON, name decoding, compression |
 | `src/pe`, `src/macho`, `src/image` | Reading program files |
 | `src/debug` | Reading PDB files |
 | `src/disasm` | Decoding instructions with Zydis |
 | `src/analysis` | Functions, references, strings, search, databases |
 | `src/decompiler` | From instructions to pseudocode |
 | `src/debugger` | Running and controlling another program |
-| `src/gui` | The app |
+| `src/gui` | The app. `Window.cpp` and `ModuleWindows.cpp` are for Windows, `WindowSdl.cpp` and `ModuleLinux.cpp` for Linux |
 | `src/app` | The command line program |
 | `src/mcp` | The MCP server |
 | `tests` | Checks |
@@ -300,5 +342,14 @@ This one starts, steps and attaches to a small program of its own and compares e
 cmake --build build --config Release --target debugger_check
 build/bin/Release/debugger_check.exe build/bin/Release/debugger_target.exe
 ```
+
+The Linux version has its own code to decode Microsoft's C++ names and to compress databases. This one compares both with Windows, so it only runs there. It takes any programs:
+
+```powershell
+cmake --build build --config Release --target same_check
+build/bin/Release/same_check.exe build/bin/Release/velocity_dism.exe
+```
+
+On Linux, `gui_check`, `graph_check`, `codeview_check`, `search_check`, `constants_check`, `rebase_check`, `lines_check` and `tests/mcp/run.py` work the same way.
 
 The scripts in `tests/pdb`, `tests/macho` and `tests/rtti` also need LLVM in `C:\Program Files\LLVM`.

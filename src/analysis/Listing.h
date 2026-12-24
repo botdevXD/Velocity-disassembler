@@ -39,7 +39,7 @@ public:
         i64 row = 0, before = 0, after = 0;
         i64 at(i64 r) const { return r < row ? r : r >= row + before ? r + after - before : std::min(r, row + std::max<i64>(after, 1) - 1); }
     };
-    std::optional<Moved> remake(RVA from, RVA to);
+    std::optional<Moved> remake(RVA from, RVA to, ThreadPool* pool = nullptr);
     size_t      memoryBytes() const;
     void        write(std::ostream& out, ThreadPool& pool) const;
 
@@ -64,6 +64,8 @@ private:
     void addGap(RVA from, RVA to, u32 section, Part& out) const;
     RVA  addData(RVA from, RVA to, RVA stop, const Section& sec, std::vector<u32>& out, const std::vector<u32>* meet = nullptr) const;
     void addItems(ThreadPool* pool);
+    void addPointed(u64 rva, std::vector<u32>& out) const;
+    void addPointedInString(u64 from, u64 to, std::vector<u32>& out) const;
     void findPointed(ThreadPool* pool);
     std::string sectionRow(const Section& s, i64 r) const;
     std::string codeRow(const Function& fn, i64 r) const;

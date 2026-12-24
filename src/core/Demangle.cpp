@@ -5,10 +5,13 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#ifdef _WIN32
 #include <windows.h>
 #include <dbghelp.h>
-
 #pragma comment(lib, "dbghelp.lib")
+#else
+#include "core/Undecorate.h"
+#endif
 
 namespace velocity_dism {
 namespace {
@@ -1342,35 +1345,50 @@ std::string demangleLikeLlvm(const std::string& s) {
     return n ? printed(n, false) : s;
 }
 
+#ifdef _WIN32
+
 static std::mutex g_dbghelp;
+
+static std::string undecorated(const std::string& s, DWORD flags) {
+    char buf[8192];
+    const std::lock_guard<std::mutex> lock(g_dbghelp);
+    return UnDecorateSymbolName(s.c_str(), buf, sizeof buf, flags) && s != buf ? buf : "";
+}
+
+static constexpr DWORD kNoTags = 0x8000;
+static std::string nameOnly(const std::string& s) { return undecorated(s, UNDNAME_NAME_ONLY | UNDNAME_NO_MS_KEYWORDS | kNoTags); }
+static std::string withReturn(const std::string& s) { return undecorated(s, UNDNAME_NO_ACCESS_SPECIFIERS | UNDNAME_NO_MEMBER_TYPE | UNDNAME_NO_MS_KEYWORDS | UNDNAME_NO_ALLOCATION_LANGUAGE); }
+static std::string withoutReturn(const std::string& s) {
+    return undecorated(s, UNDNAME_NO_ACCESS_SPECIFIERS | UNDNAME_NO_MEMBER_TYPE | UNDNAME_NO_MS_KEYWORDS | UNDNAME_NO_FUNCTION_RETURNS |
+                              UNDNAME_NO_THISTYPE | UNDNAME_NO_ALLOCATION_LANGUAGE | UNDNAME_NO_THROW_SIGNATURES | kNoTags);
+}
+
+#else
+
+static std::string nameOnly(const std::string& s) { return undecorate(s, {.nameOnly = true}); }
+static std::string withReturn(const std::string& s) { return undecorate(s, {.returns = true, .tags = true}); }
+static std::string withoutReturn(const std::string& s) { return undecorate(s, {}); }
+
+#endif
 
 char returnOfMicrosoft(const char* s) {
     if (std::strncmp(s, "??1", 3) == 0 || std::strncmp(s, "??_D", 4) == 0 || std::strncmp(s, "??3", 3) == 0 || std::strncmp(s, "??_V", 4) == 0) return 'v';
     if (s[0] == '?' && s[1] == '?') return 0;
-    char b[4096];
-    std::lock_guard<std::mutex> lock(g_dbghelp);
-    if (!UnDecorateSymbolName(s, b, sizeof b, UNDNAME_NO_ACCESS_SPECIFIERS | UNDNAME_NO_MEMBER_TYPE | UNDNAME_NO_MS_KEYWORDS | UNDNAME_NO_ALLOCATION_LANGUAGE)) return 0;
-    const char* p = b;
+    const std::string whole = withReturn(s);
+    const char* p = whole.c_str();
     for (const char* w : {"static ", "virtual "}) if (std::strncmp(p, w, std::strlen(w)) == 0) p += std::strlen(w);
     if (!std::strchr(p, '(')) return 0;
     return !std::strncmp(p, "void ", 5) && p[5] != '*' ? 'v' : !std::strncmp(p, "float ", 6) && p[6] != '*' ? 'f' : !std::strncmp(p, "double ", 7) && p[7] != '*' ? 'd' : 0;
 }
 
 static bool demangleMicrosoft(const std::string& s, Demangled& out) {
-    constexpr DWORD kNoTags = 0x8000;
-    constexpr DWORD kShort = UNDNAME_NO_ACCESS_SPECIFIERS | UNDNAME_NO_MEMBER_TYPE | UNDNAME_NO_MS_KEYWORDS | UNDNAME_NO_FUNCTION_RETURNS |
-                             UNDNAME_NO_THISTYPE | UNDNAME_NO_ALLOCATION_LANGUAGE | UNDNAME_NO_THROW_SIGNATURES | kNoTags;
-    const auto get = [&](DWORD flags) {
-        char buf[8192];
-        if (!UnDecorateSymbolName(s.c_str(), buf, sizeof buf, flags) || s == buf) return std::string();
-        std::string t = buf;
+    const auto close = [](std::string t) {
         for (size_t i = t.find("> >"); i != std::string::npos; i = t.find("> >", i)) t.erase(i + 1, 1);
         return t;
     };
-    std::lock_guard<std::mutex> lock(g_dbghelp);
-    out.name = get(UNDNAME_NAME_ONLY | UNDNAME_NO_MS_KEYWORDS | kNoTags);
+    out.name = close(nameOnly(s));
     if (out.name.empty()) return false;
-    out.full = get(kShort);
+    out.full = close(withoutReturn(s));
     if (out.full.empty()) out.full = out.name;
     if (const size_t at = s.compare(0, 4, "??_7") == 0 ? out.full.find("'{for `") : std::string::npos; at != std::string::npos && out.name.find("'{for `") == std::string::npos) out.name += out.full.substr(at + 1);
     out.function = out.full.back() == ')' || out.full.find(")const") != std::string::npos;

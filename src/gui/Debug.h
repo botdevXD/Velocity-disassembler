@@ -46,6 +46,7 @@ std::optional<u64> liveOf(VA va);
 std::string describe(u64 value);
 std::optional<u64> parseLive(const std::string& text);
 
+bool        debuggerWorks();
 bool        debugStopped();
 std::string debugStatus();
 std::vector<analysis::Database::Point> savedBreakpoints();

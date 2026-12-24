@@ -1,5 +1,6 @@
 #include "gui/App.h"
 #include "gui/Debug.h"
+#include "gui/Module.h"
 #include "gui/Window.h"
 #include "gui/Plugins.h"
 #include "core/Failure.h"
@@ -11,11 +12,9 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#ifdef _WIN32
 #include <windows.h>
-#include <commdlg.h>
-#include <shellapi.h>
-
-#pragma comment(lib, "comdlg32.lib")
+#endif
 
 namespace velocity_dism::gui {
 
@@ -254,18 +253,9 @@ void openWith(const std::string& path, const std::string& pdb) {
 
 void askLoadPdb() {
     if (g.analyzing.load() || !g.program || !g.listing) return;
-    char path[MAX_PATH] = {0};
-    const std::string folder = std::filesystem::path(g.sourcePath).parent_path().string();
-    OPENFILENAMEA ofn = {};
-    ofn.lStructSize = sizeof(ofn);
-    ofn.hwndOwner   = window::handle();
-    ofn.lpstrFilter = "Program databases (*.pdb)\0*.pdb\0All Files (*.*)\0*.*\0";
-    ofn.lpstrFile   = path;
-    ofn.nMaxFile    = MAX_PATH;
-    ofn.lpstrInitialDir = folder.c_str();
-    ofn.Flags       = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
-    ofn.lpstrTitle  = "Load PDB File";
-    if (GetOpenFileNameA(&ofn)) loadPdb(path);
+    window::Ask a{"Load PDB File", {{"Program databases (*.pdb)", "*.pdb"}, {"All Files (*.*)", "*.*"}}};
+    a.at = std::filesystem::path(g.sourcePath).parent_path();
+    if (const auto path = window::askOpen(a); !path.empty()) loadPdb(pathText(path));
 }
 
 void loadPdb(const std::string& path) {
@@ -302,7 +292,7 @@ void proceed(App::Next what, const std::string& path) {
     using Next = App::Next;
     if (what == Next::Open) openFile(path);
     if (what == Next::Close) { clearAll(); g.status.clear(); }
-    if (what == Next::Exit) PostQuitMessage(0);
+    if (what == Next::Exit) window::quit();
 }
 
 void leave(App::Next what, const std::string& path) {
@@ -314,33 +304,14 @@ void leave(App::Next what, const std::string& path) {
 }
 
 void askOpen() {
-    char path[MAX_PATH] = {0};
-    OPENFILENAMEA ofn = {};
-    ofn.lStructSize = sizeof(ofn);
-    ofn.hwndOwner   = window::handle();
-    ofn.lpstrFilter = "Programs and databases (*.exe;*.dll;*.sys;*.dylib;*.veldb)\0*.exe;*.dll;*.sys;*.dylib;*.veldb\0All Files, Mac programs too (*.*)\0*.*\0";
-    ofn.lpstrFile   = path;
-    ofn.nMaxFile    = MAX_PATH;
-    ofn.Flags       = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
-    ofn.lpstrTitle  = "Open";
-    if (GetOpenFileNameA(&ofn))
-        leave(App::Next::Open, path);
+    const auto path = window::askOpen({"Open", {{"Programs and databases (*.exe;*.dll;*.sys;*.dylib;*.veldb)", "*.exe;*.dll;*.sys;*.dylib;*.veldb"}, {"All Files, Mac programs too (*.*)", "*.*"}}});
+    if (!path.empty()) leave(App::Next::Open, pathText(path));
 }
 
-std::string askProgram() {
-    char path[MAX_PATH] = {0};
-    OPENFILENAMEA ofn = {};
-    ofn.lStructSize = sizeof(ofn);
-    ofn.hwndOwner   = window::handle();
-    ofn.lpstrFilter = "Programs (*.exe)\0*.exe\0All Files (*.*)\0*.*\0";
-    ofn.lpstrFile   = path;
-    ofn.nMaxFile    = MAX_PATH;
-    ofn.Flags       = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
-    ofn.lpstrTitle  = "Program to debug";
-    return GetOpenFileNameA(&ofn) ? path : "";
-}
+std::string askProgram() { return pathText(window::askOpen({"Program to debug", {{"Programs (*.exe)", "*.exe"}, {"All Files (*.*)", "*.*"}}})); }
 
-std::string pathText(const std::wstring& path) {
+#ifdef _WIN32
+std::string pathText(const std::filesystem::path& path) {
     const bool utf8 = GetACP() == CP_UTF8;
     bool exact = false;
     const auto narrow = [&](const std::wstring& w) {
@@ -351,7 +322,7 @@ std::string pathText(const std::wstring& path) {
         exact = n > 0 && !lost;
         return s;
     };
-    const std::string text = narrow(path);
+    const std::string text = narrow(path.wstring());
     if (exact) return text;
     std::wstring brief(32768, L'\0');
     const DWORD n = GetShortPathNameW(path.c_str(), brief.data(), (DWORD)brief.size());
@@ -360,6 +331,9 @@ std::string pathText(const std::wstring& path) {
     const std::string other = narrow(brief);
     return exact ? other : text;
 }
+#else
+std::string pathText(const std::filesystem::path& path) { return path.string(); }
+#endif
 
 void dropFile(const std::string& path) {
     std::error_code ec;
@@ -917,7 +891,7 @@ void toggleString(VA va) {
             to = from + now->second.bytes;
             said = g.program->quotedAt(va);
         }
-        moved = g.listing->remake(from, to);
+        moved = g.listing->remake(from, to, g.pool.get());
         if (moved) {
             NumberBases kept;
             for (auto& [r, line] : g.asmNumbers) if (r < moved->row || r >= moved->row + moved->before) kept[moved->at(r)] = std::move(line);
@@ -1155,16 +1129,9 @@ bool saveDatabase(bool as) {
         as |= std::filesystem::exists(path, ec);
     }
     if (as) {
-        char buf[MAX_PATH] = {0};
-        std::snprintf(buf, sizeof(buf), "%s", path.c_str());
-        OPENFILENAMEA ofn = {};
-        ofn.lStructSize = sizeof(ofn); ofn.hwndOwner = window::handle();
-        ofn.lpstrFilter = "Velocity database (*.veldb)\0*.veldb\0";
-        ofn.lpstrFile = buf; ofn.nMaxFile = MAX_PATH;
-        ofn.Flags = OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR; ofn.lpstrDefExt = kDatabaseExt;
-        ofn.lpstrTitle = "Save Database";
-        if (!GetSaveFileNameA(&ofn)) return false;
-        path = buf;
+        const auto to = window::askSave({"Save Database", {{"Velocity database (*.veldb)", "*.veldb"}}, path, kDatabaseExt});
+        if (to.empty()) return false;
+        path = pathText(to);
     }
     std::string err;
     if (!saveDatabaseTo(path, err)) { g.status = "Save failed: " + err; return false; }
@@ -1182,35 +1149,20 @@ bool saveDatabaseTo(const std::string& path, std::string& err) {
 }
 
 void askLoadPlugin() {
-    wchar_t buf[MAX_PATH * 4] = L"";
-    OPENFILENAMEW ofn = {};
-    ofn.lStructSize = sizeof ofn;
-    ofn.hwndOwner = window::handle();
-    ofn.lpstrFilter = L"Plugins (*.dll)\0*.dll\0";
-    ofn.lpstrFile = buf;
-    ofn.nMaxFile = (DWORD)std::size(buf);
-    ofn.Flags = OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR;
-    ofn.lpstrTitle = L"Load plugin";
-    if (GetOpenFileNameW(&ofn)) loadPlugin(buf);
+    if (const auto path = window::askOpen({"Load plugin", {{module::kAbout, module::kPattern}}}); !path.empty()) loadPlugin(path);
 }
 
 void openPluginFolder() {
     std::error_code ec;
     std::filesystem::create_directories(pluginFolder(), ec);
     if (ec) { g.status = "The plugins folder could not be made: " + ec.message(); return; }
-    ShellExecuteW(window::handle(), L"open", pluginFolder().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    window::openFolder(pluginFolder());
 }
 
 void exportC() {
     if (!g.program || !g.pool) return;
-    char path[MAX_PATH] = {0};
-    OPENFILENAMEA ofn = {};
-    ofn.lStructSize = sizeof(ofn); ofn.hwndOwner = window::handle();
-    ofn.lpstrFilter = "C Files (*.c)\0*.c\0All (*.*)\0*.*\0";
-    ofn.lpstrFile = path; ofn.nMaxFile = MAX_PATH;
-    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR; ofn.lpstrDefExt = "c";
-    ofn.lpstrTitle = "Export Pseudocode";
-    if (!GetSaveFileNameA(&ofn)) return;
+    const std::string path = pathText(window::askSave({"Export Pseudocode", {{"C Files (*.c)", "*.c"}, {"All (*.*)", "*.*"}}, {}, "c"}));
+    if (path.empty()) return;
     g.status = "Exporting pseudocode...";
     std::vector<const analysis::Function*> fns;
     for (auto& [va, fn] : g.program->functions()) fns.push_back(&fn);
@@ -1234,26 +1186,18 @@ void exportC() {
             outs[j].clear(); outs[j].shrink_to_fit();
         }
     }
-    char s[256]; std::snprintf(s, sizeof(s), "Exported %zu functions to %s", fns.size(), path);
-    g.status = s;
+    g.status = "Exported " + std::to_string(fns.size()) + " functions to " + path;
 }
 
 void exportAsm() {
     if (!g.program || !g.image) return;
-    char path[MAX_PATH] = {0};
-    OPENFILENAMEA ofn = {};
-    ofn.lStructSize = sizeof(ofn); ofn.hwndOwner = window::handle();
-    ofn.lpstrFilter = "ASM Files (*.asm)\0*.asm\0Text (*.txt)\0*.txt\0All (*.*)\0*.*\0";
-    ofn.lpstrFile = path; ofn.nMaxFile = MAX_PATH;
-    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR; ofn.lpstrDefExt = "asm";
-    ofn.lpstrTitle = "Export Disassembly";
-    if (!GetSaveFileNameA(&ofn)) return;
+    const std::string path = pathText(window::askSave({"Export Disassembly", {{"ASM Files (*.asm)", "*.asm"}, {"Text (*.txt)", "*.txt"}, {"All (*.*)", "*.*"}}, {}, "asm"}));
+    if (path.empty()) return;
     g.status = "Exporting disassembly...";
     std::ofstream f(path, std::ios::binary);
     f << "; Disassembly by " << kAppName << "\n; image: " << g.image->path() << "\n\n";
     g.listing->write(f, *g.pool);
-    char s[256]; std::snprintf(s, sizeof(s), "Exported disassembly to %s", path);
-    g.status = s;
+    g.status = "Exported disassembly to " + path;
 }
 
 }
