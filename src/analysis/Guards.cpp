@@ -2,7 +2,9 @@
 #include "pe/PEFormat.h"
 #include <algorithm>
 #include <cstring>
+#include <iterator>
 #include <map>
+#include <memory>
 #include <unordered_map>
 
 namespace velocity_dism::analysis {
@@ -56,10 +58,11 @@ struct Step { i32 to = -1; u32 action = 0, destroys = 0; i32 object = 0; bool po
 class Finder {
 public:
     explicit Finder(const Image& img) : r_(img) {}
+    Finder(const Finder& all, int) : r_(all.r_), known_(&all.parts_) {}
 
     std::vector<Guarded> run(ThreadPool& pool) {
         if (r_.img.format() != Format::PE) return {};
-        if (r_.img.is64()) wide(); else narrow(pool);
+        if (r_.img.is64()) wide(pool); else narrow(pool);
         std::erase_if(out_, [](const Guarded& g) { return g.tries.empty(); });
         for (Guarded& g : out_) order(g);
         std::sort(out_.begin(), out_.end(), [](const Guarded& a, const Guarded& b) { return a.fn != b.fn ? a.fn < b.fn : a.anchor < b.anchor; });
@@ -126,7 +129,7 @@ public:
         std::vector<Guard> tries;
         if (scopesOf(*p, data + 4, tries, true)) return false;
         const u8 head = r_.byte(info);
-        return (head & 0xC0) == 0x40 && !r_.code(info);
+        return (head & 0xC0) == 0x40 && !inside(info);
     }
 
     std::vector<u32> cleanups;
@@ -140,7 +143,8 @@ private:
     }
 
     const Part* partAt(u32 at) const {
-        if (parts_.empty() && r_.img.is64()) {
+        const std::vector<Part>& parts = known_ ? *known_ : parts_;
+        if (parts.empty() && r_.img.is64()) {
             const auto& dir = r_.img.directory(pe::DIR_EXCEPTION);
             if (!dir.VirtualAddress || (u64)dir.VirtualAddress + dir.Size > r_.size) return nullptr;
             u32 lo = 0, hi = dir.Size / 12;
@@ -150,9 +154,11 @@ private:
             last_ = {r_.word(e), r_.word(e + 4), r_.word(e), r_.word(e + 8)};
             return at < last_.end && !(last_.info & 3) && r_.fits(last_.info, 8) ? &last_ : nullptr;
         }
-        const auto it = std::upper_bound(parts_.begin(), parts_.end(), at, [](u32 v, const Part& p) { return v < p.begin; });
-        return it != parts_.begin() && at < std::prev(it)->end ? &*std::prev(it) : nullptr;
+        const auto it = std::upper_bound(parts.begin(), parts.end(), at, [](u32 v, const Part& p) { return v < p.begin; });
+        return it != parts.begin() && at < std::prev(it)->end ? &*std::prev(it) : nullptr;
     }
+
+    bool inside(u32 at) const { return partAt(at) != nullptr; }
 
     u32 ownerOf(u32 info, u32 begin) const {
         for (int hop = 0; hop < 32; ++hop) {
@@ -165,24 +171,41 @@ private:
         return begin;
     }
 
-    void wide() {
+    void wide(ThreadPool& pool) {
         const auto& dir = r_.img.directory(pe::DIR_EXCEPTION);
         if (!dir.VirtualAddress || (u64)dir.VirtualAddress + dir.Size > r_.size) return;
-        std::vector<std::pair<Part, u32>> guarded;
-        for (u32 at = dir.VirtualAddress; at + 12 <= dir.VirtualAddress + dir.Size; at += 12) {
-            const u32 begin = r_.word(at), end = r_.word(at + 4), info = r_.word(at + 8);
-            if (!begin || begin >= end || end > r_.size || (info & 3) || !r_.fits(info, 8)) continue;
-            const Part p{begin, end, ownerOf(info, begin), info};
-            parts_.push_back(p);
-            const u32 data = info + 4 + 2 * ((r_.byte(info + 2) + 1u) & ~1u);
-            if ((r_.byte(info) >> 3 & 3) && !(r_.byte(info) >> 3 & 4) && r_.fits(data, 12) && r_.code(r_.word(data))) guarded.push_back({p, data + 4});
-        }
+        using Held = std::vector<std::pair<Part, u32>>;
+        const u32 count = dir.Size / 12, chunk = 8192, chunks = (count + chunk - 1) / chunk;
+        std::vector<std::vector<Part>> pieces(chunks);
+        std::vector<Held> found(chunks);
+        pool.parallelFor(0, chunks, [&](size_t c) {
+            for (u32 i = (u32)c * chunk; i < std::min(count, ((u32)c + 1) * chunk); ++i) {
+                const u32 at = dir.VirtualAddress + 12 * i;
+                const u32 begin = r_.word(at), end = r_.word(at + 4), info = r_.word(at + 8);
+                if (!begin || begin >= end || end > r_.size || (info & 3) || !r_.fits(info, 8)) continue;
+                const Part p{begin, end, ownerOf(info, begin), info};
+                pieces[c].push_back(p);
+                const u32 data = info + 4 + 2 * ((r_.byte(info + 2) + 1u) & ~1u);
+                if ((r_.byte(info) >> 3 & 3) && !(r_.byte(info) >> 3 & 4) && r_.fits(data, 12) && r_.code(r_.word(data))) found[c].push_back({p, data + 4});
+            }
+        });
+        for (const auto& p : pieces) parts_.insert(parts_.end(), p.begin(), p.end());
         std::sort(parts_.begin(), parts_.end(), [](const Part& a, const Part& b) { return a.begin < b.begin; });
+        std::vector<std::unique_ptr<Finder>> own(chunks);
+        std::vector<std::vector<std::pair<u32, Part>>> older(chunks);
+        pool.parallelFor(0, chunks, [&](size_t c) {
+            own[c] = std::make_unique<Finder>(*this, 0);
+            for (const auto& [p, data] : found[c]) {
+                const u32 first = r_.word(data);
+                if (r_.fits(first, 40) && first > 0x1000 && r_.word(first) >= kMagic && r_.word(first) <= kMagic + 2) older[c].push_back({first, p});
+                else if (!own[c]->scopes(p, data)) own[c]->packed(p, first);
+            }
+        });
         std::map<u32, std::vector<Part>> shared;
-        for (const auto& [p, data] : guarded) {
-            const u32 first = r_.word(data);
-            if (r_.fits(first, 40) && first > 0x1000 && r_.word(first) >= kMagic && r_.word(first) <= kMagic + 2) shared[first].push_back(p);
-            else if (!scopes(p, data)) packed(p, first);
+        for (u32 c = 0; c < chunks; ++c) {
+            std::move(own[c]->out_.begin(), own[c]->out_.end(), std::back_inserter(out_));
+            cleanups.insert(cleanups.end(), own[c]->cleanups.begin(), own[c]->cleanups.end());
+            for (const auto& [first, p] : older[c]) shared[first].push_back(p);
         }
         for (const auto& [info, all] : shared) {
             loose(stepsAt(r_.word(info + 4), r_.word(info + 8)));
@@ -382,17 +405,17 @@ private:
     }
 
     void packed(const Part& p, u32 info, Guarded* only = nullptr) {
-        if (info < 0x1000 || !r_.fits(info, 8) || r_.code(info)) return;
+        if (info < 0x1000 || !r_.fits(info, 8) || inside(info)) return;
         Packed c{r_, info};
         const u8 head = c.byte();
         if ((head & 0x80) || !(head & (only ? 8 : 0x18))) return;
         if (head & 4) c.number();
         const u32 unwinds = head & 8 ? c.word() : 0;
-        if (!only && !c.bad && unwinds && r_.fits(unwinds, 2) && !r_.code(unwinds)) loose(packedSteps(unwinds));
+        if (!only && !c.bad && unwinds && r_.fits(unwinds, 2) && !inside(unwinds)) loose(packedSteps(unwinds));
         if (!only && !(head & 0x10)) return;
         Packed blocks{r_, head & 0x10 ? c.word() : 0};
         const u32 states = c.word();
-        if (c.bad || ((head & 0x10) && (!r_.fits(blocks.at, 8) || r_.code(blocks.at))) || !r_.fits(states, 2) || r_.code(states)) return;
+        if (c.bad || ((head & 0x10) && (!r_.fits(blocks.at, 8) || inside(blocks.at))) || !r_.fits(states, 2) || inside(states)) return;
 
         std::vector<State> map;
         const auto read = [&](u32 at, u32 from) {
@@ -411,7 +434,7 @@ private:
         } else if (!read(states, p.begin)) return;
 
         if (only) {
-            if (!r_.fits(unwinds, 2) || r_.code(unwinds)) return;
+            if (!r_.fits(unwinds, 2) || inside(unwinds)) return;
             const u32 count = head & 0x10 ? blocks.number() : 0;
             std::sort(map.begin(), map.end(), [](const State& a, const State& b) { return a.at < b.at; });
             addSteps(only->tries, packedSteps(unwinds), &map, count);
@@ -451,7 +474,6 @@ private:
     void narrow(ThreadPool& pool) {
         std::unordered_map<u32, u32> infos;
         for (const Section& s : r_.img.sections()) {
-            if (s.executable) continue;
             const u32 end = std::min<u32>((u32)s.rva + s.rawSize, r_.size);
             for (u32 at = (u32)(s.rva + 3) & ~3u; at + 36 <= end; at += 4)
                 if (const u32 m = r_.word(at); m >= kMagic && m <= kMagic + 2 && r_.word(at + 4) < 1u << 20 && r_.word(at + 12) <= kMost) infos.emplace(at, 0);
@@ -494,13 +516,12 @@ private:
         if (!to || state >= 0) return false;
         const auto known = [&](u32 info) { return infos ? infos->count(info) != 0 : r_.fits(info, 36) && r_.word(info) >= kMagic && r_.word(info) <= kMagic + 2; };
         if (r_.code(to)) {
-            if (infos && infos->empty()) return false;
-            for (u32 k = to; k < to + 48 && r_.fits(k, 10); ++k) {
+            for (u32 k = to; (!infos || !infos->empty()) && k < to + 48 && r_.fits(k, 10); ++k) {
                 if (r_.mem[k] == 0xC3 || r_.mem[k] == 0xCC) break;
                 if (r_.mem[k] != 0xB8 || r_.mem[k + 5] != 0xE9) continue;
                 if (const u32 info = r_.pointer(k + 1); known(info)) { out = {at, info, state, true}; return true; }
             }
-            return false;
+            if (r_.img.isCodeSection(r_.img.rvaToVA(to))) return false;
         }
         if (r_.mem[at] == 0xB8) return false;
         out = {at, to, state, false};
@@ -575,6 +596,7 @@ private:
 
     Reader               r_;
     std::vector<Part>    parts_;
+    const std::vector<Part>* known_ = nullptr;
     mutable Part         last_{};
     std::vector<Guarded> out_;
 };

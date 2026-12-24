@@ -333,6 +333,19 @@ std::optional<StringLit> Program::stringAt(VA va, size_t minLen) const {
     return std::nullopt;
 }
 
+std::optional<StringLit> Program::shortStringAt(VA va) const {
+    const Section* sec = image_->sectionForVA(va);
+    if (!sec || sec->writable || hasName(va) || image_->symbolForVA(va) || !image_->vaInImage(va, 4)) return std::nullopt;
+    auto s = stringAt(va, 1);
+    if (!s || s->wide || s->text.size() > 3) return std::nullopt;
+    const std::string& t = s->text;
+    for (size_t i = 0; i < t.size(); ++i) if (t[i] == '\r' && (i + 1 == t.size() || t[i + 1] != '\n')) return std::nullopt;
+    if (t.size() == 1 && (t[0] == '\t' || (t[0] >= '0' && t[0] <= '9'))) return std::nullopt;
+    const u8 a = accessAt(va);
+    if (a & (kAcc8 | kAcc16) || (a & kAcc4 && t.size() < 3)) return std::nullopt;
+    return s;
+}
+
 std::string Program::quotedAt(VA va) const {
     constexpr size_t kMost = 120;
     const u8 access = accessAt(va);

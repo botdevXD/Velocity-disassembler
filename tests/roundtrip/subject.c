@@ -221,3 +221,27 @@ static __declspec(noinline) int byval(Pair p, Vec v, Kind k) { switch (k) { case
 T int  t_byval(int a, int b, int k) { Pair p; Vec v; p.lo = (short)a; p.hi = (short)b; v.x = (float)(short)a; v.y = (float)(b & 1023); v.z = 1; return byval(p, v, (Kind)(k & 3)) + p.lo; }
 static Body g_body; static Vec g_path[8];
 T int  t_statics(int i, int v) { g_body.items[i & 1].id += v & 0xFFFF; g_body.flags[2] ^= (u8)v; g_path[i & 7].y += (float)(v & 15); return g_body.items[0].id * 2 + g_body.items[1].id + g_body.flags[2] + (int)g_path[3].y; }
+T int  t_big(int a, int b, int c) { volatile int t[3000]; t[a & 1023] = b; t[1024 + (b & 1023)] = c; return t[a & 1023] * 3 + t[1024 + (b & 1023)] - a; }
+T int  t_room(const char* s, int n) {
+    int size = (n & 255) + 16, k = 0;
+#ifdef _MSC_VER
+    char* p = (char*)_alloca(size);
+#else
+    static char p[280];
+#endif
+    memset(p, 0, size); memcpy(p, s, n & 255);
+    for (int i = 0; i < size; ++i) k = k * 31 + p[i];
+    return k + n;
+}
+typedef struct Duo { int a, b; } Duo;
+static __declspec(noinline) void turned(Duo* out, int a, int b) { Duo r; r.a = b; r.b = a ^ 7; out[1] = r; r.a = 1; r.b = 2; out[0] = r; }
+T int  t_duo(int a, int b, Duo* out) { turned(out, a, b); return out[1].a * 3 + out[1].b; }
+T int  t_bittest(const int* p, int a, int n) { int s = 0; if (a >> (n & 31) & 1) s = 3; if (p[2] >> (n & 31) & 1) s += 8; if ((a + 5) & 0x100000) s += p[1]; return s; }
+T int  t_picks(int k, int v) {
+    for (int i = 0; i < 3; ++i) {
+        if (k == 1) v += 5; else if (k == 2 || k == 3) v *= 3; else if (k == 7) { v -= 9; k = 1; } else if (k == -4) return v ^ 1; else v ^= i;
+    }
+    if (v == 4) return 11; if (v == 5) return 12; if (v == 6) return 13;
+    return v + k;
+}
+T int  t_same(const char* a, const char* b, int w) { if (w & 1) return !strcmp(a, b); return strcmp(a, b) < 0 ? 5 : w; }

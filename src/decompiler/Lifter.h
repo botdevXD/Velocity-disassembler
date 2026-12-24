@@ -35,6 +35,8 @@ private:
     bool x87(const Insn& in);
     int  x87Depths(const analysis::Function& fn, std::unordered_map<VA, int>& at);
     int  shiftHelper(VA callee) const;
+    bool probes(size_t i) const;
+    void grow(size_t i, size_t after);
     int  givesFloat(VA callee);
     int  x87Effect(const Insn& in, int& depth, bool& afterCall);
 
@@ -73,6 +75,8 @@ private:
     int  cmpA_ = -1, cmpB_ = -1, cmpW_ = 8;
     size_t ahAt_ = SIZE_MAX;
     size_t now_ = 0;
+    std::vector<size_t> tops_;
+    int  room_ = -1;
 };
 
 }

@@ -65,6 +65,7 @@ struct Function {
     bool thunk = false;
     bool noreturn = false;
     bool emptyRax = false;
+    bool funclet  = false;
     bool bareRax = false;
     VA   slot = 0;
 

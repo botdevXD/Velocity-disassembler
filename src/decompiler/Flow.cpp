@@ -64,7 +64,7 @@ void Flow::run() {
         &Flow::mergePhis, &Flow::trimArgs, &Flow::decideReturn, &Flow::demand, &Flow::propagate,
         &Flow::recoverDivision, &Flow::demand, &Flow::inlineSingle, &Flow::propagate, &Flow::demand,
         &Flow::recoverDivision, &Flow::demand, &Flow::inlineSingle, &Flow::joinCopies, &Flow::leaveSsa, &Flow::dropUnused,
-        &Flow::simplifyGraph, &Flow::dropUnused, &Flow::dropThrows, &Flow::simplifyGraph, &Flow::liftSets, &Flow::shape};
+        &Flow::simplifyGraph, &Flow::dropUnused, &Flow::dropThrows, &Flow::simplifyGraph, &Flow::findSwitches, &Flow::liftSets, &Flow::shape};
     for (const auto step : kSteps) { check(); (this->*step)(); }
 }
 
@@ -203,7 +203,172 @@ void Flow::build() {
                 back.push_back(c);
             }
         }
+    if (x64) findCompares(at);
     addTraps(at, back);
+}
+
+void Flow::findCompares(const std::unordered_map<VA, int>& at) {
+    static constexpr ZydisMnemonic kFirst[] = {ZYDIS_MNEMONIC_MOVZX, ZYDIS_MNEMONIC_MOVZX, ZYDIS_MNEMONIC_SUB, ZYDIS_MNEMONIC_JNZ}, kThen[] = {ZYDIS_MNEMONIC_INC, ZYDIS_MNEMONIC_TEST, ZYDIS_MNEMONIC_JNZ};
+    const auto same = [&](const analysis::BasicBlock& b, const auto& want) {
+        if (b.insnCount != std::size(want)) return false;
+        for (size_t i = 0; i < std::size(want); ++i) if (fn.insns[b.firstInsn + i].mnemonic != want[i]) return false;
+        return true;
+    };
+    for (const auto& head : fn.blocks) {
+        if (!same(head, kFirst)) continue;
+        const auto* next = fn.block(head.end);
+        if (!next || next->start != head.end || !same(*next, kThen) || fn.insns[next->firstInsn + 2].target != head.start || fn.insns[head.firstInsn + 3].target != next->end) continue;
+        const auto h = at.find(head.start), n = at.find(next->start), o = at.find(next->end);
+        if (h == at.end() || n == at.end() || o == at.end()) continue;
+        const disasm::Disassembler dis(prog.image()->bitness());
+        ZydisDecodedInstruction d[5];
+        ZydisDecodedOperand x[5][ZYDIS_MAX_OPERAND_COUNT];
+        bool ok = true;
+        for (int i = 0; i < 5; ++i) ok = ok && dis.reDecode(fn.insns[i < 3 ? head.firstInsn + i : next->firstInsn + i - 3], d[i], x[i]);
+        const auto number = [](ZydisRegister r) { return r == ZYDIS_REGISTER_NONE ? -1 : (int)ZydisRegisterGetId(ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64, r)); };
+        const auto is = [&](const ZydisDecodedOperand& op, int r) { return op.type == ZYDIS_OPERAND_TYPE_REGISTER && number(op.reg.value) == r; };
+        if (!ok || x[0][1].type != ZYDIS_OPERAND_TYPE_MEMORY || x[1][1].type != ZYDIS_OPERAND_TYPE_MEMORY || x[0][1].size != 8 || x[1][1].size != 8) continue;
+        const auto &one = x[0][1].mem, &two = x[1][1].mem;
+        const int a = number(x[0][0].reg.value), b = number(x[1][0].reg.value), p = number(one.base);
+        if (p < 0 || one.index != ZYDIS_REGISTER_NONE || one.disp.value || two.disp.value || two.scale != 1 || a == b || a == p || b == p) continue;
+        const int by = number(two.base) == p ? number(two.index) : number(two.index) == p ? number(two.base) : -1;
+        if (by < 0 || by == a || by == b || !is(x[2][0], a) || !is(x[2][1], b) || !is(x[3][0], p) || !is(x[4][0], b) || !is(x[4][1], b)) continue;
+
+        const int from = h->second, middle = n->second, out = o->second;
+        if (B[middle].pred.size() != 1 || B[from].succ.size() != 2) continue;
+        const auto live = [&](int loc) {
+            std::vector<char> seen(B.size(), 0);
+            std::vector<int> todo{out};
+            seen[out] = 1;
+            while (!todo.empty()) {
+                const int k = todo.back();
+                todo.pop_back();
+                bool set = false;
+                for (const auto& s : B[k].st) {
+                    bool read = false;
+                    for (const ExprPtr* e : {&s->e, &s->addr}) walk(*e, [&](const ExprPtr& q) { read |= q->k == EK::Var && q->var == loc; });
+                    if (read) return true;
+                    if (s->def == loc || std::find(s->clob.begin(), s->clob.end(), loc) != s->clob.end()) { set = true; break; }
+                }
+                if (!set) for (const int t : B[k].succ) if (t != from && !std::exchange(seen[t], 1)) todo.push_back(t);
+            }
+            return false;
+        };
+        if (live(p) || live(b) || live(kFlags)) continue;
+
+        const VA ea = head.start;
+        const int t = nLocs_++;
+        auto call = stmt(SK::Call, ea);
+        call->e = mkIntrin("strcmp", {mkVar(p, 8), mkBin(Op::Add, mkVar(p, 8), mkVar(by, 8), 8)}, 4);
+        call->def = t;
+        B[from].st.clear();
+        B[from].st.push_back(std::move(call));
+        B[from].st.push_back(assignStmt(a, mkCast(mkVar(t, 4), 8, false), ea));
+        B[from].term = Block::T::Next;
+        const auto drop = [&](int at, int who) { auto& q = B[at].pred; q.erase(std::remove(q.begin(), q.end(), who), q.end()); };
+        drop(from, middle);
+        drop(out, middle);
+        drop(out, from);
+        B[from].succ.clear();
+        B[middle].succ.clear();
+        B[middle].pred.clear();
+        B[middle].st.clear();
+        B[middle].term = Block::T::Stop;
+        link(from, out);
+    }
+}
+
+void Flow::findSwitches() {
+    using T = Block::T;
+    struct Test { int var = -1, w = 0; std::vector<i64> values; bool side = true; };
+    const std::function<bool(const ExprPtr&, bool, Test&)> read = [&](const ExprPtr& e, bool eq, Test& t) {
+        if (e->k == EK::Bin && e->op == (eq ? Op::LOr : Op::LAnd)) return read(e->a[0], eq, t) && read(e->a[1], eq, t);
+        ExprPtr v;
+        i64 value = 0;
+        if (e->k == EK::Bin && e->op == (eq ? Op::Eq : Op::Ne) && e->a[1]->k == EK::Const && !e->a[1]->isAddr) { v = e->a[0]; value = signedOf(e->a[1]->imm, v->w); }
+        else if (eq && e->k == EK::Un && e->uop == UOp::LNot) v = e->a[0];
+        else if (!eq) v = e;
+        if (!v || v->k != EK::Var || v->fp || v->w > 8) return false;
+        if (t.var >= 0 && (cls(t.var) != cls(v->var) || t.w != v->w)) return false;
+        t.var = v->var;
+        t.w = v->w;
+        t.values.push_back(value);
+        return true;
+    };
+    const auto test = [&](int b) -> std::optional<Test> {
+        if (B[b].gone || B[b].term != T::Branch || B[b].st.empty() || isTry(*B[b].st.back()) || isThrow(*B[b].st.back()) || B[b].succ[0] == B[b].succ[1]) return std::nullopt;
+        for (const bool eq : {true, false}) if (Test t; read(B[b].st.back()->e, eq, t)) { t.side = eq; return t; }
+        return std::nullopt;
+    };
+    struct Found { std::vector<int> chain; std::vector<std::pair<i64, int>> cases; int other; Test first; };
+    std::vector<Found> all;
+    std::vector<char> used(B.size(), 0);
+    for (const int b : rpo) {
+        if (used[b]) continue;
+        auto t = test(b);
+        if (!t) continue;
+        Found f{{b}, {}, 0, *t};
+        std::set<i64> seen;
+        std::set<int> targets;
+        int tests = 0;
+        for (int at = b;;) {
+            const int hit = B[at].succ[t->side ? 0 : 1];
+            for (const i64 v : t->values) if (seen.insert(v).second) f.cases.push_back({v, hit});
+            targets.insert(hit);
+            ++tests;
+            f.other = B[at].succ[t->side ? 1 : 0];
+            if (B[f.other].pred.size() != 1 || B[f.other].st.size() != 1 || B[f.other].tries != B[b].tries || B[f.other].keep || used[f.other] || f.other == b) break;
+            auto more = test(f.other);
+            if (!more || cls(more->var) != cls(f.first.var) || more->w != f.first.w) break;
+            t = std::move(more);
+            at = f.other;
+            f.chain.push_back(at);
+        }
+        std::erase_if(f.cases, [&](const auto& c) { return c.second == f.other; });
+        targets.erase(f.other);
+        if (f.cases.size() < 3 || tests < 2 || targets.size() < 2 || std::count(f.chain.begin(), f.chain.end(), f.other)) continue;
+        for (const int c : f.chain) used[c] = 1;
+        all.push_back(std::move(f));
+    }
+    if (all.empty()) return;
+    computeGraph();
+    for (Found& f : all) {
+        const int b = f.chain[0], loop = loopOf[b];
+        const auto inside = [&](int t) { return loop < 0 || inLoop(t, loop); };
+        if (!inside(f.other) || std::any_of(f.cases.begin(), f.cases.end(), [&](const auto& c) { return !inside(c.second); })) continue;
+        if (std::any_of(f.chain.begin() + 1, f.chain.end(), [&](int c) { return loopOf[c] != loop; })) continue;
+        Stmt& last = *B[b].st.back();
+        last.k = SK::Switch;
+        last.e = mkVar(f.first.var, f.first.w);
+        int uses = 0;
+        const int own = cls(f.first.var);
+        for (const auto& block : B) for (const auto& s : block.st) for (const ExprPtr* e : {&s->e, &s->addr}) walk(*e, [&](const ExprPtr& x) { uses += x->k == EK::Var && cls(x->var) == own; });
+        for (size_t i = 1; i < f.chain.size(); ++i) {
+            Block& c = B[f.chain[i]];
+            walk(c.st.back()->e, [&](const ExprPtr& x) { uses -= x->k == EK::Var && cls(x->var) == own; });
+            for (const int t : c.succ) std::erase(B[t].pred, f.chain[i]);
+            c.succ.clear();
+            c.pred.clear();
+            c.st.clear();
+            c.gone = true;
+        }
+        for (const int t : B[b].succ) std::erase(B[t].pred, b);
+        B[b].term = T::Switch;
+        B[b].cases = f.cases;
+        B[b].other = f.other;
+        std::set<int> to{f.other};
+        for (const auto& [v, t] : f.cases) to.insert(t);
+        B[b].succ.assign(to.begin(), to.end());
+        for (const int t : B[b].succ) B[t].pred.push_back(b);
+        if (auto& st = B[b].st; uses == 1 && st.size() > 1) {
+            Stmt& set = *st[st.size() - 2];
+            if (set.k == SK::Assign && set.def >= 0 && cls(set.def) == own && !set.e->fp && set.e->w == f.first.w && set.e->k != EK::Insert) {
+                last.e = set.e;
+                last.ea = std::min(last.ea, set.ea);
+                st.erase(st.end() - 2);
+            }
+        }
+    }
 }
 
 void Flow::emit(const analysis::Function& f, Lifter& lifter, const std::vector<char>& live, std::unordered_map<VA, int>& at, const std::function<bool(int, VA)>& leave) {
@@ -2378,6 +2543,7 @@ void Flow::stackPass() {
     collectSlots();
     toSlots();
     attachArgs();
+    joinHalves();
 }
 
 bool Flow::escaped(i64 off) const {
@@ -2433,10 +2599,13 @@ std::set<i64> Flow::savedSlots() {
 }
 
 void Flow::collectSlots() {
+    std::map<i64, int> least;
     auto note = [&](i64 off, int w) {
         Slot& s = slots[off];
         s.off = off;
         s.w = std::max(s.w, w);
+        int& low = least.try_emplace(off, w).first->second;
+        low = std::min(low, w);
     };
     bool flags = false;
     std::function<void(const ExprPtr&)> scan = [&](const ExprPtr& e) {
@@ -2463,6 +2632,16 @@ void Flow::collectSlots() {
         else scan(s.addr);
         scan(s.e);
     });
+    for (const auto& [call, c] : calls_) {
+        if (!call->w || !c.known) continue;
+        const auto pass = [&](i64 off) {
+            const auto after = slots.upper_bound(off);
+            const bool covered = after != slots.begin() && std::prev(after)->first + std::max(std::prev(after)->second.w, 1) > off;
+            if (off >= abi.firstStack && !covered && argIndexOfSlot(off) >= 0) note(off, ptr);
+        };
+        if (c.typed) { for (const Place& q : c.args) if (q.loc < 0) for (int i = 0; i < q.w; i += ptr) pass(c.sp + q.off + i); }
+        else for (int k = 0; k < c.stack; ++k) pass(c.sp + abi.firstStack + ptr * k);
+    }
     if (x64 && hasFrame && taken_.count(frameOff) && std::any_of(traps.begin(), traps.end(), [](const Trap& t) { return t.handler >= 0 && t.guard->cleanup && !t.guard->cpp; })) lent_ = frameOff;
     const std::set<i64> kept = savedSlots();
     for (i64 t : taken_) { Slot& s = slots[t]; s.off = t; s.taken = true; }
@@ -2472,7 +2651,15 @@ void Flow::collectSlots() {
     }
     for (auto it = slots.begin(); it != slots.end(); ++it) {
         auto nx = std::next(it);
-        if (nx != slots.end() && it->second.off + it->second.w > nx->second.off) it->second.local = nx->second.local = false;
+        if (nx == slots.end() || it->second.off + it->second.w <= nx->second.off) continue;
+        const auto after = std::next(nx);
+        if (it->second.local && nx->second.local && it->second.w == 8 && nx->first == it->first + 4 && least[nx->first] == 4 && nx->second.w == 4 && least[it->first] >= 4 &&
+            (after == slots.end() || after->first >= it->first + 8) && (x64 || argIndexOfSlot(it->first) < 0)) {
+            halves_.insert(it->first);
+            it = nx;
+            continue;
+        }
+        it->second.local = nx->second.local = false;
     }
     for (auto it = slots.begin(); it != slots.end();) {
         auto nx = std::next(it);
@@ -2567,9 +2754,14 @@ void Flow::placeObjects() {
 }
 
 void Flow::toSlots() {
+    const auto upper = [&](i64 at) -> const Slot* {
+        const auto it = halves_.count(at - 4) ? slots.find(at - 4) : slots.end();
+        return it != slots.end() && it->second.local ? &it->second : nullptr;
+    };
     std::function<ExprPtr(const ExprPtr&)> go = [&](const ExprPtr& e) -> ExprPtr {
         if (!e) return e;
         if (e->k == EK::Load && e->a[0]->k == EK::StackAddr) {
+            if (const Slot* s = upper((i64)e->a[0]->imm)) return resize(mkCast(mkBin(Op::Shr, mkVar(s->loc, 8), mkConst(32, 1), 8), 4, false), e->w, e->fp);
             auto it = slots.find((i64)e->a[0]->imm);
             if (it != slots.end() && it->second.local) { ExprPtr v = mkVar(it->second.loc, e->w, e->fp); v->plain = e->plain; return v; }
             return e;
@@ -2583,9 +2775,10 @@ void Flow::toSlots() {
     eachStmt([&](Stmt& s, int) {
         s.e = go(s.e);
         if (s.k != SK::Store || s.addr->k != EK::StackAddr) { s.addr = go(s.addr); return; }
+        const Slot* const above = upper((i64)s.addr->imm);
         auto it = slots.find((i64)s.addr->imm);
-        if (it == slots.end() || !it->second.local) return;
-        const Slot& sl = it->second;
+        if (!above && (it == slots.end() || !it->second.local)) return;
+        const Slot& sl = above ? *above : it->second;
         s.k = SK::Assign;
         s.def = sl.loc;
         s.addr = nullptr;
@@ -2593,10 +2786,39 @@ void Flow::toSlots() {
             auto ins = std::make_shared<Expr>();
             ins->k = EK::Insert;
             ins->w = (u8)sl.w;
+            ins->imm = above ? 4 : 0;
             ins->a = {mkVar(sl.loc, sl.w), s.e};
             s.e = ins;
         }
     });
+}
+
+void Flow::joinHalves() {
+    std::map<int, i64> wide;
+    for (const i64 at : halves_) if (const auto it = slots.find(at); it != slots.end() && it->second.local) wide[it->second.loc] = at;
+    if (wide.empty()) return;
+    for (const int b : rpo) {
+        std::map<int, Stmt*> half;
+        for (const auto& s : B[b].st) {
+            if (s->dead) continue;
+            const bool part = s->k == SK::Assign && wide.count(s->def) && s->e->k == EK::Insert && s->e->a[0]->k == EK::Var && s->e->a[0]->var == s->def && s->e->a[1]->w == 4;
+            const auto use = [&](const ExprPtr& e) { walk(e, [&](const ExprPtr& x) { if (x->k == EK::Var) half.erase(x->var); }); };
+            use(part ? s->e->a[1] : s->e);
+            use(s->addr);
+            if (s->k == SK::Call && !traps.empty()) half.clear();
+            if (!part) { half.erase(s->def); continue; }
+            const auto it = half.find(s->def);
+            if (it == half.end() || it->second->e->imm == s->e->imm) { half[s->def] = s.get(); continue; }
+            Stmt& first = *it->second;
+            const int loc = nLocs_++;
+            const ExprPtr held = mkVar(loc, 4), own = resize(s->e->a[1], 4, false), other = resize(first.e->a[1], 4, false);
+            first.def = loc;
+            first.e = other;
+            first.w = 0;
+            s->e = mkIntrin("__PAIR64__", {s->e->imm ? own : held, s->e->imm ? held : own}, 8);
+            half.erase(it);
+        }
+    }
 }
 
 void Flow::attachArgs() {
@@ -3537,7 +3759,7 @@ void Flow::demand() {
                     visit(e->a[1], std::min<int>(e->a[1]->w, d));
                     if (d > e->a[1]->w) visit(e->a[0], d);
                 } else {
-                    if (d > 1) visit(e->a[1], 1);
+                    if (d > (int)e->imm) visit(e->a[1], std::min<int>(e->a[1]->w, d - (int)e->imm));
                     visit(e->a[0], d);
                 }
                 return;

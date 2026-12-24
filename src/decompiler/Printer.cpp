@@ -1,4 +1,5 @@
 #include "decompiler/Printer.h"
+#include "analysis/TypeNames.h"
 #include "core/Demangle.h"
 #include "core/Names.h"
 #include "disasm/Disassembler.h"
@@ -6,6 +7,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <utility>
 #include <functional>
 
 using namespace velocity_dism::ir;
@@ -369,7 +371,7 @@ CType Printer::quick(const ExprPtr& e) const {
         auto it = slotNames_.find((i64)e->a[0]->imm);
         if (it != slotNames_.end() && e->w == it->second.t.w) return it->second.t;
     }
-    if (e->k == EK::Const && e->isAddr && e->w == f_.ptr && f_.prog.stringAt(e->imm)) t.elem = 1;
+    if (e->k == EK::Const && e->isAddr && e->w == f_.ptr && (f_.prog.stringAt(e->imm) || f_.prog.shortStringAt(e->imm))) t.elem = 1;
     if (e->k == EK::Bin && (e->op == Op::Add || e->op == Op::Sub) && e->w == f_.ptr) {
         CType a = quick(e->a[0]), b = quick(e->a[1]);
         if (a.ptr() && !b.ptr()) return a;
@@ -527,6 +529,8 @@ void Printer::nameAll() {
     settleCopies(cls);
 
     std::vector<std::pair<i64, int>> onStack;
+    std::set<i64> objects;
+    for (int b : f_.rpo) for (const auto& x : f_.B[b].st) if (!x->dead && throws(*x) && x->e->a[0]->k == EK::StackAddr) objects.insert((i64)x->e->a[0]->imm);
     std::set<int> thrown;
     if (!f_.traps.empty()) for (int b : f_.rpo) for (const auto& x : f_.B[b].st) if (x->def >= 0 && isCaught(*x)) thrown.insert(f_.cls(x->def));
     for (int c : cls) {
@@ -546,7 +550,7 @@ void Printer::nameAll() {
     std::stable_sort(onStack.begin(), onStack.end(), [](auto& a, auto& b) { return a.first < b.first; });
     for (auto& [off, c] : onStack) {
         Name& n = c < 0 ? slotNames_[off] : names_[c];
-        const std::string own = n.fixed ? n.s : "";
+        const std::string own = n.fixed ? n.s : c < 0 && objects.count(off) ? "pExceptionObject" : "";
         n.order = next;
         n.s = "v" + std::to_string(next++);
         if (!own.empty() && own.find_first_of("<$ ") == std::string::npos) {
@@ -642,6 +646,7 @@ static std::string numText(u64 v, int w, bool bits, bool uns) {
     }
     const bool round = v > 0xFFFF && ((v & 0xFF) == 0 || (v & (v + 1)) == 0 || (v >> 32 && (v & 0xFFFF) == 0));
     if (round) return hex();
+    if (v >> 32 && v % 1000000) return hex();
     std::string r = std::to_string(v);
     if (w == 8 && v > 0x7FFFFFFF) r += "LL";
     return r;
@@ -667,6 +672,12 @@ static std::string realBits(u64 v, int w) {
     return realText(d, false);
 }
 
+static bool unnamed(const std::string& marked) {
+    const std::string s = unmarked(marked);
+    for (const char* k : {"byte_", "word_", "dword_", "qword_", "xmmword_"}) if (s.compare(0, std::strlen(k), k) == 0) return true;
+    return false;
+}
+
 Printer::Text Printer::address(const ExprPtr& e) {
     const auto& p = f_.prog;
     CType t;
@@ -681,7 +692,12 @@ Printer::Text Printer::address(const ExprPtr& e) {
     const auto* rtti = p.image()->vaInImage(e->imm) ? p.rttiAt((u32)p.image()->vaToRVA(e->imm)) : nullptr;
     if ((rtti && rtti->start && !table) || own.compare(0, 14, "`typeinfo for'") == 0 || own.compare(0, 5, "OBJC_") == 0 || own == "__stack_chk_guard") { t.elem = f_.ptr; return {"&" + ref(e->imm), 15, t}; }
     if (!table) if (auto x = typedAddress(e, {})) return *x;
-    if (table) { t.elem = f_.ptr; return {"&" + ref(e->imm), 15, t}; }
+    if (table) {
+        t.elem = f_.ptr;
+        std::string n = ref(e->imm);
+        if (const size_t at = n.find("{for `"), end = n.rfind("'}"); at != std::string::npos && end != std::string::npos && end > at) n.erase(at, end + 2 - at);
+        return {"&" + n, 15, t};
+    }
     if (const auto* made = p.madeStringAt(e->imm); made && p.image()->rvaToVA(made->first) != e->imm) {
         const VA start = p.image()->rvaToVA(made->first);
         const u64 by = e->imm - start, step = made->second.wide ? 2 : 1;
@@ -694,6 +710,10 @@ Printer::Text Printer::address(const ExprPtr& e) {
         t.elem = s->wide ? 2 : 1;
         return {markName(p.image()->vaToRVA(e->imm), (s->wide ? "L\"" : "\"") + analysis::escapeC(s->text) + "\""), 16, t};
     }
+    if (const auto s = e->imm == raw_ ? std::nullopt : p.shortStringAt(e->imm)) {
+        t.elem = 1;
+        return {markName(p.image()->vaToRVA(e->imm), "\"" + analysis::escapeC(s->text) + "\""), 16, t};
+    }
     const int w = p.dataWidth(e->imm);
     if (w && w <= 16) { t.elem = w; return {"&" + ref(e->imm), 15, t}; }
     t.elem = f_.x64 && e->imm % 8 == 0 ? 8 : 1;
@@ -701,7 +721,10 @@ Printer::Text Printer::address(const ExprPtr& e) {
     if (n.compare(0, 3, "unk") == 0) { t.elem = 1; return {"&" + n, 15, t}; }
     if (n.compare(0, 5, "dword") == 0) t.elem = 4;
     if (n.compare(0, 4, "off_") == 0) { t.elem = f_.ptr; return {"&" + n, 15, t}; }
-    return {n, 16, t};
+    if (!unnamed(n)) return {n, 16, t};
+    if (const auto it = tables_.find(e->imm); it != tables_.end()) { t.elem = it->second; return {ref(e->imm, it->second), 16, t}; }
+    single_.insert(e->imm);
+    return {"&" + n, 15, t};
 }
 
 Printer::Text Printer::constant(const ExprPtr& e, Hint h, bool bits) {
@@ -884,7 +907,7 @@ Printer::Text Printer::load(const ExprPtr& addr, int w, bool fp, Hint h) {
         }
         ExprPtr ix = sum(rest, f_.ptr);
         if (elem == w && elemFp == fp) if (ExprPtr n = scaleDown(ix, w)) {
-            if (b->k == EK::Const) tables_.insert(b->imm);
+            if (b->k == EK::Const) tables_.try_emplace(b->imm, w);
             return {base + "[" + expr(n).s + "]", 16, et};
         }
         if (elem && ix->k == EK::Const) {
@@ -970,6 +993,7 @@ Printer::Text Printer::pointerAdd(const ExprPtr& e, bool& done) {
         Text by = expr(n);
         if (by.t.ptr()) by = cast(by, intName(f_.ptr, false), CType{f_.ptr});
         if (p.prec == 16) return {"&" + p.s + "[" + by.s + "]", 15, rt};
+        if (b->k == EK::Const && p.prec == 15 && p.s[0] == '&' && unnamed(p.s.substr(1))) { tables_.try_emplace(b->imm, std::max(1, p.t.elem)); return {p.s + "[" + by.s + "]", 15, rt}; }
         return {paren(p, 12) + " + " + paren(by, 13), 12, rt};
     }
     return {};
@@ -1042,7 +1066,7 @@ Printer::Text Printer::compare(const ExprPtr& e, bool asCond) {
     }
     Hint h = a->fp ? kAny : uns ? kUnsigned : eq ? kAny : kSigned;
     Text x = expr(a, h), y;
-    if (b->k == EK::Const && !b->isAddr && !b->fp) y = constant(b, uns ? kUnsigned : kAny);
+    if (b->k == EK::Const && !b->isAddr && !b->fp) y = constant(b, uns ? kUnsigned : kAny, uns);
     else y = expr(b, h);
     if (!a->fp && !b->fp) {
         if (x.t.ptr() != y.t.ptr() && !(y.lit && y.s == "0") && !(x.lit && x.s == "0")) {
@@ -1079,6 +1103,7 @@ Printer::Text Printer::binary(const ExprPtr& e, Hint h, int trunc) {
     if (isCompare(e->op)) return compare(e, false);
     if (e->op == Op::Rol || e->op == Op::Ror)
         return {std::string(e->op == Op::Rol ? "__ROL" : "__ROR") + std::to_string(w) + "__(" + expr(a).s + ", " + expr(b).s + ")", 16, CType{w, false, true}};
+    if (e->op == Op::Shr && w == 8 && trunc == 4 && b->k == EK::Const && b->imm == 32 && (a->k == EK::Load || a->k == EK::Var)) return expr(mkCast(e, 4, false), h);
     if (!e->fp && e->op == Op::Add) {
         bool done;
         Text r = pointerAdd(e, done);
@@ -1097,6 +1122,10 @@ Printer::Text Printer::binary(const ExprPtr& e, Hint h, int trunc) {
     if (e->op == Op::Add && !e->fp && b->k == EK::Const && !b->isAddr && signedOf(b->imm, b->w) < 0 && signedOf(b->imm, b->w) != signedOf(1ull << (b->w * 8 - 1), b->w)) {
         op = "-";
         y = constant(mkConst((u64)-signedOf(b->imm, b->w), b->w), kAny);
+    } else if (e->op == Op::Add && !e->fp && w >= 4 && b->k == EK::Bin && b->op == Op::Mul && b->w == w && b->a[1]->k == EK::Const && !b->a[1]->isAddr &&
+               signedOf(b->a[1]->imm, w) < 0 && signedOf(b->a[1]->imm, w) != signedOf(1ull << (w * 8 - 1), w) && b->a[0]->k != EK::Const) {
+        op = "-";
+        y = expr(mkBin(Op::Mul, b->a[0], mkConst((u64)-signedOf(b->a[1]->imm, w) & maskOf(w), w), w), kAny, tr);
     } else {
         y = b->k == EK::Const && !e->fp ? constant(b, want == kAny ? kAny : want, bits) : expr(b, shift ? kAny : want, shift ? 1 : tr);
     }
@@ -1227,6 +1256,7 @@ Printer::Text Printer::call(const ExprPtr& e, bool wantsResult) {
         fill = symbol && std::strstr(symbol, "memset");
         kinds = e->target && f_.prog.hasName(e->target) ? pointerKinds(f_.prog.nameForVA(e->target)) : symbol ? pointerKinds(bang ? bang + 1 : symbol) : nullptr;
     }
+    const u64 before = std::exchange(raw_, rawFrom(e->a, kinds));
     if (!proto) for (auto& a : e->a) {
         Text x = expr(a);
         if (kinds && *kinds) {
@@ -1242,6 +1272,7 @@ Printer::Text Printer::call(const ExprPtr& e, bool wantsResult) {
         args += x.s;
         types += x.t.ptr() ? typeName(x.t) : x.t.fp ? typeName(x.t) : memName(x.lit ? f_.ptr : std::max(4, x.t.w), kAny, false);
     }
+    raw_ = before;
     CType t{e->w, e->fp};
     if (proto) {
         const CType r = ctype(proto->retRef ? types_.pointerTo({proto->ret}) : Ty{proto->ret});
@@ -1308,21 +1339,42 @@ Printer::Text Printer::expr(const ExprPtr& e, Hint h, int trunc) {
             CType t{e->w, e->fp};
             if (e->isAddr) return {e->name, 16, t};
             std::string s;
+            if (e->a.size() == 2 && (e->name == "_bittest" || e->name == "_bittest64")) {
+                const ExprPtr &x = e->a[0], &n = e->a[1];
+                const u64 most = x->w * 8 - 1;
+                const std::function<bool(const ExprPtr&, int)> fits = [&](const ExprPtr& q, int depth) {
+                    if (q->k == EK::Const) return q->imm <= most;
+                    if (q->k == EK::Cast && !q->fp && !q->a[0]->fp && (q->w <= q->a[0]->w || !q->sgn)) return fits(q->a[0], depth);
+                    if (q->k == EK::Bin && q->op == Op::And) return fits(q->a[1], depth);
+                    if (q->k != EK::Var || depth > 2) return false;
+                    const SsaVar& v = f_.V[q->var];
+                    return v.k == DK::Stmt && v.st && v.st->k == SK::Assign && fits(v.st->e, depth + 1);
+                };
+                const std::string to = x->w == 8 ? "(const __int64 *)" : "(const int *)", by = expr(fits(n, 0) ? n : mkBin(Op::And, n, mkConst(most, n->w), n->w), kAny, 4).s;
+                if (x->k == EK::Var && names_[f_.cls(x->var)].t.w >= x->w && !names_[f_.cls(x->var)].t.vec) {
+                    const Name& own = names_[f_.cls(x->var)];
+                    return {e->name + "(" + (own.t.w == x->w && !own.t.ptr() && !own.t.fp && !own.t.uns ? "" : to) + "&" + own.s + ", " + by + ")", 16, CType{1, false, true}};
+                }
+                if (x->k == EK::Load) return {e->name + "(" + to + paren(expr(x->a[0]), 15) + ", " + by + ")", 16, CType{1, false, true}};
+                return {"((" + paren(expr(x), 11) + " >> (" + by + ")) & 1)", 16, CType{x->w}};
+            }
             const bool pair = e->name == "__PAIR64__";
             t.uns = pair && h != kSigned;
             const bool mm = e->name.compare(0, 4, "_mm_") == 0;
             const bool locked = e->name.compare(0, 12, "_Interlocked") == 0;
             const char* kinds = pointerKinds(e->name);
+            const u64 before = std::exchange(raw_, rawFrom(e->a, kinds));
             const bool lanes = e->name.compare(0, 3, "_mm") == 0 || (e->name.size() > 2 && e->name.compare(0, 2, "__") == 0 && std::islower((unsigned char)e->name[2]));
             for (ExprPtr a : e->a) {
                 if (lanes && a->k == EK::Var && !a->fp && !a->soft && names_[f_.cls(a->var)].t.w == a->w && names_[f_.cls(a->var)].t.fp) { a = std::make_shared<Expr>(*a); a->soft = true; }
                 if (a->k == EK::Const && (e->name.compare(0, 8, "__readfs") == 0 || e->name.compare(0, 8, "__readgs") == 0)) { s += fmt("0x%llXu", a->imm); continue; }
-                Text x = mm && (a->w == 16 || (a->w == 8 && a->k != EK::Const && (e->name.compare(0, 9, "_mm_unpac") == 0 || e->name == "_mm_movedup_pd" || e->name == "_mm_move_sd"))) ? vectorArg(a, e->name) : expr(a);
+                Text x = pair ? expr(a, kAny, 4) : mm && (a->w == 16 || (a->w == 8 && a->k != EK::Const && (e->name.compare(0, 9, "_mm_unpac") == 0 || e->name == "_mm_movedup_pd" || e->name == "_mm_move_sd"))) ? vectorArg(a, e->name) : expr(a);
                 if (locked && s.empty() && x.t.elem != e->w)
                     x = cast(x, "volatile signed __int" + std::to_string(8 * e->w) + " *", CType{f_.ptr, false, false, 0, e->w});
                 if (kinds && *kinds) { if (a->k != EK::Intrin) x = pointed(x, *kinds); ++kinds; }
                 s += (s.empty() ? "" : ", ") + x.s;
             }
+            raw_ = before;
             if (e->w == 16 && mm) t.vec = vectorKind(e->name, true);
             if (pair && e->a.size() == 2) {
                 const std::string hi = expr(e->a[0]).s, lo = expr(e->a[1]).s;
@@ -1429,12 +1481,21 @@ Printer::Text Printer::into(const ExprPtr& e, const CType& to) {
     }
     if (to.w == 16 && to.vec && f_.x64 && !e->fp && e->w == 8 && e->k != EK::Const)
         return vectorArg(mkIntrin("_mm_cvtsi64_si128", {e}, 16), to.vec == 's' ? "_mm_add_ps" : to.vec == 'd' ? "_mm_add_pd" : "_mm_add_epi32");
+    if (const ExprPtr in = to.w != 16 || !to.vec || e->fp ? nullptr : e->k == EK::Load ? e : e->k == EK::Cast && !e->sgn && e->a[0]->k == EK::Load ? e->a[0] : nullptr; in && (in->w == 4 || in->w == 8)) {
+        const std::string as = to.vec == 's' ? "_mm_castsi128_ps(" : to.vec == 'd' ? "_mm_castsi128_pd(" : "", end = as.empty() ? "" : ")";
+        const Text at = expr(in, kAny);
+        if (at.t.fp) return vectorArg(mkIntrin(in->w == 8 ? "_mm_set_sd" : "_mm_set_ss", {resize(in, in->w, true)}, 16), to.vec == 's' ? "_mm_add_ps" : to.vec == 'd' ? "_mm_add_pd" : "_mm_add_epi32");
+        if (in->w == 4) return {as + "_mm_cvtsi32_si128(" + at.s + ")" + end, 16, to};
+        if (f_.x64) return {as + "_mm_cvtsi64_si128(" + at.s + ")" + end, 16, to};
+        return {as + "_mm_loadl_epi64((const __m128i *)" + paren(expr(in->a[0]), 15) + ")" + end, 16, to};
+    }
     const bool wider = !to.ptr() && !to.fp && !e->fp && e->w < to.w && !isBool(e);
     Text x = expr(e, wider ? kWiden : to.uns ? kUnsigned : kAny, wider ? e->w : to.w && to.w <= e->w && !to.ptr() ? to.w : 0);
     if (to.ptr()) {
         if (!x.t.ptr() || !same(x.t, to)) x = cast(x, typeName(to), to);
         return x;
     }
+    if (to.fp && !e->fp && to.w == e->w && (to.w == 4 || to.w == 8) && !x.lit && !x.t.fp && !x.t.vec && e->k != EK::Call) return {(to.w == 8 ? "COERCE_DOUBLE(" : "COERCE_FLOAT(") + x.s + ")", 16, to};
     if (x.t.ptr() && !to.fp && to.w) return cast(x, intName(to.w, to.uns), to);
     if (wider && !x.lit && e->k != EK::Call && (!x.t.uns || e->k == EK::Bin || e->k == EK::Un) && (e->k == EK::Bin || e->k == EK::Un || x.t.w < to.w)) x = cast(x, intName(e->w, true), CType{e->w, false, true});
     return x;
@@ -1461,8 +1522,8 @@ std::string Printer::assign(const Stmt& s) {
     }
     if (e->k == EK::Insert && e->a[0]->k == EK::Var) {
         const int w = e->a[1]->w;
-        const std::string part = e->imm ? "BYTE1(" : w == 1 ? "LOBYTE(" : w == 2 ? "LOWORD(" : "LODWORD(";
-        const std::string set = part + n.s + ") = " + into(e->a[1], CType{w}).s;
+        const std::string part = e->imm == 4 ? "HIDWORD(" : e->imm ? "BYTE1(" : w == 1 ? "LOBYTE(" : w == 2 ? "LOWORD(" : "LODWORD(";
+        const std::string set = part + n.s + ") = " + into(e->a[1]->fp ? resize(e->a[1], w, false) : e->a[1], CType{w}).s;
         const SsaVar& base = f_.V[e->a[0]->var];
         if (self(e->a[0]) || base.k == DK::Undef || (base.k == DK::Entry && f_.argIndex(e->a[0]->var) < 0)) return set;
         return n.s + " = " + into(e->a[0], n.t).s + ";\n" + set;
@@ -1486,10 +1547,40 @@ std::string Printer::assign(const Stmt& s) {
     return n.s + " = " + into(e, n.t).s;
 }
 
+u64 Printer::rawFrom(const std::vector<ExprPtr>& args, const char* kinds) const {
+    if (!kinds || args.size() < 3 || std::tolower((unsigned char)kinds[0]) != 'v' || std::tolower((unsigned char)kinds[1]) != 'v' || args[2]->k != EK::Const) return 0;
+    for (int i = 0; i < 2; ++i)
+        if (args[i]->k == EK::Const && args[i]->isAddr) if (const auto s = f_.prog.shortStringAt(args[i]->imm); s && args[2]->imm > s->text.size() + 1) return args[i]->imm;
+    return 0;
+}
+
+bool Printer::throws(const Stmt& s) const {
+    if (s.k != SK::Call || s.def >= 0 || s.e->k != EK::Call || s.e->a.size() < 2) return false;
+    const Image& img = *f_.prog.image();
+    const analysis::Function* f = s.e->target ? f_.prog.function(s.e->target) : nullptr;
+    const VA slot = f && f->thunk && f->slot ? f->slot : s.e->tgt && s.e->tgt->k == EK::Load && s.e->tgt->a[0]->k == EK::Const ? s.e->tgt->a[0]->imm : 0;
+    const char* symbol = slot ? img.symbolForVA(slot) : nullptr;
+    if (const char* bang = symbol ? std::strrchr(symbol, '!') : nullptr) symbol = bang + 1;
+    if (symbol && !std::strcmp(symbol, "_CxxThrowException")) return true;
+    return s.e->target && f_.prog.nameForVA(s.e->target).compare(0, 18, "_CxxThrowException") == 0;
+}
+
+std::string Printer::thrown(const Stmt& s) {
+    const ExprPtr &object = s.e->a[0], &info = s.e->a[1];
+    const auto zero = [](const ExprPtr& e) { return e->k == EK::Const && !e->isAddr && !e->imm; };
+    if (zero(info)) return zero(object) ? "throw;" : "";
+    const char* symbol = info->k == EK::Const ? f_.prog.image()->symbolForVA(info->imm) : nullptr;
+    const std::string type = symbol ? analysis::thrownType(symbol) : "";
+    if (type.empty()) return "";
+    Text x = expr(object);
+    return "throw (" + type + (type.back() == '*' ? "*)" : " *)") + paren(x, 15) + ";";
+}
+
 std::string Printer::statement(const Stmt& s) {
     switch (s.k) {
         case SK::Assign: return assign(s) + ";";
         case SK::Call:
+            if (throws(s)) if (const std::string t = thrown(s); !t.empty()) return t;
             if (s.def >= 0) return assign(s) + ";";
             return (s.e->k == EK::Call ? call(s.e, false) : expr(s.e)).s + ";";
         case SK::Store: {
@@ -1758,6 +1849,7 @@ std::vector<Arg> Printer::args() const {
         for (int c : order_)
             if (const auto it = names_.find(c); it != names_.end() && it->second.arg >= 0 && it->second.used && vectors == (f_.V[c].loc >= kXmm0 && f_.V[c].loc < kSt0)) known[it->second.arg] = it->second.t;
     for (auto& [o, n] : slotNames_) if (n.arg >= 0 && n.used) known.try_emplace(n.arg, n.t);
+    if (f_.fn.funclet && !f_.proto && known.empty()) return {};
     const auto& places = f_.places();
     const int regs = f_.regArgs();
     std::vector<Arg> out;
@@ -1801,6 +1893,7 @@ std::string Printer::signature(const std::string& name) {
     if (f_.proto) conv = f_.proto->conv;
     if (passed) conv = "__usercall";
     const std::string at = passed ? returnWhere() : "";
+    if (f_.fn.noreturn) conv += " __noreturn";
     return declare(ret_, conv + " " + name + (at.empty() ? "" : "@<" + at + ">") + "(" + s + ")");
 }
 
@@ -1839,9 +1932,9 @@ std::string Printer::run() {
     }
 
     const std::string name = this->name(f_.fn.entry);
-    out_ = (f_.fn.noreturn ? "// noreturn\n" : "") + (isBool_ ? "bool " + signature(name).substr(signature(name).find("__")) : signature(name)) + "\n{\n";
+    out_ = (isBool_ ? "bool " + signature(name).substr(signature(name).find("__")) : signature(name)) + "\n{\n";
 
-    head_ = f_.fn.noreturn ? 1 : 0;
+    head_ = 0;
     struct Decl { int order; std::string text, key; };
     std::vector<Decl> decls;
     auto add = [&](const Name& n) {

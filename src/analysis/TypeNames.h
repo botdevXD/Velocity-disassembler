@@ -14,6 +14,7 @@ struct TypeName {
     std::string note;
 };
 
+std::string           thrownType(const std::string& symbol);
 const char*           kindText(TypeName::Kind kind, bool mac);
 std::string           wholeName(const TypeName& t, bool mac);
 std::vector<TypeName> typeNames(const Program& prog, ThreadPool& pool);

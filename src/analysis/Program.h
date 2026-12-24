@@ -99,6 +99,7 @@ public:
     const std::pair<const RVA, MadeString>* madeStringAt(VA va) const;
 
     std::optional<StringLit> stringAt(VA va, size_t minLen = 4) const;
+    std::optional<StringLit> shortStringAt(VA va) const;
     std::string quotedAt(VA va) const;
 
     std::string refName(VA va, int loadWidth = 0, bool full = false) const;

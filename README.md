@@ -154,7 +154,7 @@ cmake --build build --parallel $(nproc)
 - **File dialogs:** they come from your desktop through `xdg-desktop-portal`, or from `zenity`. Without either one, drop files on the window or pass the path on the command line
 - **Ready-made version:** the `linux` file of a [release](https://github.com/botdevXD/Velocity-disassembler/releases) runs on the same systems and only needs SDL3 and the fonts. SDL3 is called `sdl3` on Arch and `libsdl3-0` on Ubuntu and Debian
 - **Fonts:** it uses JetBrains Mono and Noto Sans, or DejaVu and Liberation if they are missing
-- **Attaching:** most systems only let a debugger attach to programs it started itself. `sudo sysctl kernel.yama.ptrace_scope=0` allows the rest until the next restart. Starting a program with **F9** always works
+- **Attaching:** most systems only let a debugger attach to programs it started itself. `sudo sysctl kernel.yama.ptrace_scope=0` allows the rest until the next restart. Starting a program with **F9** always works. Linux allows one debugger per program, so a program that another one already traces can't be attached to. Some programs do that to themselves on purpose. The message says which program it is
 - **Differences:** each system debugs its own programs, and plugins are `.so` files. Everything else is the same, and a database made on one system opens on the other
 
 ### Releases
@@ -327,6 +327,12 @@ This one makes large functions with hundreds of fake jumps and compares their ps
 
 ```powershell
 python tests/fakes/run.py build/bin/Release/velocity_dism_cli.exe
+```
+
+This one makes libraries look like they were dumped from memory, where all of the data counts as code, and checks that the pseudocode stays the same. It takes any number of them:
+
+```powershell
+python tests/dumps/run.py build/bin/Release/velocity_dism_cli.exe build/dumps build/roundtrip/subject.dll
 ```
 
 This one builds classes with all kinds of inheritance and compares the names from RTTI with the ones in the PDB:

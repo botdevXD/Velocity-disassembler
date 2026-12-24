@@ -108,6 +108,7 @@ for n in names:
     body = '\n'.join(flat(convert(early(rows))))
     body = body.replace('NtCurrentTeb()->NtTib.ExceptionList', '0')
     body = re.sub(r'\b(\w*_?CxxThrowException|sub_[0-9A-F]+)\(0(LL)?, 0(LL)?\);', 'again(kept_);', body)
+    body = re.sub(r'\bthrow;', 'again(kept_);', body)
     body = re.sub(r'\b\w+!', '', body)
     text = head
     for k, va in set(re.findall(r'\b(byte|word|dword|qword|unk|off)_([0-9A-F]+)\b', body)): text += f'#define {k}_{va} (*({dict(byte="_BYTE", unk="_BYTE", word="_WORD", dword="_DWORD", qword="__int64", off="__int64")[k]}*)(g_delta + 0x{va}))\n'

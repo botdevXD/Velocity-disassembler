@@ -195,6 +195,59 @@ static bool fcmovOf(ZydisMnemonic m, CC& cc) {
     }
 }
 
+bool Lifter::probes(size_t i) const {
+    if (i + 1 >= insns_.size() || !insns_[i].raw->isCall() || !insns_[i].raw->hasTarget) return false;
+    const Insn& next = insns_[i + 1];
+    return next.d.mnemonic == ZYDIS_MNEMONIC_SUB && next.o[0].type == ZYDIS_OPERAND_TYPE_REGISTER && next.o[1].type == ZYDIS_OPERAND_TYPE_REGISTER &&
+           insns_[i].raw->fallthrough() == next.raw->address && next.o[0].reg.value == (ptr_ == 8 ? ZYDIS_REGISTER_RSP : ZYDIS_REGISTER_ESP) && next.o[1].reg.value == (ptr_ == 8 ? ZYDIS_REGISTER_RAX : ZYDIS_REGISTER_EAX);
+}
+
+void Lifter::grow(size_t i, size_t after) {
+    const auto isRax = [&](const ZydisDecodedOperand& op) { return op.type == ZYDIS_OPERAND_TYPE_REGISTER && ZydisRegisterGetLargestEnclosing(mode_, op.reg.value) == (ptr_ == 8 ? ZYDIS_REGISTER_RAX : ZYDIS_REGISTER_EAX); };
+    const auto touches = [&](const Insn& in, ZydisOperandActions how) {
+        for (int k = 0; k < in.d.operand_count; ++k) {
+            if (isRax(in.o[k]) && in.o[k].actions & how) return true;
+            if (how & ZYDIS_OPERAND_ACTION_MASK_READ && in.o[k].type == ZYDIS_OPERAND_TYPE_MEMORY)
+                for (const ZydisRegister r : {in.o[k].mem.base, in.o[k].mem.index}) if (r != ZYDIS_REGISTER_NONE && ZydisRegisterGetLargestEnclosing(mode_, r) == (ptr_ == 8 ? ZYDIS_REGISTER_RAX : ZYDIS_REGISTER_EAX)) return true;
+        }
+        return false;
+    };
+    std::optional<i64> size;
+    for (size_t k = i; k-- > 0;) {
+        const Insn& in = insns_[k];
+        if (in.raw->isCall()) break;
+        if (!touches(in, ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
+        if (in.d.mnemonic == ZYDIS_MNEMONIC_MOV && in.o[1].type == ZYDIS_OPERAND_TYPE_IMMEDIATE) size = static_cast<i64>(in.o[1].imm.value.u & ir::maskOf(in.o[0].size / 8));
+        break;
+    }
+    if (size) assign(kRsp, mkBin(Op::Add, mkVar(kRsp, ptr_), mkConst((u64)-*size & ir::maskOf(ptr_), ptr_), ptr_));
+    else {
+        const ZydisRegister top = ptr_ == 8 ? ZYDIS_REGISTER_RSP : ZYDIS_REGISTER_ESP;
+        std::optional<i64> above;
+        tops_.clear();
+        for (size_t k = after; k < insns_.size() && !insns_[k].raw->isCall() && insns_[k].d.mnemonic != ZYDIS_MNEMONIC_PUSH; ++k) {
+            const Insn& in = insns_[k];
+            const bool lea = in.d.mnemonic == ZYDIS_MNEMONIC_LEA && in.o[1].mem.base == top && in.o[1].mem.index == ZYDIS_REGISTER_NONE;
+            const bool mov = in.d.mnemonic == ZYDIS_MNEMONIC_MOV && in.o[1].type == ZYDIS_OPERAND_TYPE_REGISTER && in.o[1].reg.value == top;
+            if (!lea && !mov) continue;
+            const i64 at = lea ? in.o[1].mem.disp.value : 0;
+            if (above && *above != at) continue;
+            above = at;
+            tops_.push_back(k);
+        }
+        room_ = newTemp_();
+        Stmt& s = push(SK::Call);
+        s.e = mkIntrin("alloca", {mkVar(kRax, ptr_)}, ptr_);
+        s.def = room_;
+    }
+    bool read = false;
+    for (size_t k = after; k < insns_.size() && !read; ++k) {
+        read = insns_[k].raw->isCall() ? false : touches(insns_[k], ZYDIS_OPERAND_ACTION_MASK_READ) && insns_[k].d.mnemonic != ZYDIS_MNEMONIC_RET;
+        if (insns_[k].raw->isCall() || touches(insns_[k], ZYDIS_OPERAND_ACTION_MASK_WRITE)) break;
+    }
+    if (!read) assign(kRax, mkVar(newTemp_(), ptr_));
+}
+
 bool Lifter::needsOldFlags(size_t i) const {
     for (size_t k = i + 1; k < insns_.size(); ++k) {
         CC cc;
@@ -220,6 +273,7 @@ bool Lifter::flagsUsed(size_t i) const {
 std::vector<StmtPtr> Lifter::lift(const analysis::BasicBlock& b) {
     out_.clear();
     insns_.clear();
+    tops_.clear();
     insns_.reserve(b.insnCount);
     for (size_t i = 0; i < b.insnCount; ++i) {
         Insn in;
@@ -275,6 +329,11 @@ void Lifter::one(size_t i) {
         if (in.raw->alwaysJumps()) push(SK::Jump).target = in.raw->target;
         return;
     }
+
+    if (std::find(tops_.begin(), tops_.end(), i) != tops_.end()) { write(in, o[0], mkVar(room_, ptr_)); return; }
+    if (probes(i)) return;
+    if (i && probes(i - 1)) { grow(i - 1, i + 1); return; }
+    if (ptr_ == 4 && in.raw->isCall() && in.raw->hasTarget && analysis::stackProbe(*prog_.image(), in.raw->target)) { grow(i, i + 1); return; }
 
     if (in.d.attributes & ZYDIS_ATTRIB_HAS_LOCK) if (lockedOp(in)) return;
 
@@ -504,7 +563,7 @@ void Lifter::one(size_t i) {
             return;
         case ZYDIS_MNEMONIC_BT: case ZYDIS_MNEMONIC_BTS: case ZYDIS_MNEMONIC_BTR: case ZYDIS_MNEMONIC_BTC: {
             if (o[0].type == ZYDIS_OPERAND_TYPE_MEMORY && o[1].type != ZYDIS_OPERAND_TYPE_IMMEDIATE) break;
-            E n = mkCast(read(in, o[1]), w, false), v = read(in, o[0]);
+            E n = simplify(mkCast(read(in, o[1]), w, false)), v = read(in, o[0]);
             const u64 mask = w * 8 - 1;
             E one = n->k == EK::Const ? mkConst(1ull << (n->imm & mask), w)
                                       : mkBin(Op::Shl, mkConst(1, w), mkCast(mkBin(Op::And, clone(n), mkConst(mask, w), w), 1, false), w);

@@ -13,6 +13,7 @@ struct FrameEffect {
     i32  saved  = 0;
 };
 
+bool stackProbe(const Image& img, VA target);
 std::optional<FrameEffect> frameEffect(const Image& img, const disasm::Instruction* first, const disasm::Instruction* call);
 
 }

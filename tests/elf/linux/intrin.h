@@ -26,6 +26,8 @@
 #define _rotl8(x, n) ((_BYTE)((_BYTE)(x) << ((n) & 7) | (_BYTE)(x) >> (-(n) & 7)))
 static __inline unsigned char _BitScanForward(unsigned* at, unsigned x) { if (x) *at = (unsigned)__builtin_ctz(x); return x != 0; }
 static __inline unsigned char _BitScanReverse(unsigned* at, unsigned x) { if (x) *at = 31u - (unsigned)__builtin_clz(x); return x != 0; }
+static __inline unsigned char _bittest(const void* p, int n) { return ((const unsigned*)p)[n >> 5] >> (n & 31) & 1; }
+static __inline unsigned char _bittest64(const void* p, long long n) { return ((const unsigned long long*)p)[n >> 6] >> (n & 63) & 1; }
 #define _InterlockedExchangeAdd(p, x) __sync_fetch_and_add((p), (x))
 #define __readfsqword(x) 0ull
 #define __readgsdword(x) 0u

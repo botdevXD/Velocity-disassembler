@@ -126,6 +126,10 @@ private:
     std::string paren(const Text& t, int prec) const { return t.prec < prec ? "(" + t.s + ")" : t.s; }
     std::string assign(const ir::Stmt& s);
     std::string statement(const ir::Stmt& s);
+    bool        throws(const ir::Stmt& s) const;
+    u64         rawFrom(const std::vector<ir::ExprPtr>& args, const char* kinds) const;
+    std::string thrown(const ir::Stmt& s);
+    u64         raw_ = 0;
     std::string signature(const std::string& name);
     void        print(const Seq& s, int depth);
     void here(const ir::Stmt* s);
@@ -145,7 +149,8 @@ private:
     std::string locName(int loc, int w) const;
     std::string argName(int i) const;
     std::string ownArgName(int i) const;
-    std::set<u64> tables_, single_;
+    std::map<u64, int> tables_;
+    std::set<u64> single_;
     std::string stackNote(i64 off) const;
 
     const Flow&                       f_;

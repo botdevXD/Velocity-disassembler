@@ -160,6 +160,7 @@ private:
     void dropThrows();
     void liftSets();
     void shape();
+    std::set<i64> halves_;
     std::vector<std::vector<int>> ghosts_;
     struct Carry { int pushes = 0; std::set<i64> stored; std::map<i64, i64> given; bool done = false; };
     std::vector<Carry> carry_;
@@ -176,6 +177,9 @@ private:
     bool saved(int loc) const;
     void placeObjects();
     void toSlots();
+    void joinHalves();
+    void findCompares(const std::unordered_map<VA, int>& at);
+    void findSwitches();
     void attachArgs();
     void splitReturns();
     bool prepareCall(ir::Stmt& s) const;

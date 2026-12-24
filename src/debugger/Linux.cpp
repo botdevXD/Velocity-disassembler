@@ -137,7 +137,10 @@ bool harmless(int sig) { return sig == SIGCHLD || sig == SIGURG || sig == SIGWIN
 std::string refusal(u32 id, int error) {
     const std::string status = slurp(proc(id) + "/status");
     if (error == ESRCH || status.empty()) return "This program isn't running anymore";
-    if (const std::string by = field(status, "TracerPid"); !by.empty() && by != "0") return "Another debugger is attached to it already";
+    if (const std::string by = field(status, "TracerPid"); !by.empty() && by != "0") {
+        const std::string whole = field(slurp("/proc/" + by + "/status"), "Tgid"), pid = whole.empty() ? by : whole, who = line(slurp("/proc/" + pid + "/comm"));
+        return (who.empty() ? "Another program" : who) + " (" + pid + ") is already attached to it, and Linux only allows one debugger per program";
+    }
     if (error != EPERM) return std::strerror(error);
     if (geteuid() && std::strtoul(field(status, "Uid").c_str(), nullptr, 10) != geteuid()) return "It belongs to another user. Start Velocity Dism with sudo for that";
     const int scope = std::atoi(slurp("/proc/sys/kernel/yama/ptrace_scope").c_str());

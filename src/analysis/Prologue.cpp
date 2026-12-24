@@ -1,6 +1,8 @@
 #include "analysis/Prologue.h"
 #include "disasm/Disassembler.h"
+#include <algorithm>
 #include <cstring>
+#include <iterator>
 #include <map>
 
 namespace velocity_dism::analysis {
@@ -17,6 +19,20 @@ struct Value {
 
 int regOf(ZydisRegister r) { return r >= ZYDIS_REGISTER_EAX && r <= ZYDIS_REGISTER_EDI ? r - ZYDIS_REGISTER_EAX : -1; }
 
+}
+
+bool stackProbe(const Image& img, VA target) {
+    if (img.is64()) return false;
+    const auto code = [&](VA va) { return img.isExecutableVA(va) && img.isExecutableVA(va + 24) ? img.ptrFromRVA(img.vaToRVA(va)) : nullptr; };
+    const u8* p = code(target);
+    if (p && p[0] == 0xE9) p = code(static_cast<u32>(target + 5 + *reinterpret_cast<const i32*>(p + 1)));
+    if (!p) return false;
+    static constexpr u8 kNew[] = {0x51, 0x8D, 0x4C, 0x24, 0x04, 0x2B, 0xC8, 0x1B, 0xC0, 0xF7, 0xD0, 0x23, 0xC8};
+    static constexpr u8 kAligned[] = {0x51, 0x8D, 0x4C, 0x24, 0x08, 0x2B, 0xC8, 0x83, 0xE1};
+    static constexpr u8 kOld[] = {0x51, 0x3D, 0x00, 0x10, 0x00, 0x00, 0x8D, 0x4C, 0x24, 0x08, 0x72};
+    static constexpr u8 kOlder[] = {0x3D, 0x00, 0x10, 0x00, 0x00, 0x73, 0x0E, 0xF7, 0xD8, 0x03, 0xC4};
+    const auto is = [&](const auto& bytes) { return std::equal(std::begin(bytes), std::end(bytes), p); };
+    return is(kNew) || is(kAligned) || is(kOld) || is(kOlder);
 }
 
 std::optional<FrameEffect> frameEffect(const Image& img, const disasm::Instruction* first, const disasm::Instruction* call) {

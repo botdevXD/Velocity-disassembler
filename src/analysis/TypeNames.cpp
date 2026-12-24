@@ -80,6 +80,12 @@ static std::string described(const std::string& code) {
     return d.name.substr(0, d.name.size() - kTail.size());
 }
 
+std::string thrownType(const std::string& symbol) {
+    TypeName t;
+    const std::string code = classCode(symbol, t);
+    return t.kind == TypeName::Thrown && !code.empty() ? described(code) : "";
+}
+
 static void decode(const std::string& symbol, TypeName& t) {
     Demangled d;
     const std::string n = demangle(symbol, d) ? t.kind == TypeName::Locator ? d.full : d.name : symbol;

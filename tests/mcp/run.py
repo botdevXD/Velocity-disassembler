@@ -118,7 +118,7 @@ def answers(c, app, dirname):
         if len(paged) > 200: paged += fns['data'][len(paged):]; break
     need(paged == fns['data'], 'pages of functions')
     half = fns['data'][len(fns['data']) // 2:]
-    one = next((f for f in half if num(f['size']) > 32), half[0])
+    one = next((f for f in half if num(f['size']) > 32 and not f['addr'][2:].isdigit()), half[0])
     for q in (one['addr'], one['name'], hex(num(one['addr']) - base), str(num(one['addr'])), one['addr'][2:] if base else one['addr']):
         need(c.tool('lookup_funcs', queries=[q])[0]['fn'] == one, f'lookup {q}')
     need([x['fn'] is None for x in c.tool('lookup_funcs', queries=one['name'].split(',')[0] + ', nothing_at_all')][-1:] == [True], 'lookup of nothing')

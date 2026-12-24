@@ -53,7 +53,7 @@ def unit(names_):
     for va, kinds in sorted(glob.items()):
         for k in kinds:
             t = {'byte': '_BYTE', 'unk': '_BYTE', 'word': '_WORD', 'dword': '_DWORD', 'qword': '__int64', 'off': '__int64', 'xmmword': '_OWORD', 'flt': 'float', 'dbl': 'double'}[k]
-            arr = any(re.search(r'(?<!&)\b%s_%X\b(?!\[)' % (k, va), f) is None for f in funcs.values() if '%s_%X' % (k, va) in f)
+            arr = any(re.search(r'\b%s_%X\[' % (k, va), funcs[n]) for n in names_)
             s += f'#define {k}_{va:X} (*({t}{"(*)[4096]" if arr else "*"})(g_delta + 0x{va:X}))\n'
     for n in names_: s += proto(funcs[n]).replace(n + '(', 'D_' + n + '(') + ';\n'
     return s
@@ -70,7 +70,7 @@ for n in funcs:
         funcs[n] = re.sub(r'__m128 %s\b' % v, f'float {v}_', funcs[n], count=1)
     body = re.sub(r'\(Pair\)(\w+\b(?!\())', r'TO_PAIR(\1)', body).replace('(Pair)(', 'TO_PAIR(')
     body = re.sub(r'\b(Vec|Pair)\{', r'(\1){', body)
-    body = unit(refs or [n]) + body
+    body = unit(sorted({*refs, n})) + body
     p = os.path.join(work, f'd_{n}.c')
     open(p, 'w').write(body)
 _, log = cl('/MP6 /c /Od /GS- /TC ' + ' '.join(f'd_{n}.c' for n in funcs))

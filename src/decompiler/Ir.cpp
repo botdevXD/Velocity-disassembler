@@ -306,6 +306,10 @@ static ExprPtr simpBin(ExprPtr e) {
     }
     if (e->op == Op::Sub && equal(a, b)) return mkConst(0, w);
     if (e->op == Op::Add) {
+        for (int i = 0; i < 2; ++i) {
+            const ExprPtr &x = e->a[i], &y = e->a[1 - i];
+            if (y->k == EK::Bin && y->op == Op::Sub && !y->fp && y->w == w && x->k == EK::Var && equal(y->a[1], x)) return y->a[0];
+        }
         if (a->k == EK::StackAddr && isC(b)) return mkStack((i64)a->imm + signedOf(b->imm, w), w);
         if (b->k == EK::StackAddr && a->k != EK::StackAddr) std::swap(a, b);
         if (isC(b, 0)) return a;
@@ -438,6 +442,7 @@ int nodeCount(const ExprPtr& e) {
 
 ExprPtr resize(const ExprPtr& e, int w, bool fp) {
     if (e->w == w && e->fp == fp) return e;
+    if (e->k == EK::Intrin && e->w == w && !fp && e->a.size() == 1 && !e->a[0]->fp && e->a[0]->w == w && (e->name == "COERCE_FLOAT" || e->name == "COERCE_DOUBLE")) return e->a[0];
     if (e->k == EK::Const) {
         ExprPtr c = mkConst(e->imm, w, e->isAddr && w >= e->w);
         c->fp = fp;

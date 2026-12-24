@@ -84,9 +84,9 @@ static void collect(const Bytes& file, std::set<std::string>& names) {
         if (!type && (file[i] != '?' || (i && file[i - 1] == '.'))) continue;
         const size_t from = i + type;
         size_t to = from;
-        while (to < file.size() && file[to] && fits(file[to]) && to - from < 3000) ++to;
+        while (to < file.size() && file[to] && fits(file[to])) ++to;
         const std::string s(file.begin() + (ptrdiff_t)from, file.begin() + (ptrdiff_t)to);
-        if (s.size() > 6 && s.find("@@") != std::string::npos) names.insert(type ? "??_R0" + s + "@8" : s);
+        if (s.size() > 6 && s.size() < 3000 && s.find("@@") != std::string::npos) names.insert(type ? "??_R0" + s + "@8" : s);
         i = std::max(i, to ? to - 1 : to);
     }
 }

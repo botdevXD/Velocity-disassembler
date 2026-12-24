@@ -106,6 +106,12 @@ int main(int argc, char** argv) {
     test<int>("t_round", D(t_round), 0, CALL(int, return F(int, double)(pick(1000000) / 64.0 - 7000);));
     test<int>("t_fcmp", D(t_fcmp), 0, CALL(int, double a = pick(5); double b = pick(9) ? pick(5) : NAN; return F(int, double, double)(a, b);));
     test<int>("t_text", D(t_text), 0, CALL(int, return F(int, u8*, int)(m + pick(3), pick(9));));
+    test<int>("t_big", D(t_big), 0, CALL(int, int a = any(); int b = any(); return F(int, int, int, int)(a, b, any());));
+    test<int>("t_room", D(t_room), 1, CALL(int, return F(int, u8*, int)(m, any());));
+    test<int>("t_duo", D(t_duo), 0, CALL(int, int a = any(); return F(int, int, int, u8*)(a, any(), m);));
+    test<int>("t_bittest", D(t_bittest), 0, CALL(int, int a = any(); return F(int, u8*, int, int)(m, a, any());));
+    test<int>("t_picks", D(t_picks), 0, CALL(int, int k = pick(10) - 4; return F(int, int, int)(pick(9) ? k : -4, pick(3) ? any() : pick(12) - 3);));
+    test<int>("t_same", D(t_same), 1, CALL(int, if (pick(2)) { strcpy((char*)m + 512, (char*)m); if (pick(2)) m[512 + pick(3)] ^= 1; } return F(int, u8*, u8*, int)(m, m + 512, pick(4));));
     test<int>("t_near", D(t_near), 0, CALL(int, int a = pick(30); int b = pick(30); return F(int, u8*, u8*, int)(m + a, m + b, any());));
     test<int>("t_again", D(t_again), 0, CALL(int, return F(int, u8*, int)(m, any());));
     test<int>("t_buffer", D(t_buffer), 0, CALL(int, int a = any(); return F(int, int, int)(a, any());));

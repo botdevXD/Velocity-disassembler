@@ -26,14 +26,13 @@ for f in re.split(r'(?m)^// args[^\n]*\n', text)[1:]:
 glob = {}
 for f in funcs.values():
     for kind, va in re.findall(r'\b(byte|word|dword|qword|xmmword|unk|off|flt|dbl)_([0-9A-F]+)\b', f): glob.setdefault(int(va, 16), set()).add(kind)
-plain = {n: re.sub(r'\b(?:mem|str)\w+\([^;]*\)', lambda m: m.group(0).replace('dword_', '&dword_').replace('qword_', '&qword_').replace('byte_', '&byte_'), f) for n, f in funcs.items()}
 def proto(f): return re.search(r'(?m)^(?!//)(.*\))$', f).group(1)
 def unit(names_):
     s = '#include "%s"\nextern _BYTE* g_delta;\n' % os.path.join(common, 'defs.h')
     for va, kinds in sorted(glob.items()):
         for k in kinds:
             t = {'byte': '_BYTE', 'unk': '_BYTE', 'word': '_WORD', 'dword': '_DWORD', 'qword': '__int64', 'off': '__int64', 'xmmword': '_OWORD', 'flt': 'float', 'dbl': 'double'}[k]
-            arr = any(re.search(r'(?<!&)(?<!\(int\))(?<! \*\))\b%s_%X\b(?!\[)' % (k, va), f) is None for f in plain.values() if '%s_%X' % (k, va) in f)
+            arr = any(re.search(r'\b%s_%X\[' % (k, va), funcs[n]) for n in names_)
             s += f'#define {k}_{va:X} (*({t}{"(*)[4096]" if arr else "*"})(g_delta + 0x{va:X}))\n'
     for n in names_: s += proto(funcs[n]).replace(n + '(', 'D_' + n + '(') + ';\n'
     return s

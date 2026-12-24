@@ -790,7 +790,7 @@ static void onLinux(const std::string& path) {
             Debugger first;
             err.clear();
             need(first.start(l, err), "it can't be attached: " + err);
-            need(!d.start(l, err) && err.find("Another debugger") != std::string::npos, "a second debugger: " + err);
+            need(!d.start(l, err) && err.find("(" + std::to_string(getpid()) + ") is already attached") != std::string::npos, "a second debugger: " + err);
         }
     }
 }
