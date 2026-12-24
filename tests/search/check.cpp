@@ -264,6 +264,10 @@ int main(int argc, char** argv) {
     check(bytes("0x48, 0x8B,0x05") == "48 8B 05", "bytes 5");
     check(bytes("\"Ab\" 00") == "41 62 00", "bytes 6");
     check(bytes("\"Ab\"", true) == "41 00 62 00", "bytes 7");
+    check(bytes("\"Ab")[0] == '!' && bytes("48 \"Ab", true)[0] == '!', "missing closing quote");
+    check(bytes("48 \"\xC3\xA9\xE4\xB8\xAD\xF0\x9F\x98\x80\" ??", true) == "48 E9 00 2D 4E 3D D8 00 DE ??", "UTF-16LE");
+    check(bytes("\"\xC3\xA9\"") == "C3 A9", "raw quoted bytes");
+    check(bytes("\"\xC3\"", true)[0] == '!' && bytes("\"\xED\xA0\x80\"", true)[0] == '!', "invalid UTF-8");
     for (const char* s : {"", "  ", "?? ??", "48 zz", "488", "\"\"", "x", "\\x"}) check(bytes(s)[0] == '!', std::string("bytes should be refused: ") + s);
     const auto value = [](const char* s, bool dec) { u64 v = 0; return parseValue(s, dec, v) ? hex(v) : "!"; };
     check(value("1F4", false) == "1F4" && value("0x1f4", false) == "1F4" && value("1F4h", false) == "1F4" && value("500", true) == "1F4", "values 1");
