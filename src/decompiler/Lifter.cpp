@@ -340,7 +340,7 @@ void Lifter::one(size_t i) {
             E v = o[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE ? read(in, o[0], ptr_) : mkCast(read(in, o[0]), ptr_, false);
             if (o[0].type == ZYDIS_OPERAND_TYPE_IMMEDIATE && !v->isAddr)
                 v = mkConst((u64)signedOf(o[0].imm.value.u, 8), ptr_);
-            const bool usesSp = o[0].type == ZYDIS_OPERAND_TYPE_REGISTER && o[0].reg.value == ZYDIS_REGISTER_ESP;
+            const bool usesSp = o[0].type == ZYDIS_OPERAND_TYPE_REGISTER && isGpr(o[0].reg.value) && ZydisRegisterGetId(o[0].reg.value) == kRsp;
             if (usesSp || o[0].type == ZYDIS_OPERAND_TYPE_MEMORY) {
                 int t = newTemp_();
                 assign(t, v);
@@ -351,6 +351,13 @@ void Lifter::one(size_t i) {
             return;
         }
         case ZYDIS_MNEMONIC_POP:
+            if (o[0].type == ZYDIS_OPERAND_TYPE_MEMORY) {
+                const int t = newTemp_();
+                assign(t, mkLoad(mkVar(kRsp, ptr_), ptr_));
+                assign(kRsp, mkBin(Op::Add, mkVar(kRsp, ptr_), mkConst(ptr_, ptr_), ptr_));
+                write(in, o[0], mkVar(t, ptr_));
+                return;
+            }
             write(in, o[0], mkLoad(mkVar(kRsp, ptr_), ptr_));
             if (!(o[0].type == ZYDIS_OPERAND_TYPE_REGISTER && isGpr(o[0].reg.value) &&
                   ZydisRegisterGetId(o[0].reg.value) == kRsp))

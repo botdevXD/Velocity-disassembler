@@ -8,6 +8,7 @@ You get two programs:
 | --- | --- |
 | `velocity_dism.exe (if built for Windows Variant)` | The app |
 | `velocity_dism_cli.exe (if built for Windows Variant)` | The same engine for the command line and scripts |
+| --- | --- |
 | `velocity_dism (if built for Linux)` | The app |
 | `velocity_dism_cli (if built for  Linux)` | The same engine for the command line and scripts |
 
@@ -359,13 +360,14 @@ build/bin/Release/same_check.exe build/bin/Release/velocity_dism.exe
 
 On Linux, `gui_check`, `graph_check`, `codeview_check`, `search_check`, `constants_check`, `rebase_check`, `lines_check` and `tests/mcp/run.py` work the same way.
 
-These three are only for Linux. The first compares what is read from Linux programs with `readelf` and `objdump`, and takes files and folders. The second does the round trip from above with GCC. The third does the same for functions with `try`/`catch` and destructors, where `source=subject` and `random=5` test other functions. The options at the end go to the compiler, `-m32 -O2` tests 32-bit code:
+These four are only for Linux. The first compares what is read from Linux programs with `readelf` and `objdump`, and takes files and folders. The second does the round trip from above with GCC. The third does the same for functions with `try`/`catch` and destructors, where `source=subject` and `random=5` test other functions. The fourth checks the startup code and values that are moved with `push` and `pop`. The options at the end go to the compiler, `-m32 -O2` tests 32-bit code:
 
 ```bash
 cmake --build build --target macho_dump velocity_dism_cli
 python3 tests/elf/run.py build/bin/macho_dump build/bin/velocity_dism
 python3 tests/elf/roundtrip.py build/bin/velocity_dism_cli build/roundtrip -O2
 python3 tests/elf/exceptions.py build/bin/velocity_dism_cli build/exceptions -O2
+python3 tests/elf/stack.py build/bin/velocity_dism_cli build/stack
 ```
 
 The scripts in `tests/pdb`, `tests/macho` and `tests/rtti` also need LLVM in `C:\Program Files\LLVM`.

@@ -81,6 +81,7 @@ static const CSignature* cSignature(const std::string& name) {
                             "fwrite_unlocked", "fread_unlocked", "__read_chk", "ppoll"});
         add("iiiii", false, {"__vsprintf_chk", "epoll_pwait", "prctl", "getpwuid_r", "getpwnam_r", "getgrgid_r", "mount"});
         add("iiiiii", false, {"__vsnprintf_chk", "mmap64", "pselect"});
+        add("iiiiiii", false, {"__libc_start_main"});
         add("ii", true, {"__printf_chk", "__isoc99_sscanf", "__isoc99_fscanf", "__isoc23_sscanf", "__isoc23_fscanf", "open64", "fcntl64"});
         add("i", true, {"__isoc99_scanf", "__isoc23_scanf", "syscall"});
         add("iii", true, {"__fprintf_chk", "__asprintf_chk", "__dprintf_chk", "__syslog_chk", "openat", "openat64", "error", "err"});
