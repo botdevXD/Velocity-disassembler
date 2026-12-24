@@ -60,7 +60,7 @@ Flow::Flow(const analysis::Program& p, const analysis::Function& f, const std::a
 void Flow::run() {
     static constexpr void (Flow::*kSteps[])() = {
         &Flow::build, &Flow::computeGraph, &Flow::floatResults, &Flow::hoistFlagLoads, &Flow::stackPass, &Flow::splitReturns,
-        &Flow::buildSsa, &Flow::indexStmts, &Flow::webs, &Flow::findWideReturn, &Flow::propagate,
+        &Flow::buildSsa, &Flow::indexStmts, &Flow::dropKept, &Flow::webs, &Flow::findWideReturn, &Flow::propagate,
         &Flow::mergePhis, &Flow::trimArgs, &Flow::decideReturn, &Flow::demand, &Flow::propagate,
         &Flow::recoverDivision, &Flow::demand, &Flow::inlineSingle, &Flow::propagate, &Flow::demand,
         &Flow::recoverDivision, &Flow::demand, &Flow::inlineSingle, &Flow::joinCopies, &Flow::leaveSsa, &Flow::dropUnused,
@@ -116,6 +116,34 @@ bool Flow::prepareCall(Stmt& s) const {
     s.clob.erase(std::remove_if(s.clob.begin(), s.clob.end(), keeps), s.clob.end());
     if (keeps(kRax) && s.def == kRax) s.def = -1;
     return true;
+}
+
+static std::string registerName(int loc) {
+    static constexpr const char* kNames[] = {"_RAX", "_RCX", "_RDX", "_RBX", "_RSP", "_RBP", "_RSI", "_RDI", "_R8", "_R9", "_R10", "_R11", "_R12", "_R13", "_R14", "_R15"};
+    return loc < 16 ? kNames[loc] : "_XMM" + std::to_string(loc - kXmm0);
+}
+
+StmtPtr Flow::takeReg(int loc, VA ea) const {
+    auto s = stmt(SK::Call, ea);
+    s->e = mkIntrin(registerName(loc), {}, loc < 16 ? 8 : 16);
+    s->e->isAddr = true;
+    s->def = loc;
+    return s;
+}
+
+StmtPtr Flow::giveReg(int loc, VA ea) const {
+    auto s = stmt(SK::Call, ea);
+    s->e = mkIntrin("__set" + registerName(loc), {mkVar(loc, loc < 16 ? 8 : 16)}, loc < 16 ? 8 : 16);
+    return s;
+}
+
+void Flow::addCall(int b, StmtPtr call, u32 wanted) {
+    const analysis::Function* f = x64 && call->k == SK::Call && call->e->k == EK::Call ? callee(*call->e) : nullptr;
+    const VA ea = call->ea;
+    const auto each = [&](u32 mask, const auto& what) { for (int r = 0; r < 32; ++r) if (mask >> r & 1) what(r); };
+    if (f) each(f->inMask, [&](int loc) { B[b].st.push_back(giveReg(loc, ea)); });
+    B[b].st.push_back(std::move(call));
+    if (f) each(f->outMask & wanted, [&](int loc) { B[b].st.push_back(takeReg(loc, ea)); });
 }
 
 void Flow::build() {
@@ -203,6 +231,7 @@ void Flow::build() {
                 back.push_back(c);
             }
         }
+    if (x64) for (int r = 0; r < 32; ++r) if (fn.inMask >> r & 1) B[0].st.push_back(takeReg(r, fn.entry));
     if (x64) findCompares(at);
     addTraps(at, back);
 }
@@ -374,6 +403,7 @@ void Flow::findSwitches() {
 void Flow::emit(const analysis::Function& f, Lifter& lifter, const std::vector<char>& live, std::unordered_map<VA, int>& at, const std::function<bool(int, VA)>& leave) {
     using T = Block::T;
     auto ret = [&](int b, VA ea, ExprPtr st0 = nullptr) {
+        if (x64 && f.entry == fn.entry) for (int r = 0; r < 32; ++r) if (fn.outMask >> r & 1) B[b].st.push_back(giveReg(r, ea));
         auto r = stmt(SK::Ret, ea);
         r->e = proto && proto->retW && !proto->retFp && proto->retW < ptr ? mkVar(kRax, proto->retW) : softVar(kRax, ptr);
         r->addr = x64 ? proto && proto->retFp ? mkVar(kXmm0, proto->retW, true) : softVar(kXmm0, 8, true) : mkIntrin("", {st0 ? st0 : mkConst(0, 4), mkVar(kRdx, 4)}, 4);
@@ -395,7 +425,7 @@ void Flow::emit(const analysis::Function& f, Lifter& lifter, const std::vector<c
         if (!x64) s->clob.push_back(kRdx);
         s->w = 1;
         prepareCall(*s);
-        B[b].st.push_back(std::move(s));
+        addCall(b, std::move(s), fn.outMask);
         if (never) B[b].term = T::Stop; else ret(b, ea, softVar(kSt0, 8, true));
     };
     auto dest = [&](int from, VA ea, VA target) {
@@ -470,6 +500,8 @@ void Flow::emit(const analysis::Function& f, Lifter& lifter, const std::vector<c
                     done = true;
                     break;
                 }
+                addCall(cur, std::move(s), ~0u);
+                continue;
             }
             B[cur].st.push_back(std::move(s));
         }
@@ -2444,6 +2476,7 @@ void Flow::transfer(int b, State& s, bool rewrite) {
             given.clear();
         } else {
             for (int c : x.clob) if (c < 16) s[c] = {3, 0};
+            if (x.k == SK::Call && x.def >= 0 && x.def < 16) s[x.def] = {3, 0};
         }
     }
     if (!carry_.empty()) carry_[b] = {pushes, std::move(stored), std::move(given), true};
@@ -3154,6 +3187,31 @@ void Flow::buildSsa() {
     }
 }
 
+void Flow::dropKept() {
+    if (!fn.outMask || !fn.inMask) return;
+    std::map<std::string, int> set;
+    std::map<std::string, std::vector<Stmt*>> last;
+    for (const int b : rpo)
+        for (size_t i = 0; i < B[b].st.size(); ++i) {
+            Stmt& s = *B[b].st[i];
+            if (s.dead || s.k != SK::Call || s.e->k != EK::Intrin) continue;
+            if (s.e->isAddr) { ++set[s.e->name]; continue; }
+            if (s.e->name.compare(0, 6, "__set_") != 0) continue;
+            size_t k = i + 1;
+            while (k < B[b].st.size() && B[b].st[k]->k == SK::Call && B[b].st[k]->e->k == EK::Intrin && B[b].st[k]->e->name.compare(0, 6, "__set_") == 0) ++k;
+            if (k < B[b].st.size() && B[b].st[k]->k == SK::Ret) last[s.e->name.substr(5)].push_back(&s); else ++set[s.e->name.substr(5)];
+        }
+    for (auto& [name, all] : last) {
+        if (set[name] != 1) continue;
+        for (Stmt* s : all) {
+            const ExprPtr& v = s->e->a[0];
+            if (v->k != EK::Var || V[v->var].k != DK::Stmt) continue;
+            const Stmt& d = *V[v->var].st;
+            if (d.k == SK::Call && d.e->k == EK::Intrin && d.e->isAddr && d.e->name == name) s->dead = true;
+        }
+    }
+}
+
 void Flow::indexStmts() {
     for (int b : rpo) {
         for (size_t i = 0; i < B[b].st.size(); ++i) {
@@ -3839,7 +3897,10 @@ void Flow::demand() {
                 s->e = simplify(fix(s->e, 8));
                 continue;
             }
-            if (s->k == SK::Call && s->def >= 0 && !V[s->def].demand) s->def = -1;
+            if (s->k == SK::Call && s->def >= 0 && !V[s->def].demand) {
+                s->def = -1;
+                if (s->e->k == EK::Intrin && s->e->isAddr) { s->dead = true; continue; }
+            }
             s->addr = simplify(fix(s->addr, ptr));
             if (s->e) s->e = simplify(fix(s->e, s->e->w));
         }
@@ -4955,6 +5016,10 @@ bool Flow::dropDead() {
 }
 
 void Flow::dropUnused() {
+    for (auto& b : B)
+        for (auto& s : b.st)
+            if (!s->dead && s->k == SK::Call && s->e->k == EK::Intrin && s->e->name.compare(0, 6, "__set_") == 0)
+                if (const Expr& v = *s->e->a[0]; v.k == EK::Intrin && v.isAddr && s->e->name.compare(5, std::string::npos, v.name) == 0) s->dead = true;
     for (bool changed = true; changed;) {
         changed = dropDead();
         std::vector<int> n(V.size(), 0);

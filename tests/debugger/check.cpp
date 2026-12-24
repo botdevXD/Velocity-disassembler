@@ -9,15 +9,16 @@
 #include <sched.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
-#include <thread>
 #include <unistd.h>
 #endif
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <map>
 #include <string>
+#include <thread>
 
 using namespace velocity_dism;
 using namespace velocity_dism::debugger;
@@ -589,6 +590,97 @@ static void attachTo(const std::string& path, const char* what) {
     need(r.idle() && r.d.state() == State::None, "it can't be ended while it runs");
 }
 
+static void leavingAtBreak(const std::string& path) {
+    g_doing = "detaching at a breakpoint of the program";
+    Run r(path);
+    if (!r.start("breaking")) return;
+    u64 at = r.to("breaking");
+    disasm::Instruction insn;
+    for (int i = 0; i < 40 && r.insn(at, insn) && insn.mnemonic != ZYDIS_MNEMONIC_INT3; ++i) at += insn.length;
+    u8 b = 0;
+    r.d.read(at, &b, 1);
+    if (!need(b == 0xCC, "no int3 in the target")) return;
+    std::string err;
+    const int id = r.d.add({"", (u32)(at - r.base)}, Kind::Code, 1, err);
+    need(id != 0, "no breakpoint: " + err);
+    r.d.go(Go::Continue);
+    if (!r.stopped(Why::Breakpoint, at)) return;
+#ifdef _WIN32
+    const HANDLE h = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, r.d.process());
+#endif
+    std::atomic<bool> over = false;
+    std::thread watch([&] {
+        for (int i = 0; i < 160 && !over; ++i) Sleep(50);
+        if (over) return;
+        std::printf("  FAILED: %s: it hangs\n", g_doing.c_str());
+        std::fflush(stdout);
+        std::_Exit(1);
+    });
+    r.d.detach();
+    need(r.idle() && r.d.state() == State::None, "it can't be detached");
+    over = true;
+    watch.join();
+#ifdef _WIN32
+    DWORD code = 0;
+    need(h && WaitForSingleObject(h, 5000) == WAIT_OBJECT_0 && GetExitCodeProcess(h, &code) && code == 9, "the program ended with " + std::to_string((int)code));
+    if (h) CloseHandle(h);
+#endif
+}
+
+static void churning(const std::string& path) {
+    g_doing = "threads that come and go";
+    Other p;
+    if (!need(p.start(path, "churns"), "the target doesn't start")) return;
+    Sleep(100);
+    std::atomic<int> steps = 0;
+    std::atomic<bool> over = false;
+    std::thread watch([&] {
+        for (int last = -1, still = 0; !over; Sleep(50)) {
+            const int now = steps;
+            still = now == last ? still + 1 : 0;
+            last = now;
+            if (still < 400) continue;
+            std::printf("  FAILED: %s: it hangs after %d steps\n", g_doing.c_str(), now);
+            std::fflush(stdout);
+            std::_Exit(1);
+        }
+    });
+    {
+        Run r(path);
+        const auto until = GetTickCount64() + 6000;
+        int rounds = 0, changed = 0;
+        for (; GetTickCount64() < until && p.runs(0); ++rounds) {
+            Launch l;
+            l.process = p.id();
+            l.program.file = path.substr(path.find_last_of("\\/") + 1);
+            std::string err;
+            if (!need(r.d.start(l, err), "it can't be attached: " + err) || !r.stopped(Why::Attached)) break;
+            ++steps;
+            if (!rounds) r.learn();
+            r.d.go(Go::Continue);
+            for (int i = 0; i < 25; ++i, ++changed) {
+                const int id = r.d.add({"", r.at["g_value"]}, i % 2 ? Kind::Write : Kind::Access, 4, err);
+                need(id != 0, "no breakpoint: " + err);
+                if (i % 10 == 4) { r.d.pause(); if (!r.stopped(Why::Pause)) break; for (const Thread& t : r.d.threads()) r.d.registers(t.id); r.d.go(Go::Continue); }
+                r.d.remove(id);
+                ++steps;
+            }
+            r.d.detach();
+            need(r.idle() && r.d.state() == State::None, "it can't be detached");
+            ++steps;
+        }
+        need(p.runs(0), "the program ended");
+        need(rounds > 3, "only " + std::to_string(rounds) + " rounds");
+        std::printf("  threads that come and go: %d rounds, %d changes\n", rounds, changed);
+        r.d.detach();
+        r.idle();
+        p.put(r.to("g_quit"), 1);
+        need(!p.runs(5000) && p.code() == 55, "the program doesn't end well");
+    }
+    over = true;
+    watch.join();
+}
+
 #ifndef _WIN32
 static bool logged(Run& r, const std::string& what, int ms = 1000) {
     for (int i = 0; i <= ms; ++i) {
@@ -822,6 +914,8 @@ int main(int argc, char** argv) {
         run("5", exceptions);
         run("6", threads);
         run("7", attaching);
+        run("s", churning);
+        run("b", leavingAtBreak);
 #ifndef _WIN32
         run("8", onLinux);
         run("9", hidden);

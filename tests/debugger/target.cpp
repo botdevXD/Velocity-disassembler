@@ -111,6 +111,14 @@ T void beat() { InterlockedIncrement(&g_beats); }
 #ifdef _WIN32
 static DWORD WINAPI hammer(void*) { int s = 0; for (int i = 0; i < 250; ++i) s = counted(s); return (DWORD)s; }
 static DWORD WINAPI beats(void*) { while (!g_quit) { beat(); Sleep(1); } return 0; }
+static DWORD WINAPI brief(void*) { beat(); return 0; }
+static DWORD WINAPI churns(void*) {
+    while (!g_quit) {
+        const HANDLE h = CreateThread(nullptr, 0, brief, nullptr, 0, nullptr);
+        if (h) { WaitForSingleObject(h, INFINITE); CloseHandle(h); }
+    }
+    return 0;
+}
 static void name(const wchar_t* s) {
     const auto set = (HRESULT(WINAPI*)(HANDLE, PCWSTR))GetProcAddress(GetModuleHandleW(L"kernelbase.dll"), "SetThreadDescription");
     if (set) set(GetCurrentThread(), s);
@@ -118,6 +126,11 @@ static void name(const wchar_t* s) {
 #elif !defined(BARE)
 T void* hammer(void*) { int s = 0; for (int i = 0; i < 250; ++i) s = counted(s); return (void*)(size_t)s; }
 T void* beats(void*) { while (!g_quit) { beat(); Sleep(1); } return nullptr; }
+T void* brief(void*) { beat(); return nullptr; }
+T void* churns(void*) {
+    while (!g_quit) { pthread_t t; if (!pthread_create(&t, nullptr, brief, nullptr)) pthread_join(t, nullptr); }
+    return nullptr;
+}
 T void* last(void*) { Sleep(50); exit(counted(65)); }
 static void rings(int) { InterlockedIncrement(&g_beats); }
 T int summed(int n) { volatile int s = 0; for (int i = 0; i < n; ++i) s = s + (i & 3); return s; }
@@ -219,9 +232,9 @@ int main(int argc, char** argv) {
         for (HANDLE h : all) { DWORD r = 0; GetExitCodeThread(h, &r); bad |= r != 250; }
         return bad ? 1 : 77;
     }
-    if (!strcmp(what, "beats")) {
+    if (!strcmp(what, "beats") || !strcmp(what, "churns")) {
         HANDLE all[3];
-        for (HANDLE& h : all) h = CreateThread(nullptr, 0, beats, nullptr, 0, nullptr);
+        for (HANDLE& h : all) h = CreateThread(nullptr, 0, *what == 'b' ? beats : churns, nullptr, 0, nullptr);
         const ULONGLONG to = GetTickCount64() + 60000;
         while (!g_quit && GetTickCount64() < to) Sleep(5);
         g_quit = 1;
@@ -241,9 +254,9 @@ int main(int argc, char** argv) {
         for (const pthread_t t : all) { void* r = nullptr; pthread_join(t, &r); bad |= (size_t)r != 250; }
         return bad || g_calls != 2000 ? 1 : 77;
     }
-    if (!strcmp(what, "beats")) {
+    if (!strcmp(what, "beats") || !strcmp(what, "churns")) {
         pthread_t all[3];
-        for (pthread_t& t : all) pthread_create(&t, nullptr, beats, nullptr);
+        for (pthread_t& t : all) pthread_create(&t, nullptr, *what == 'b' ? beats : churns, nullptr);
         for (int i = 0; i < 12000 && !g_quit; ++i) Sleep(5);
         g_quit = 1;
         for (const pthread_t t : all) pthread_join(t, nullptr);

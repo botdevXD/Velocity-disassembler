@@ -21,6 +21,24 @@ struct Abi {
         const int i = intIndex(reg);
         return i < 0 ? 0 : (u16)(1u << i);
     }
+    u16 extra(int reg) const {
+        if (sysv) return reg == 10 ? 0x40 : reg == 11 ? 0x80 : 0;
+        if (vecs != 4) return 0;
+        return reg == 0 ? 0x10 : reg == 10 ? 0x20 : reg == 11 ? 0x40 : reg == 20 ? 0x1000 : reg == 21 ? 0x2000 : 0;
+    }
+    u16 extras() const { return sysv ? 0xC0 : vecs == 4 ? 0x3070 : 0; }
+    u16 handed() const { return vecs ? static_cast<u16>((all() | extras()) & ~(extra(0) | bit(16))) : 0; }
+    u32 kept() const { return sysv ? 0xFF00F028u : vecs == 4 ? 0xFFC0F0E8u : 0; }
+    u32 places(u16 mask) const {
+        u32 all = 0;
+        for (int p = 0; p < 16; ++p) if (mask >> p & 1) all |= 1u << regOf(p);
+        return all;
+    }
+    int regOf(int position) const {
+        if (position >= 8) return 8 + position;
+        if (position < ints) return intReg[position];
+        return sysv ? position + 4 : position == 4 ? 0 : position + 5;
+    }
     static constexpr u16 position(int i) { return (u16)(0x101u << i); }
 };
 

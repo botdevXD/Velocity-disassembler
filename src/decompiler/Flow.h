@@ -178,6 +178,10 @@ private:
     void placeObjects();
     void toSlots();
     void joinHalves();
+    void dropKept();
+    ir::StmtPtr takeReg(int loc, VA ea) const;
+    ir::StmtPtr giveReg(int loc, VA ea) const;
+    void addCall(int b, ir::StmtPtr call, u32 wanted);
     void findCompares(const std::unordered_map<VA, int>& at);
     void findSwitches();
     void attachArgs();

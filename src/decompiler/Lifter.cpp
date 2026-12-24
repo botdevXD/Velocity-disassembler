@@ -195,11 +195,22 @@ static bool fcmovOf(ZydisMnemonic m, CC& cc) {
     }
 }
 
-bool Lifter::probes(size_t i) const {
-    if (i + 1 >= insns_.size() || !insns_[i].raw->isCall() || !insns_[i].raw->hasTarget) return false;
-    const Insn& next = insns_[i + 1];
-    return next.d.mnemonic == ZYDIS_MNEMONIC_SUB && next.o[0].type == ZYDIS_OPERAND_TYPE_REGISTER && next.o[1].type == ZYDIS_OPERAND_TYPE_REGISTER &&
-           insns_[i].raw->fallthrough() == next.raw->address && next.o[0].reg.value == (ptr_ == 8 ? ZYDIS_REGISTER_RSP : ZYDIS_REGISTER_ESP) && next.o[1].reg.value == (ptr_ == 8 ? ZYDIS_REGISTER_RAX : ZYDIS_REGISTER_EAX);
+size_t Lifter::probes(size_t i) const {
+    if (!insns_[i].raw->isCall() || !insns_[i].raw->hasTarget) return 0;
+    const ZydisRegister top = ptr_ == 8 ? ZYDIS_REGISTER_RSP : ZYDIS_REGISTER_ESP, size = ptr_ == 8 ? ZYDIS_REGISTER_RAX : ZYDIS_REGISTER_EAX;
+    const bool known = ptr_ == 8 && analysis::stackProbe(*prog_.image(), insns_[i].raw->target);
+    const size_t most = known ? 8 : 1;
+    ZydisRegister same = size;
+    if (known && i) if (const Insn& before = insns_[i - 1]; before.d.mnemonic == ZYDIS_MNEMONIC_MOV && before.o[0].type == ZYDIS_OPERAND_TYPE_REGISTER && before.o[0].reg.value == size && before.o[1].type == ZYDIS_OPERAND_TYPE_REGISTER) same = before.o[1].reg.value;
+    for (size_t k = i + 1; k <= i + most && k < insns_.size(); ++k) {
+        const Insn& next = insns_[k];
+        if (insns_[k - 1].raw->fallthrough() != next.raw->address || next.raw->isCall()) return 0;
+        if (next.d.mnemonic == ZYDIS_MNEMONIC_SUB && next.o[0].type == ZYDIS_OPERAND_TYPE_REGISTER && next.o[1].type == ZYDIS_OPERAND_TYPE_REGISTER && next.o[0].reg.value == top && (next.o[1].reg.value == size || next.o[1].reg.value == same)) return k;
+        for (int o = 0; o < next.d.operand_count; ++o)
+            if (next.o[o].type == ZYDIS_OPERAND_TYPE_REGISTER && next.o[o].actions & ZYDIS_OPERAND_ACTION_MASK_WRITE)
+                if (const ZydisRegister r = ZydisRegisterGetLargestEnclosing(mode_, next.o[o].reg.value); r == top || r == size || r == same) return 0;
+    }
+    return 0;
 }
 
 void Lifter::grow(size_t i, size_t after) {
@@ -273,6 +284,7 @@ bool Lifter::flagsUsed(size_t i) const {
 std::vector<StmtPtr> Lifter::lift(const analysis::BasicBlock& b) {
     out_.clear();
     insns_.clear();
+    grows_ = {SIZE_MAX, SIZE_MAX};
     tops_.clear();
     insns_.reserve(b.insnCount);
     for (size_t i = 0; i < b.insnCount; ++i) {
@@ -331,8 +343,8 @@ void Lifter::one(size_t i) {
     }
 
     if (std::find(tops_.begin(), tops_.end(), i) != tops_.end()) { write(in, o[0], mkVar(room_, ptr_)); return; }
-    if (probes(i)) return;
-    if (i && probes(i - 1)) { grow(i - 1, i + 1); return; }
+    if (const size_t at = probes(i)) { grows_ = {i, at}; return; }
+    if (grows_.second == i) { grow(grows_.first, i + 1); return; }
     if (ptr_ == 4 && in.raw->isCall() && in.raw->hasTarget && analysis::stackProbe(*prog_.image(), in.raw->target)) { grow(i, i + 1); return; }
 
     if (in.d.attributes & ZYDIS_ATTRIB_HAS_LOCK) if (lockedOp(in)) return;

@@ -231,6 +231,11 @@ static void drawGoto(ImVec2 at, float width) {
     const bool open = ImGui::BeginPopup("goto", ImGuiWindowFlags_NoMove);
     ImGui::PopStyleVar();
     if (!open) return;
+    if (!g.program) {
+        ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+        return;
+    }
     std::optional<FontScope> font(std::in_place, fonts.mono, 12.0f);
     ImGui::SetNextItemWidth(-FLT_MIN);
     if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();

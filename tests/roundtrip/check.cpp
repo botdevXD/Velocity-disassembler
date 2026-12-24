@@ -29,6 +29,13 @@ static void fill(int mode) {
     if (mode == 4) for (int i = 0; i < 256; ++i) { float f = (pick(20000) - 10000) / 16.f; memcpy(base.b + i * 4, &f, 4); }
     A = B = base;
 }
+#if defined(_M_X64) || defined(__x86_64__)
+#include <emmintrin.h>
+extern "C" {
+long long _RAX, _RBX, _RCX, _RDX, _RSI, _RDI, _RBP, _R8, _R9, _R10, _R11, _R12, _R13, _R14, _R15;
+__m128i _XMM0, _XMM1, _XMM2, _XMM3, _XMM4, _XMM5, _XMM6, _XMM7, _XMM8, _XMM9, _XMM10, _XMM11, _XMM12, _XMM13, _XMM14, _XMM15;
+}
+#endif
 static int digit(int c) { return c >= '0' && c <= '9'; }
 static HMODULE dll;
 static const int kBody = sizeof(void*) == 8 ? 136 : 120;
@@ -112,6 +119,9 @@ int main(int argc, char** argv) {
     test<int>("t_bittest", D(t_bittest), 0, CALL(int, int a = any(); return F(int, u8*, int, int)(m, a, any());));
     test<int>("t_picks", D(t_picks), 0, CALL(int, int k = pick(10) - 4; return F(int, int, int)(pick(9) ? k : -4, pick(3) ? any() : pick(12) - 3);));
     test<int>("t_same", D(t_same), 1, CALL(int, if (pick(2)) { strcpy((char*)m + 512, (char*)m); if (pick(2)) m[512 + pick(3)] ^= 1; } return F(int, u8*, u8*, int)(m, m + 512, pick(4));));
+#if defined(_M_X64) || defined(__x86_64__)
+    test<int>("t_odd", D(t_odd), 0, CALL(int, return F(int, u8*, int)(m, any());));
+#endif
     test<int>("t_near", D(t_near), 0, CALL(int, int a = pick(30); int b = pick(30); return F(int, u8*, u8*, int)(m + a, m + b, any());));
     test<int>("t_again", D(t_again), 0, CALL(int, return F(int, u8*, int)(m, any());));
     test<int>("t_buffer", D(t_buffer), 0, CALL(int, int a = any(); return F(int, int, int)(a, any());));

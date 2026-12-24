@@ -9,6 +9,7 @@ src = os.path.join(common, 'subject.c')
 unclear = {'t_local', 't_byval', 't_buffer', 't_zeros'} | ({'t_raw'} if '-m32' in sys.argv else set()) | ({'t_itoa'} if '-O3' in sys.argv else set())
 names = [n for n in dict.fromkeys(re.findall(r'(\bt_\w+)\(', open(src).read())) if n not in unclear]
 narrow = '-m32' in flags
+if not narrow: names.append('t_odd')
 own = os.path.join(here, 'linux32')
 free = ['-ffreestanding', '-nostdinc', '-I', own, '-isystem', run('gcc', '-print-file-name=include').stdout.strip()] if narrow else []
 bare = ['-nostdlib', '-Wl,--hash-style=sysv'] if narrow else []

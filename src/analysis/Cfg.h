@@ -79,6 +79,9 @@ struct Function {
 
     u16 argMask = 0;
     u16 argPass = 0;
+    u32 inMask = 0;
+    u32 outMask = 0;
+    u32 savedMask = 0;
     u32 clobbers = 0;
     int fixedArgs = -1;
     u8 stackArgs = 0;

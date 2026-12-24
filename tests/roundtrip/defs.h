@@ -50,3 +50,7 @@ static __inline _QWORD COERCE_UNSIGNED_INT64(double x) { return *(_QWORD*)&x; }
 static __inline __int64 _mm_cvtsi128_si64(__m128i x) { return *(__int64*)&x; }
 static __inline __m128i _mm_cvtsi64_si128(__int64 x) { return _mm_loadl_epi64((const __m128i*)&x); }
 #endif
+#if defined(_M_X64) || defined(__x86_64__)
+extern __int64 _RAX, _RBX, _RCX, _RDX, _RSI, _RDI, _RBP, _R8, _R9, _R10, _R11, _R12, _R13, _R14, _R15;
+extern __m128i _XMM0, _XMM1, _XMM2, _XMM3, _XMM4, _XMM5, _XMM6, _XMM7, _XMM8, _XMM9, _XMM10, _XMM11, _XMM12, _XMM13, _XMM14, _XMM15;
+#endif

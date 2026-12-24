@@ -69,6 +69,7 @@ private:
         u32 passes = 0, passesCount = 0;
         u32 used = 0, usedCount = 0;
         u32 tails = 0, tailsCount = 0;
+        u32 handed = 0, handedCount = 0;
     };
     struct Worker;
     using Items = std::vector<std::pair<const FunctionMap::Entry*, std::vector<Item>>>;
@@ -97,6 +98,7 @@ private:
     void            countStackArgs();
     void            passStackArgs(Tails tails);
     void            spreadFacts();
+    void            findHanded();
     std::pair<u16, u16> givenAt(const Function& f, size_t call, Worker& w) const;
     void            unixRanges() const;
     void            guardRanges();
@@ -115,6 +117,7 @@ private:
     std::unordered_set<VA>       deadSlots_, throwSlots_, selfSlots_, endSlots_;
     std::vector<VA>              throws_, exits_;
     std::unordered_set<VA>       atExit_;
+    std::vector<u32>             writes_;
     Marks                        dead_;
     std::vector<VA>              made_;
     VA                           leaver_ = 0;

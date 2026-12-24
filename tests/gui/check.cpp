@@ -20,7 +20,7 @@
 #include <thread>
 
 static std::mt19937 g_rng(1);
-static int roll(int a, int b) { return a + (int)(g_rng() % (unsigned)(b - a + 1)); }
+static int roll(int a, int b) { return b <= a ? a : a + (int)(g_rng() % (unsigned)(b - a + 1)); }
 static std::string g_dir;
 static std::vector<std::string> g_files;
 static std::string g_pick;
@@ -419,6 +419,7 @@ static void work() {
     }
     if (what < 5) {
         key(ImGuiKey_G, true);
+        if (g.sortedFns.empty()) { type("main"); return; }
         const auto* fn = g.sortedFns[roll(0, (int)g.sortedFns.size() - 1)];
         char at[32];
         std::snprintf(at, sizeof at, "%llX", (unsigned long long)(roll(0, 1) ? fn->entry : g.image->vaToRVA(fn->entry)));
@@ -565,6 +566,15 @@ static void drops(const std::string& program, const std::string& other) {
     g_drop = fs::path(other);
     draw();
     need(g.imagePath == program, "a file while analyzing");
+    ready();
+    g.openGoto = true;
+    draw(3);
+    need(ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup), "the search box doesn't open");
+    clearAll();
+    type("main");
+    draw(3);
+    need(!ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup), "the search box is open without a program");
+    openWith(program);
     ready();
     const fs::path odd = fs::path(g_dir) / L"\u540d\u524d \u00fc.dll";
     std::error_code ignored;
@@ -2315,7 +2325,7 @@ int main(int argc, char** argv) {
 #endif
     const int seed = argc > 3 ? std::atoi(argv[3]) : 1, steps = argc > 4 ? std::atoi(argv[4]) : 3000;
     namespace fs = std::filesystem;
-    const fs::path dir = fs::temp_directory_path() / ("velocity_gui_check_" + std::to_string(processId()));
+    const fs::path dir = fs::temp_directory_path() / ("velocity_gui_check_" + std::to_string(processId()) + "_" + std::to_string(std::chrono::system_clock::now().time_since_epoch().count()));
     fs::remove_all(dir);
     fs::create_directories(dir);
     g_dir = dir.string();

@@ -10,9 +10,11 @@
 #include "pe/PEFormat.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <mutex>
 
@@ -176,7 +178,7 @@ static int numberOf(ZydisRegister r) { return kRegisters.number[r]; }
 
 struct ArgBits {
     u16 bit[Registers::kCount];
-    explicit ArgBits(const Abi& abi) { for (size_t i = 0; i < Registers::kCount; ++i) bit[i] = abi.bit(kRegisters.number[i]); }
+    explicit ArgBits(const Abi& abi) { for (size_t i = 0; i < Registers::kCount; ++i) bit[i] = abi.bit(kRegisters.number[i]) | abi.extra(kRegisters.number[i]); }
 };
 
 static bool zeroes(const ZydisDecodedInstruction& d, const ZydisDecodedOperand* ops) {
@@ -186,6 +188,11 @@ static bool zeroes(const ZydisDecodedInstruction& d, const ZydisDecodedOperand* 
         case ZYDIS_MNEMONIC_PCMPEQB: case ZYDIS_MNEMONIC_PCMPEQW:
             return ops[0].type == ZYDIS_OPERAND_TYPE_REGISTER && ops[1].type == ZYDIS_OPERAND_TYPE_REGISTER &&
                    ops[0].reg.value == ops[1].reg.value;
+        case ZYDIS_MNEMONIC_VXORPS: case ZYDIS_MNEMONIC_VXORPD: case ZYDIS_MNEMONIC_VPXOR: case ZYDIS_MNEMONIC_VPXORD: case ZYDIS_MNEMONIC_VPXORQ:
+        case ZYDIS_MNEMONIC_VPCMPEQB: case ZYDIS_MNEMONIC_VPCMPEQW: case ZYDIS_MNEMONIC_VPCMPEQD:
+            return d.operand_count_visible == 3 && ops[1].type == ZYDIS_OPERAND_TYPE_REGISTER && ops[2].type == ZYDIS_OPERAND_TYPE_REGISTER && ops[1].reg.value == ops[2].reg.value;
+        case ZYDIS_MNEMONIC_OR: return ops[0].type == ZYDIS_OPERAND_TYPE_REGISTER && ops[1].type == ZYDIS_OPERAND_TYPE_IMMEDIATE && ops[1].imm.value.s == -1;
+        case ZYDIS_MNEMONIC_AND: return ops[0].type == ZYDIS_OPERAND_TYPE_REGISTER && ops[1].type == ZYDIS_OPERAND_TYPE_IMMEDIATE && !ops[1].imm.value.s;
         default: return false;
     }
 }
@@ -201,7 +208,7 @@ static bool partial(const ZydisDecodedInstruction& d) {
 
 struct Effects {
     ArgFx fx;
-    u32   written = 0;
+    u32   written = 0, read = 0;
     bool  raxRead = false, stores = false;
 };
 
@@ -214,8 +221,9 @@ static Effects effectsOf(const ArgBits& args, const ZydisDecodedInstruction& d, 
             const u16 b = args.bit[op.reg.value];
             const int n = numberOf(op.reg.value);
             if (op.actions & ZYDIS_OPERAND_ACTION_MASK_READ) {
-                if (!zero && !(part && i == 0 && b >= 0x100)) e.fx.rd |= b;
-                e.raxRead |= n == 0;
+                if (n >= 0 && !zero && !(part && n >= 16)) e.read |= 1u << n;
+                if (!zero && !(part && b >= 0x100 && (i == 0 || (i == 1 && d.operand_count_visible == 3 && d.encoding != ZYDIS_INSTRUCTION_ENCODING_LEGACY)))) e.fx.rd |= b;
+                e.raxRead |= n == 0 && !(zero && d.mnemonic != ZYDIS_MNEMONIC_XOR && d.mnemonic != ZYDIS_MNEMONIC_SUB);
             }
             if (op.actions & ZYDIS_OPERAND_ACTION_MASK_WRITE) {
                 e.fx.wr |= b;
@@ -223,6 +231,7 @@ static Effects effectsOf(const ArgBits& args, const ZydisDecodedInstruction& d, 
             }
         } else if (op.type == ZYDIS_OPERAND_TYPE_MEMORY) {
             e.fx.rd |= args.bit[op.mem.base] | args.bit[op.mem.index];
+            for (const ZydisRegister r : {op.mem.base, op.mem.index}) if (const int n = numberOf(r); n >= 0) e.read |= 1u << n;
             e.raxRead |= numberOf(op.mem.base) == 0 || numberOf(op.mem.index) == 0;
             e.stores |= i < d.operand_count_visible && (op.actions & ZYDIS_OPERAND_ACTION_MASK_WRITE) && numberOf(op.mem.base) != 4;
         }
@@ -773,7 +782,7 @@ struct Analyzer::Worker {
     std::vector<XrefRec>  xrefs;
     std::vector<DataItem> data;
     std::vector<Image::Based> based;
-    std::vector<Pass>     passes;
+    std::vector<Pass>     passes, handed;
     std::vector<VA>       used, fresh;
     Tails                 tails;
     std::vector<RaxWay>   ways;
@@ -926,6 +935,7 @@ Analyzer::Item Analyzer::analyzeOne(Function& fn, Worker& w) {
     item.refs = static_cast<u32>(w.xrefs.size());
     item.passes = static_cast<u32>(w.passes.size());
     item.used = static_cast<u32>(w.used.size());
+    item.handed = static_cast<u32>(w.handed.size());
     item.tails = static_cast<u32>(w.tails.size());
 
     const Image& img = *prog_.image();
@@ -938,6 +948,9 @@ Analyzer::Item Analyzer::analyzeOne(Function& fn, Worker& w) {
 
     const size_t xrefsFrom = w.xrefs.size(), dataFrom = w.data.size();
     const bool   user = img.format() != Format::PE || img.subsystem() != 1;
+    u32 wrote = 0, saved = 0, early = 0;
+    std::array<i8, 16> lent;
+    lent.fill(-1);
     FrameTracker frame(x64, w.abi);
     bool         wide = false, strict = false, apart = true, guarded = false, pc = false;
 
@@ -965,7 +978,8 @@ Analyzer::Item Analyzer::analyzeOne(Function& fn, Worker& w) {
         fn.switches.clear();
         fn.hasUnresolvedIndirect = fn.cut = false;
         fn.slot = 0;
-        fn.clobbers = 0;
+        fn.clobbers = wrote = saved = early = 0;
+        lent.fill(-1);
         fn.retPop = 0;
         frame = FrameTracker(x64, w.abi);
         if (!extra_.empty())
@@ -1095,6 +1109,9 @@ Analyzer::Item Analyzer::analyzeOne(Function& fn, Worker& w) {
             const Effects e = effectsOf(w.args, zi, zops);
             Worker::Tag& tag = w.tags.emplace_back();
             tag.fx = e.fx;
+            const bool saves = insn.mnemonic == ZYDIS_MNEMONIC_MOV && zops[0].type == ZYDIS_OPERAND_TYPE_MEMORY && numberOf(zops[0].mem.base) == 4;
+            if (insn.mnemonic == ZYDIS_MNEMONIC_NOP) tag.fx.rd = 0;
+            else if (insn.mnemonic == ZYDIS_MNEMONIC_PUSH || insn.mnemonic == ZYDIS_MNEMONIC_XCHG || saves) tag.fx.rd &= ~w.abi.extras();
             if (!x64) {
                 if (insn.mnemonic == ZYDIS_MNEMONIC_PUSH && !(!x64 && va == entry && passesOn(img, va))) tag.fx.rd = 0;
                 if (insn.isReturn() && zi.operand_count_visible == 1)
@@ -1117,8 +1134,8 @@ Analyzer::Item Analyzer::analyzeOne(Function& fn, Worker& w) {
                     (insn.mnemonic == ZYDIS_MNEMONIC_TEST || insn.mnemonic == ZYDIS_MNEMONIC_CMP)) rax |= kTests;
             }
             if (e.stores) rax |= kWrites;
-            const bool probe = !x64 && insn.isCall() && insn.hasTarget && stackProbe(img, insn.target);
-            if (probe) { rax = kClears; tag.ends |= Worker::kProbe; }
+            const bool grows = insn.isCall() && insn.hasTarget && stackProbe(img, insn.target), probe = !x64 && grows;
+            if (grows) { rax = kClears; tag.ends |= Worker::kProbe; }
             if (const int r = !x64 && onUnix && insn.isCall() && insn.hasTarget ? img.pcThunk(insn.target) : -1; r >= 0) {
                 rax = r ? kKeeps : kSets;
                 tag.fx.wr |= w.abi.bit(r);
@@ -1166,6 +1183,25 @@ Analyzer::Item Analyzer::analyzeOne(Function& fn, Worker& w) {
             if (!x64 && frame.settling() && insn.isCall() && insn.hasTarget)
                 if (const auto e = frameEffect(img, &w.insns[runFirst], &w.insns[self])) frame.apply(*e);
             fn.clobbers |= e.written & w.abi.scratch;
+            if (x64) {
+                u32 read = e.read & w.abi.kept();
+                if (read) {
+                    const bool stored = zops[0].type == ZYDIS_OPERAND_TYPE_MEMORY && zi.operand_count_visible == 2 && zops[1].type == ZYDIS_OPERAND_TYPE_REGISTER && zops[1].size >= 64;
+                    if (insn.mnemonic == ZYDIS_MNEMONIC_NOP) read = 0;
+                    else if (insn.mnemonic == ZYDIS_MNEMONIC_PUSH || stored) {
+                        const int n = numberOf(zops[stored ? 1 : 0].reg.value);
+                        if (n >= 0 && !(wrote >> n & 1)) { saved |= 1u << n; read &= ~(1u << n); }
+                    }
+                    else if (insn.mnemonic == ZYDIS_MNEMONIC_MOV && zops[0].type == ZYDIS_OPERAND_TYPE_REGISTER && zops[1].type == ZYDIS_OPERAND_TYPE_REGISTER && zops[1].size == 64) {
+                        const int n = numberOf(zops[1].reg.value);
+                        if (n >= 0 && read >> n & 1 && !(wrote >> n & 1)) { lent[n] = static_cast<i8>(numberOf(zops[0].reg.value)); read &= ~(1u << n); }
+                    }
+                    early |= read & ~wrote;
+                }
+                if (insn.mnemonic == ZYDIS_MNEMONIC_MOV && zops[0].type == ZYDIS_OPERAND_TYPE_REGISTER && zops[1].type == ZYDIS_OPERAND_TYPE_REGISTER)
+                    if (const int n = numberOf(zops[0].reg.value); n >= 0 && n < 16 && lent[n] >= 0 && lent[n] == numberOf(zops[1].reg.value)) saved |= 1u << n;
+                wrote |= e.written;
+            }
             if (insn.endsBlock()) frame.endRun(insn.isReturn());
             const auto xref = [&](VA to, XrefKind k) {
                 if (img.vaInImage(to)) w.xrefs.push_back({static_cast<u32>(to - base), rva, k});
@@ -1466,6 +1502,10 @@ Analyzer::Item Analyzer::analyzeOne(Function& fn, Worker& w) {
 
     if (w.insns.empty() || indexOf(entry) == kNone) return item;
     fn.stackArgs = static_cast<u8>(frame.args);
+    fn.savedMask = saved;
+    fn.outMask = wrote & w.abi.kept() & ~saved;
+    for (int r = 0; r < 16; ++r) if (lent[r] >= 0) early |= 1u << r;
+    fn.inMask = early & ~saved;
     w.inSection[static_cast<size_t>(img.sectionForVA(entry) - img.sections().data())] = 1;
 
     const u32 n = static_cast<u32>(w.insns.size());
@@ -1600,7 +1640,7 @@ Analyzer::Item Analyzer::analyzeOne(Function& fn, Worker& w) {
         w.untouched.assign(count, 0);
         w.queued.assign(count, 0);
         const u32 first = blockAt(entry);
-        w.untouched[first] = w.abi.all();
+        w.untouched[first] = w.abi.all() | w.abi.extras();
         w.open.assign(1, first);
         while (!w.open.empty()) {
             const u32 bi = w.open.back();
@@ -1616,9 +1656,9 @@ Analyzer::Item Analyzer::analyzeOne(Function& fn, Worker& w) {
                 if (in.isCall() || (in.isUncondJump() && (!in.hasTarget || blockAt(in.target) == kNone))) {
                     const bool floats = tags[k].ends & Worker::kFloats;
                     if (floats) fn.argMask |= tags[k].named & u;
-                    if (in.hasTarget) { if (u) w.passes.push_back({entry, in.target, u}); }
+                    if (in.hasTarget) { if (u & w.abi.all() || (u && !in.isCall())) w.passes.push_back({entry, in.target, u}); }
                     else if (floats ? tags[k].named & 0xFF : tags[k].named) fn.argMask |= tags[k].named & u;
-                    else fn.argPass |= u;
+                    else fn.argPass |= u & w.abi.all();
                 }
                 if (in.isCall()) u = 0;
             }
@@ -1630,6 +1670,21 @@ Analyzer::Item Analyzer::analyzeOne(Function& fn, Worker& w) {
             }
         }
     }
+
+    if (const u16 most = w.abi.handed())
+        for (const BasicBlock& b : blocks) {
+            u16 fresh = 0;
+            VA from = 0;
+            for (u32 k = b.firstInsn; k < b.firstInsn + b.insnCount; ++k) {
+                if (fresh) {
+                    if (const u16 hit = tags[k].fx.rd & fresh) { w.handed.push_back({entry, from, hit}); fresh &= ~hit; }
+                    fresh &= ~tags[k].fx.wr;
+                }
+                if (!insns[k].isCall()) continue;
+                fresh = insns[k].hasTarget && !(tags[k].ends & Worker::kProbe) ? most : 0;
+                from = insns[k].target;
+            }
+        }
 
     {
         w.reached.assign(count, 0);
@@ -1728,6 +1783,7 @@ Analyzer::Item Analyzer::analyzeOne(Function& fn, Worker& w) {
 
     item.refsCount = static_cast<u32>(w.xrefs.size()) - item.refs;
     item.usedCount = static_cast<u32>(w.used.size()) - item.used;
+    item.handedCount = static_cast<u32>(w.handed.size()) - item.handed;
     item.tailsCount = static_cast<u32>(w.tails.size()) - item.tails;
     item.passesCount = static_cast<u32>(w.passes.size()) - item.passes;
     fn.fixedArgs = frame.variadicFrom();
@@ -2090,6 +2146,99 @@ struct Links {
     RawVector<Link>  list;
 };
 
+void Analyzer::findHanded() {
+    FunctionMap& fns = prog_.functions();
+    const Abi& abi = workers_[0]->abi;
+    if (!abi.handed()) return;
+    std::vector<u32> todo;
+    std::vector<u32> broken(fns.size(), 0);
+    pool_.parallelWork(0, fns.size(), 4096, [&](size_t i, unsigned) { broken[i] = std::exchange(fns.at(i).outMask, 0); });
+    std::vector<u32> read(fns.size(), 0);
+    std::mutex lock;
+    for (bool more = true; more;) {
+        std::vector<std::pair<u32, u32>> found, leaks;
+        pool_.parallelWork(0, fns.size(), 1024, [&](size_t i, unsigned w) {
+            const Function& f = fns.at(i);
+            const auto brokenBy = [&](VA to) { const size_t t = fns.indexOf(to); return t == FunctionMap::kNone || fns.at(t).noreturn ? 0u : broken[t]; };
+            if (std::none_of(f.callees.begin(), f.callees.end(), [&](VA c) { return brokenBy(c) != 0; })) return;
+            u32 left = 0;
+            for (const BasicBlock& from : f.blocks)
+                for (u32 c = from.firstInsn; c < from.firstInsn + from.insnCount; ++c) {
+                    const u32 mask = f.insns[c].isCall() && f.insns[c].hasTarget ? brokenBy(f.insns[c].target) : 0;
+                    if (!mask) continue;
+                    u32 used = 0;
+                    std::vector<u32> seen(f.blocks.size(), 0);
+                    std::vector<std::pair<u32, u32>> open;
+                    const auto run = [&](const BasicBlock& b, u32 k, u32 m) {
+                        ZydisDecodedInstruction d;
+                        ZydisDecodedOperand o[ZYDIS_MAX_OPERAND_COUNT];
+                        for (; k < b.firstInsn + b.insnCount && m; ++k) {
+                            const Instruction& in = f.insns[k];
+                            if (in.isReturn()) { left |= m; return; }
+                            if (in.isCall()) { if (in.hasTarget) m &= ~brokenBy(in.target); continue; }
+                            if (in.mnemonic == ZYDIS_MNEMONIC_NOP || !workers_[w]->dis.reDecode(in, d, o)) continue;
+                            const Effects x = effectsOf(workers_[w]->args, d, o);
+                            used |= x.read & m;
+                            m &= ~(x.read | x.written);
+                        }
+                        if (m) for (const VA s : b.succs) if (const size_t t = f.blockIndex(s); t != Function::kNoBlock && m & ~seen[t]) { seen[t] |= m; open.push_back({static_cast<u32>(t), m}); }
+                    };
+                    run(from, c + 1, mask);
+                    while (!open.empty()) {
+                        const auto [t, m] = open.back();
+                        open.pop_back();
+                        run(f.blocks[t], f.blocks[t].firstInsn, m);
+                    }
+                    if (used) { std::lock_guard<std::mutex> hold(lock); found.push_back({static_cast<u32>(fns.indexOf(f.insns[c].target)), used}); }
+                }
+            left &= abi.kept() & ~f.savedMask & ~broken[i];
+            if (left) { std::lock_guard<std::mutex> hold(lock); leaks.push_back({static_cast<u32>(i), left}); }
+        });
+        for (const auto& [t, m] : found) read[t] |= m;
+        more = false;
+        for (const auto& [i, m] : leaks) if (m & ~broken[i]) { broken[i] |= m; more = true; }
+    }
+    for (size_t i = 0; i < read.size(); ++i) if (read[i]) { fns.at(i).outMask |= read[i]; todo.push_back(static_cast<u32>(i)); }
+    const std::function<bool(u32, int, int)> writes = [&](u32 i, int reg, int depth) {
+        const Function& f = fns.at(i);
+        if (writes_[i] >> reg & 1) return true;
+        if (depth > 3 || !(f.clobbers >> reg & 1)) return false;
+        const auto in = [&](VA to) { const size_t t = fns.indexOf(to); return t != FunctionMap::kNone && t != i && !fns.at(t).noreturn && writes(static_cast<u32>(t), reg, depth + 1); };
+        return std::any_of(f.callees.begin(), f.callees.end(), in) || (!f.insns.empty() && f.insns.back().isUncondJump() && f.insns.back().hasTarget && !f.block(f.insns.back().target) && in(f.insns.back().target));
+    };
+    const auto give = [&](VA to, u32 mask) {
+        for (int hop = 0; hop < 5; ++hop) {
+            const size_t i = fns.indexOf(to);
+            if (i == FunctionMap::kNone) return;
+            Function& f = fns.at(i);
+            u32 kept = 0;
+            for (int r = 0; r < 32; ++r) if (mask >> r & 1 && (abi.kept() >> r & 1 ? broken[i] >> r & 1 : writes(static_cast<u32>(i), r, 0))) kept |= 1u << r;
+            if (kept & ~f.outMask) { f.outMask |= kept; todo.push_back(static_cast<u32>(i)); }
+            if (!f.thunk || !f.jump().hasTarget) return;
+            to = f.jump().target;
+        }
+    };
+    for (const auto& w : workers_) for (const Pass& p : w->handed) if (p.mask) give(p.to, abi.places(p.mask));
+    ZydisDecodedInstruction d;
+    ZydisDecodedOperand o[ZYDIS_MAX_OPERAND_COUNT];
+    while (!todo.empty()) {
+        const Function& f = fns.at(todo.back());
+        todo.pop_back();
+        if (f.thunk) continue;
+        for (const BasicBlock& b : f.blocks) {
+            const Instruction& last = f.insns[b.firstInsn + b.insnCount - 1];
+            if (last.isUncondJump() && last.hasTarget && !f.block(last.target)) { give(last.target, f.outMask); continue; }
+            if (!last.isReturn()) continue;
+            u32 left = f.outMask;
+            for (u32 k = b.firstInsn + b.insnCount; k-- > b.firstInsn && left;) {
+                const Instruction& in = f.insns[k];
+                if (in.isCall()) { if (in.hasTarget) give(in.target, left); break; }
+                if (workers_[0]->dis.reDecode(in, d, o)) left &= ~effectsOf(workers_[0]->args, d, o).written;
+            }
+        }
+    }
+}
+
 std::pair<u16, u16> Analyzer::givenAt(const Function& f, size_t call, Worker& w) const {
     u16 set = 0, read = 0, wrote = 0;
     ZydisDecodedInstruction d;
@@ -2185,10 +2334,46 @@ void Analyzer::spreadFacts() {
         spread();
     }
 
+    if (const u16 extras = abi.extras()) {
+        std::vector<u32> open;
+        for (u32 i = 0; i < facts.size(); ++i) if (facts[i].args & extras) open.push_back(i);
+        std::vector<u16> valid(facts.size(), 0);
+        pool_.parallelWork(0, open.size(), 16, [&](size_t n, unsigned w) {
+            const u32 t = open[n];
+            const VA entry = fns.at(t).entry;
+            const auto from = links.to(t);
+            u16 some = 0, against = 0, open = 0;
+            int sites = 0;
+            for (size_t k = 0; k < from.size() && sites < 48; ++k) {
+                if (!from[k].call) continue;
+                const Function& f = fns.at(from[k].from);
+                for (size_t c = 0; c < f.insns.size() && sites < 48; ++c) {
+                    if (f.insns[c].target != entry || !f.insns[c].hasTarget || !(f.insns[c].isCall() || f.insns[c].isUncondJump())) continue;
+                    ++sites;
+                    const auto [set, lost] = givenAt(f, c, *workers_[w]);
+                    some |= set;
+                    against |= lost;
+                    open |= static_cast<u16>(~lost);
+                }
+            }
+            valid[t] = facts[t].args & extras & (sites ? (some & ~against) | (open & 0xFF) : extras);
+        });
+        for (bool more = true; more;) {
+            more = false;
+            for (const u32 t : open)
+                for (const Links::Link& l : links.to(t))
+                    if (const u16 now = valid[t] | (valid[l.from] & l.mask & facts[t].args & extras); now != valid[t]) { valid[t] = now; more = true; }
+        }
+        for (const u32 t : open) facts[t].args &= ~(extras & ~valid[t]);
+    }
+
+    writes_.assign(fns.size(), 0);
     pool_.parallelFor(0, fns.size(), [&](size_t i) {
         Function& f = fns.at(i);
-        f.argMask = facts[i].args;
+        f.argMask = facts[i].args & abi.all();
+        f.inMask |= abi.places(facts[i].args & abi.extras());
         f.argPass = facts[i].pass;
+        writes_[i] = f.clobbers;
         f.clobbers = facts[i].clobbers;
     });
 }
@@ -2470,6 +2655,7 @@ std::vector<VA> Analyzer::rebuild(const std::vector<u32>& which, Items& items) {
         for (u32 k = 0; k < it->refsCount; ++k) w.xrefs[it->refs + k].to = ~0u;
         for (u32 k = 0; k < it->passesCount; ++k) w.passes[it->passes + k].mask = 0;
         for (u32 k = 0; k < it->usedCount; ++k) w.used[it->used + k] = 0;
+        for (u32 k = 0; k < it->handedCount; ++k) w.handed[it->handed + k].mask = 0;
         for (u32 k = 0; k < it->tailsCount; ++k) w.tails[it->tails + k].second = 0;
     }
     retired_ = true;
@@ -2753,6 +2939,7 @@ AnalyzerStats Analyzer::run() {
     }
     keepRefs();
     spreadFacts();
+    findHanded();
     findExits();
     findEmptyReturns(items);
     if (img.is64() && !img.isUnix())

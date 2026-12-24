@@ -746,9 +746,10 @@ Printer::Text Printer::var(const ExprPtr& e, Hint h, int trunc) {
         if (!e->fp && types_.scalar(p.back().type) && types_.size(p.back().type) > (u64)e->w) return {piece(low, (int)types_.size(p.back().type), 0, e->w, h), 16, CType{e->w, false, true}};
         return {"*(" + memName(e->w, h, e->fp) + " *)&" + low, 15, CType{e->w, e->fp, !e->fp}};
     }
-    if (n.t.w == 16 && n.t.vec && e->fp && !e->soft && (e->w == 4 || e->w == 8)) {
+    const char vec = n.t.vec ? n.t.vec : n.t.w == 16 && n.t.fp && !n.t.ty ? 's' : 0;
+    if (n.t.w == 16 && vec && e->fp && (!e->soft || !n.t.vec) && (e->w == 4 || e->w == 8)) {
         const char k = e->w == 4 ? 's' : 'd';
-        const std::string x = n.t.vec == k ? n.s : std::string("_mm_cast") + (n.t.vec == 's' ? "ps" : n.t.vec == 'd' ? "pd" : "si128") + (k == 's' ? "_ps(" : "_pd(") + n.s + ")";
+        const std::string x = vec == k ? n.s : std::string("_mm_cast") + (vec == 's' ? "ps" : vec == 'd' ? "pd" : "si128") + (k == 's' ? "_ps(" : "_pd(") + n.s + ")";
         return {(k == 's' ? "_mm_cvtss_f32(" : "_mm_cvtsd_f64(") + x + ")", 16, CType{e->w, true}};
     }
     if (n.t.fp && !e->fp && !e->soft && !e->plain && n.t.w == e->w && e->w <= 8) return {bitsOf(n.s, e->w), e->w == 4 ? 16 : 15, CType{e->w, false, true}};
@@ -1423,6 +1424,11 @@ static std::string asVector(const std::string& s, char vec) {
 }
 
 Printer::Text Printer::into(const ExprPtr& e, const CType& to) {
+    if (to.w == 16 && to.fp && !to.vec && !to.ty) {
+        CType as{16};
+        as.vec = 's';
+        return into(e, as);
+    }
     if (to.w == 16 && !to.ty && (to.vec == 's' || to.vec == 'd') && e->k == EK::Load && e->w == 16) {
         const Text x = load(e->a[0], 16, false, kAny);
         const bool global = e->a[0]->k == EK::Const && x.prec == 16 && x.s.find('[') == std::string::npos;
@@ -1580,6 +1586,11 @@ std::string Printer::statement(const Stmt& s) {
     switch (s.k) {
         case SK::Assign: return assign(s) + ";";
         case SK::Call:
+            if (s.e->k == EK::Intrin && s.e->name.compare(0, 6, "__set_") == 0) {
+                CType to{s.e->w};
+                if (to.w == 16) to.vec = 'i';
+                return s.e->name.substr(5) + " = " + into(s.e->a[0], to).s + ";";
+            }
             if (throws(s)) if (const std::string t = thrown(s); !t.empty()) return t;
             if (s.def >= 0) return assign(s) + ";";
             return (s.e->k == EK::Call ? call(s.e, false) : expr(s.e)).s + ";";

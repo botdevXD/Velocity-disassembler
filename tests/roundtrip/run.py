@@ -17,7 +17,12 @@ def cl(args):
     return r.returncode, r.stdout + r.stderr
 src = os.path.join(here, 'subject.c')
 names = re.findall(r'(\bt_\w+)\(', open(src).read()); names = list(dict.fromkeys(names))
-rc, out = cl(f'/O2 {"/GS" if gs else "/GS-"} /LD /MT {"/Zi" if pdb else ""} "{src}" /Fe:subject.dll' + (' /link /DEBUG /OPT:REF,ICF' if pdb else ''))
+odd = arch == 'x64' and not basic
+if odd:
+    r = run(['ml64', '/nologo', '/c', '/Foodd.obj', os.path.join(here, 'odd.asm')], shell=True)
+    if r.returncode: sys.exit(r.stdout + r.stderr)
+    names.append('t_odd')
+rc, out = cl(f'/O2 {"/GS" if gs else "/GS-"} /LD /MT {"/Zi" if pdb else ""} "{src}" {"odd.obj" if odd else ""} /Fe:subject.dll' + (' /link' if pdb or odd else '') + (' /EXPORT:t_odd' if odd else '') + (' /DEBUG /OPT:REF,ICF' if pdb else ''))
 if rc: sys.exit(out)
 r = run([velocity_dism, 'subject.dll', '--decompile-exports'] + (['--pdb', 'subject.pdb'] if pdb else []))
 text = r.stdout[r.stdout.index('// args'):] if '// args' in r.stdout else ''

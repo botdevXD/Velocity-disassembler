@@ -22,11 +22,15 @@ int regOf(ZydisRegister r) { return r >= ZYDIS_REGISTER_EAX && r <= ZYDIS_REGIST
 }
 
 bool stackProbe(const Image& img, VA target) {
-    if (img.is64()) return false;
     const auto code = [&](VA va) { return img.isExecutableVA(va) && img.isExecutableVA(va + 24) ? img.ptrFromRVA(img.vaToRVA(va)) : nullptr; };
     const u8* p = code(target);
-    if (p && p[0] == 0xE9) p = code(static_cast<u32>(target + 5 + *reinterpret_cast<const i32*>(p + 1)));
+    if (p && p[0] == 0xE9) p = code(img.is64() ? target + 5 + static_cast<i64>(*reinterpret_cast<const i32*>(p + 1)) : static_cast<u32>(target + 5 + *reinterpret_cast<const i32*>(p + 1)));
     if (!p) return false;
+    if (img.is64()) {
+        static constexpr u8 kWide[] = {0x48, 0x83, 0xEC, 0x10, 0x4C, 0x89, 0x14, 0x24, 0x4C, 0x89, 0x5C, 0x24, 0x08, 0x4D, 0x33, 0xDB};
+        static constexpr u8 kGcc[] = {0x51, 0x50, 0x48, 0x3D, 0x00, 0x10, 0x00, 0x00, 0x48, 0x8D, 0x4C, 0x24, 0x18, 0x72};
+        return std::equal(std::begin(kWide), std::end(kWide), p) || std::equal(std::begin(kGcc), std::end(kGcc), p);
+    }
     static constexpr u8 kNew[] = {0x51, 0x8D, 0x4C, 0x24, 0x04, 0x2B, 0xC8, 0x1B, 0xC0, 0xF7, 0xD0, 0x23, 0xC8};
     static constexpr u8 kAligned[] = {0x51, 0x8D, 0x4C, 0x24, 0x08, 0x2B, 0xC8, 0x83, 0xE1};
     static constexpr u8 kOld[] = {0x51, 0x3D, 0x00, 0x10, 0x00, 0x00, 0x8D, 0x4C, 0x24, 0x08, 0x72};

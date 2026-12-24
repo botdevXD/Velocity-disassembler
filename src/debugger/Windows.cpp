@@ -542,6 +542,11 @@ struct Windows : Debugger::Impl {
         c.store(t.h);
     }
 
+    bool wasOurs(u64 at) const {
+        u8 now = 0;
+        return removed.count(at) && rawRead(at, &now, 1) == 1 && now != 0xCC;
+    }
+
     DWORD breakAt(u32 id, Task& t, u64 at, Stop& s, Lock& lock) {
         if (lift.thread && lift.thread != id && lift.address == at) { moveIp(t, at); return DBG_CONTINUE; }
         if (planted.count(at) && lift.thread != id) {
@@ -552,8 +557,7 @@ struct Windows : Debugger::Impl {
             beginLift(id, at);
             return DBG_CONTINUE;
         }
-        u8 now = 0;
-        if (removed.count(at) && rawRead(at, &now, 1) == 1 && now != 0xCC) { moveIp(t, at); if (t.stepping) setTrap(t, true); return DBG_CONTINUE; }
+        if (wasOurs(at)) { moveIp(t, at); if (t.stepping) setTrap(t, true); return DBG_CONTINUE; }
         if (systemBreaks > 0) {
             --systemBreaks;
             if (isAttached && !stops) {
@@ -610,9 +614,10 @@ struct Windows : Debugger::Impl {
         }
         disarm();
         for (u32 id : held) if (const auto t = tasks.find(id); t != tasks.end()) ResumeThread(t->second.h);
-        const ULONGLONG last = GetTickCount64() + 1000;
+        const ULONGLONG from = GetTickCount64();
+        const auto within = [&](ULONGLONG ms) { return GetTickCount64() - from < ms; };
         int quiet = 0;
-        for (DEBUG_EVENT ev{}; quiet < 3 || (!owed.empty() && GetTickCount64() < last);) {
+        for (DEBUG_EVENT ev{}; (quiet < 3 && within(200)) || (!owed.empty() && within(1000));) {
             if (!WaitForDebugEvent(&ev, 1)) { ++quiet; continue; }
             quiet = 0;
             if (ev.dwDebugEventCode == EXCEPTION_DEBUG_EVENT || ev.dwDebugEventCode == EXIT_THREAD_DEBUG_EVENT) owed.erase(ev.dwThreadId);
@@ -622,7 +627,7 @@ struct Windows : Debugger::Impl {
                 const u64 at = (u64)(uintptr_t)r.ExceptionAddress;
                 const auto t = tasks.find(ev.dwThreadId);
                 const bool brk = r.ExceptionCode == kBreak || r.ExceptionCode == kBreak32;
-                if (brk && removed.count(at) && t != tasks.end()) moveIp(t->second, at);
+                if (brk && wasOurs(at) && t != tasks.end()) moveIp(t->second, at);
                 else if (!brk && r.ExceptionCode != kStep && r.ExceptionCode != kStep32) answer = DBG_EXCEPTION_NOT_HANDLED;
             } else {
                 const bool over = ev.dwDebugEventCode == EXIT_PROCESS_DEBUG_EVENT;

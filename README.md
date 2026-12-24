@@ -32,6 +32,7 @@ You get two programs:
 - Up to three views side by side, with panels you can dock where you like. The linear view and the pseudocode follow each other's cursor
 - Line numbers in the pseudocode
 - `try`/`catch` in Windows, Mac and Linux programs, and `__try`/`__except`/`__finally` in Windows programs, with the code of the handlers and the type they catch
+- Hand-written code that passes values in unusual registers, like AES and SHA routines: they show up by name in the function and where it is called, for example `_XMM2 = ...` and `v5 = _XMM2`
 - Object unwinding: the destructors that only run when an exception passes, as `__wind { ... } __unwind { ... }` like in IDA. Turn it off with **View > Show object unwinding**, or with `--no-unwinds` on the command line
 - Panels for functions, imports, exports, strings, C++ class names from RTTI, segments, references, raw bytes and the structures a function uses
 

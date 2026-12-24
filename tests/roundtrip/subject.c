@@ -245,3 +245,42 @@ T int  t_picks(int k, int v) {
     return v + k;
 }
 T int  t_same(const char* a, const char* b, int w) { if (w & 1) return !strcmp(a, b); return strcmp(a, b) < 0 ? 5 : w; }
+#if defined(__linux__) && defined(__x86_64__)
+__asm__(R"(
+.intel_syntax noprefix
+.text
+.type odd_core, @function
+odd_core:
+1:
+    paddd   xmm10, xmm9
+    pxor    xmm9, xmm10
+    pshufd  xmm9, xmm9, 0x39
+    lea     r11, [r11 + r11 * 2 + 7]
+    dec     r10d
+    jnz     1b
+    movdqa  xmm1, xmm10
+    lea     rbx, [r11 + 5]
+    mov     r8, r11
+    ret
+.size odd_core, . - odd_core
+.globl t_odd
+.type t_odd, @function
+t_odd:
+    push    rbx
+    movdqu  xmm10, [rdi]
+    movdqu  xmm9, [rdi + 16]
+    movsxd  r11, esi
+    mov     r10d, esi
+    and     r10d, 7
+    inc     r10d
+    call    odd_core
+    movdqu  [rdi], xmm1
+    movdqu  [rdi + 48], xmm9
+    mov     [rdi + 64], rbx
+    mov     eax, r8d
+    pop     rbx
+    ret
+.size t_odd, . - t_odd
+.att_syntax
+)");
+#endif
