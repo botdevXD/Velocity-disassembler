@@ -75,10 +75,14 @@ file(GLOB_RECURSE VELOCITY_DISM_CORE_SOURCES CONFIGURE_DEPENDS
 list(FILTER VELOCITY_DISM_CORE_SOURCES EXCLUDE REGEX ".*/app/.*")
 list(FILTER VELOCITY_DISM_CORE_SOURCES EXCLUDE REGEX ".*/gui/.*")
 if(WIN32)
-  list(FILTER VELOCITY_DISM_CORE_SOURCES EXCLUDE REGEX ".*/debugger/None.cpp")
+  set(DEBUGGER_SOURCE Windows)
+elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$" AND CMAKE_SIZEOF_VOID_P EQUAL 8)
+  set(DEBUGGER_SOURCE Linux)
 else()
-  list(FILTER VELOCITY_DISM_CORE_SOURCES EXCLUDE REGEX ".*/debugger/Debugger.cpp")
+  set(DEBUGGER_SOURCE None)
 endif()
+list(FILTER VELOCITY_DISM_CORE_SOURCES EXCLUDE REGEX ".*/debugger/(Windows|Linux|None).cpp")
+list(APPEND VELOCITY_DISM_CORE_SOURCES "${CMAKE_SOURCE_DIR}/src/debugger/${DEBUGGER_SOURCE}.cpp")
 
 add_library(velocity_dism_core STATIC ${VELOCITY_DISM_CORE_SOURCES})
 target_include_directories(velocity_dism_core PUBLIC "${CMAKE_SOURCE_DIR}/src")
@@ -180,18 +184,29 @@ endif()
 set_target_properties(gui_check PROPERTIES
   RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 
-if(WIN32)
+if(NOT DEBUGGER_SOURCE STREQUAL "None")
   add_executable(debugger_target EXCLUDE_FROM_ALL "${CMAKE_SOURCE_DIR}/tests/debugger/target.cpp")
-  target_compile_options(debugger_target PRIVATE /GS-)
   set_target_properties(debugger_target PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+  if(WIN32)
+    target_compile_options(debugger_target PRIVATE /GS-)
+  else()
+    target_link_libraries(debugger_target PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
+    add_library(debugger_library MODULE EXCLUDE_FROM_ALL "${CMAKE_SOURCE_DIR}/tests/debugger/target.cpp")
+    target_compile_definitions(debugger_library PRIVATE LIBRARY)
+    set_target_properties(debugger_library PROPERTIES PREFIX "" OUTPUT_NAME debugger_target
+      LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+    add_dependencies(debugger_target debugger_library)
+  endif()
   add_executable(debugger_check EXCLUDE_FROM_ALL "${CMAKE_SOURCE_DIR}/tests/debugger/check.cpp")
   target_link_libraries(debugger_check PRIVATE velocity_dism_core)
   add_dependencies(debugger_check debugger_target)
   set_target_properties(debugger_check PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
   add_dependencies(gui_check debugger_target)
+endif()
 
+if(WIN32)
   add_executable(same_check EXCLUDE_FROM_ALL "${CMAKE_SOURCE_DIR}/tests/same/check.cpp")
   target_link_libraries(same_check PRIVATE velocity_dism_core)
   set_target_properties(same_check PROPERTIES

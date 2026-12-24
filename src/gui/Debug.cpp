@@ -29,6 +29,14 @@ debugger::Debugger& debug() {
 
 namespace {
 
+#ifdef _WIN32
+constexpr Format      kNative = Format::PE;
+constexpr const char *kLoaded = "DLL", *kSystem = "Windows", *kPathHint = "Path of the .exe";
+#else
+constexpr Format      kNative = Format::Elf;
+constexpr const char *kLoaded = "library", *kSystem = "Linux", *kPathHint = "Path of the program";
+#endif
+
 enum Page { kCode, kCalls, kPoints, kThreads, kModules, kMemory, kLog };
 
 struct Shot {
@@ -434,7 +442,7 @@ void drawThreads() {
         c.put(at.empty() ? hex(t.ip) : at, localOf(t.ip) ? col::kText : col::kDim, 330);
         c.put(t.name.empty() ? t.main ? "Main thread" : "" : t.name, t.name.empty() ? col::kFaint : col::kText2, 160);
         const std::string from = nameLive(t.start);
-        c.put(from.empty() ? hex(t.start) : from, col::kDim);
+        c.put(!t.start ? "" : from.empty() ? hex(t.start) : from, col::kDim);
     });
     if (hit.clicked >= 0 && g_shot.state == State::Stopped) selectThread(all[(size_t)hit.clicked].id);
 }
@@ -632,8 +640,12 @@ void drawLog() {
     static size_t seen = 0;
     static std::vector<std::string> lines;
     if (const size_t n = debug().logged(); n != seen) { seen = n; lines = debug().log(0); g_listLog.top = (ImS64)lines.size(); }
-    if (lines.empty()) { hint("Loaded files, exceptions and the program's debug texts show up here."); return; }
-    list("log", g_listLog, (ImS64)lines.size(), rowTall(), ImGui::GetContentRegionAvail(), [&](ImS64 i, ImVec2 a, ImVec2 b, bool over) {
+    const bool talks = debug().console();
+    if (lines.empty() && !talks) { hint("Loaded files, exceptions and the program's debug texts show up here."); return; }
+    ImVec2 room = ImGui::GetContentRegionAvail();
+    const float bar = std::floor(px(30));
+    if (talks) room.y = std::max(px(20), room.y - bar);
+    list("log", g_listLog, (ImS64)lines.size(), rowTall(), room, [&](ImS64 i, ImVec2 a, ImVec2 b, bool over) {
         const std::string& s = lines[(size_t)i];
         if (over || i == g_listLog.cursor) ImGui::GetWindowDrawList()->AddRectFilled(a, b, over ? col::kHeader : col::kSelect);
         Cells(a, b).put(s, s.rfind("Program: ", 0) == 0 ? col::kGreen : s.rfind("Loaded ", 0) == 0 || s.rfind("Unloaded ", 0) == 0 ? col::kDim : col::kText);
@@ -645,6 +657,20 @@ void drawLog() {
         if (ImGui::MenuItem("Clear")) debug().clearLog();
         ImGui::EndPopup();
     }
+    if (!talks) return;
+    static char typed[1024] = "";
+    static bool again = false;
+    FontScope f(fonts.mono, 12);
+    ImGui::SetCursorPos(ImVec2(ImGui::GetCursorPosX() + px(8), ImGui::GetCursorPosY() + px(3)));
+    ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - px(8));
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(px(8), px(4)));
+    if (std::exchange(again, false)) ImGui::SetKeyboardFocusHere();
+    if (ImGui::InputTextWithHint("##typed", "Type here and press Enter to send a line to the program", typed, sizeof typed, ImGuiInputTextFlags_EnterReturnsTrue)) {
+        debug().type(typed);
+        typed[0] = 0;
+        again = true;
+    }
+    ImGui::PopStyleVar();
 }
 
 void drawMain() {
@@ -889,9 +915,8 @@ bool enter() { return !ImGui::IsAnyItemActive() && (ImGui::IsKeyPressed(ImGuiKey
 
 Identity identity() {
     Identity id;
-    if (!g.image || g.image->format() != Format::PE) return id;
+    if (!g.image || g.image->format() != kNative) return id;
     id.file = pathUtf8(fileOf(g.sourcePath));
-    Headers h;
     const Reader read = [](u64 at, void* to, size_t n) {
         const u64 size = g.image->imageSize();
         if (at >= size) return (size_t)0;
@@ -899,7 +924,13 @@ Identity identity() {
         std::memcpy(to, g.image->imageData() + at, n);
         return n;
     };
+#ifdef _WIN32
+    Headers h;
     if (readHeaders(read, 0, h)) { id.stamp = h.stamp; id.size = h.size; }
+#else
+    elf::Headers h;
+    if (elf::readHeaders(read, 0, h)) { id.stamp = h.stamp; id.size = (u32)h.size; }
+#endif
     return id;
 }
 
@@ -937,7 +968,7 @@ std::string describe(u64 v) {
     return g_known.values[v] = about(v);
 }
 
-std::optional<u64> parseLive(const std::string& text) {
+std::optional<u64> parseLive(const std::string& text, bool exact) {
     u64 sum = 0;
     bool any = false, minus = false;
     size_t at = 0;
@@ -965,7 +996,7 @@ std::optional<u64> parseLive(const std::string& text) {
         at = end + 1;
     }
     u8 b = 0;
-    if (any && debug().read(sum, &b, 1) != 1) if (const auto live = liveOf(sum)) return live;
+    if (any && !exact && debug().read(sum, &b, 1) != 1) if (const auto live = liveOf(sum)) return live;
     return any ? std::optional<u64>(sum) : std::nullopt;
 }
 
@@ -1018,7 +1049,7 @@ void loadBreakpoints(const std::vector<analysis::Database::Point>& all) {
 void debugOpened() {
     debug().setIdentity(identity());
     loadBreakpoints({});
-    const std::string path = g.image->format() == Format::PE && !g.image->isDll() ? pathUtf8(g.sourcePath) : "";
+    const std::string path = g.image->format() == kNative && !g.image->isDll() ? pathUtf8(g.sourcePath) : "";
     if (g_launchFor == g.sourcePath) return;
     g_launch = {};
     g_launchFor = g.sourcePath;
@@ -1193,11 +1224,11 @@ void drawDebugStart() {
     static std::string why;
     if (g_startOpen) { g_startOpen = false; why.clear(); ImGui::OpenPopup("Start a program"); }
     if (!dialog("Start a program", 520)) return;
-    if (g.image && g.image->format() != Format::PE) colored(std::string("The open file is for ") + (g.image->format() == Format::Elf ? "Linux" : "a Mac") + ", only Windows programs can be debugged here.", col::kOrange);
-    else if (g.image && g.image->isDll()) colored("The open file is a DLL. Choose the program that loads it.", col::kDim);
+    if (g.image && g.image->format() != kNative) colored(std::string("The open file is for ") + (g.image->format() == Format::PE ? "Windows" : g.image->format() == Format::Elf ? "Linux" : "a Mac") + ", only " + kSystem + " programs can be debugged here.", col::kOrange);
+    else if (g.image && g.image->isDll()) colored(std::string("The open file is a ") + kLoaded + ". Choose the program that loads it.", col::kDim);
     const bool first = ImGui::IsWindowAppearing(), known = g_launch.path[0] != 0;
     bool ok = !first && enter();
-    ok |= field("##path", "Program", "Path of the .exe", g_launch.path, sizeof g_launch.path, first && !known, 92);
+    ok |= field("##path", "Program", kPathHint, g_launch.path, sizeof g_launch.path, first && !known, 92);
     ImGui::SameLine();
     if (pushButton("Browse...", false, 84)) if (const std::string p = askProgram(); !p.empty()) std::snprintf(g_launch.path, sizeof g_launch.path, "%s", pathUtf8(p).c_str());
     ok |= field("##arguments", "Arguments", "None", g_launch.arguments, sizeof g_launch.arguments, first && known);
@@ -1287,7 +1318,7 @@ void drawDebugEdit() {
     else if (ok) {
         std::string err;
         if (e.what == Edit::Register) {
-            const auto v = parseLive(e.text);
+            const auto v = parseLive(e.text, true);
             if (!v) err = "That isn't a value";
             else debug().setRegister(e.thread, e.index, *v, err);
         } else {

@@ -64,6 +64,20 @@ const Module* moduleAt(const std::vector<Module>& all, u64 address) {
     return nullptr;
 }
 
+bool afterCall(const Reader& read, const std::vector<Module>& modules, u64 to) {
+    if (!moduleAt(modules, to)) return false;
+    u8 b[7] = {};
+    if (read(to - 7, b, 7) != 7) return false;
+    if (b[2] == 0xE8) return true;
+    for (int n = 2; n <= 7; ++n) {
+        if (b[7 - n] != 0xFF || (b[8 - n] >> 3 & 7) != 2) continue;
+        const int mod = b[8 - n] >> 6, rm = b[8 - n] & 7;
+        const int size = 2 + (mod != 3 && rm == 4) + (mod == 1 ? 1 : mod == 2 || (!mod && rm == 5) ? 4 : 0);
+        if (size == n) return true;
+    }
+    return false;
+}
+
 namespace {
 
 struct Cpu { u64 r[16]; u64 ip; };
@@ -194,20 +208,6 @@ bool unwind(const Reader& read, const std::vector<Module>& modules, Cpu& c, bool
             return popInto(read, c, c.ip);
         }
         if (!take(read, m->base + e.info + 4 + 2ull * ((count + 1) & ~1u), e)) return false;
-    }
-    return false;
-}
-
-bool afterCall(const Reader& read, const std::vector<Module>& modules, u64 to) {
-    if (!moduleAt(modules, to)) return false;
-    u8 b[7] = {};
-    if (read(to - 7, b, 7) != 7) return false;
-    if (b[2] == 0xE8) return true;
-    for (int n = 2; n <= 7; ++n) {
-        if (b[7 - n] != 0xFF || (b[8 - n] >> 3 & 7) != 2) continue;
-        const int mod = b[8 - n] >> 6, rm = b[8 - n] & 7;
-        const int size = 2 + (mod != 3 && rm == 4) + (mod == 1 ? 1 : mod == 2 || (!mod && rm == 5) ? 4 : 0);
-        if (size == n) return true;
     }
     return false;
 }

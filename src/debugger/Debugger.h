@@ -145,9 +145,12 @@ public:
     std::vector<std::string> log(size_t from) const;
     size_t logged() const;
     void   clearLog();
+    bool   console() const;
+    void   type(const std::string& line);
+
+    struct Impl;
 
 private:
-    struct Impl;
     std::unique_ptr<Impl> d;
 };
 

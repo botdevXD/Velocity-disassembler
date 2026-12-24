@@ -8,6 +8,7 @@
 #include <dlfcn.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #endif
 #include <atomic>
@@ -1594,6 +1595,36 @@ static std::string g_target;
 static unsigned    g_process = 0;
 
 #ifdef _WIN32
+constexpr int         kEnded = 1, kRaised = 312;
+constexpr const char* kFaultText = "Access violation";
+struct Other {
+    PROCESS_INFORMATION p{};
+    bool start(const std::string& path, const std::string& arguments) {
+        STARTUPINFOA si{};
+        si.cb = sizeof si;
+        std::string line = "\"" + path + "\" " + arguments;
+        return CreateProcessA(nullptr, line.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &p) != 0;
+    }
+    unsigned id() const { return p.dwProcessId; }
+    bool runs() const { return WaitForSingleObject(p.hProcess, 100) == WAIT_TIMEOUT; }
+    ~Other() { TerminateProcess(p.hProcess, 0); CloseHandle(p.hThread); CloseHandle(p.hProcess); }
+};
+#else
+constexpr int         kEnded = 128 + SIGKILL, kRaised = 312 & 0xFF;
+constexpr const char* kFaultText = "SIGSEGV";
+struct Other {
+    pid_t p = 0;
+    bool start(const std::string& path, const std::string& arguments) {
+        p = fork();
+        if (!p) { execl(path.c_str(), path.c_str(), arguments.c_str(), nullptr); _exit(127); }
+        return p > 0;
+    }
+    unsigned id() const { return (unsigned)p; }
+    bool runs() { Sleep(100); if (waitpid(p, nullptr, WNOHANG) == p) p = 0; return p != 0; }
+    ~Other() { if (p > 0) { kill(p, SIGKILL); waitpid(p, nullptr, 0); } }
+};
+#endif
+
 static void debugging() {
     using debugger::State;
     using debugger::Why;
@@ -1674,9 +1705,9 @@ static void debugging() {
     const auto regs = debug().registers(debug().stop().thread);
     if (!need(regs.has_value(), "no registers")) return;
     const u64 live = liveOf(outer).value_or(0), sp = regs->general[debugger::kSp];
-    need(regs->ip == live && localOf(live) == outer && !localOf(sp) && !liveOf(1), "wrong addresses");
+    need(regs->ip == live && localOf(live) == outer && !localOf(sp) && liveOf(1).has_value() == g.image->vaInImage(1), "wrong addresses");
     need(describe(live) == "outer" && describe(live + 4) == "outer+4" && describe(5).empty(), "describes it as " + describe(live));
-    need(parseLive("outer") == live && parseLive(regs->x64 ? "rsp+8" : "ESP + 8") == sp + 8 && parseLive("0x10-8") == 8 && !parseLive("nothing here") && !parseLive("") && !parseLive("5+"), "addresses in words are wrong");
+    need(parseLive("outer") == live && parseLive(regs->x64 ? "rsp+8" : "ESP + 8") == sp + 8 && parseLive("0x10-8", true) == 8 && parseLive("0x10-8") == liveOf(8).value_or(8) && !parseLive("nothing here") && !parseLive("") && !parseLive("5+"), "addresses in words are wrong");
     size_t lines = 0, seen = 0;
     for (; lines < 60 && debugStopped(); ++lines) {
         const auto now = debug().registers(debug().stop().thread);
@@ -1733,7 +1764,7 @@ static void debugging() {
     need(again.size() == points.size() && !again.empty() && again[0].at == points[0].at && again[0].on == points[0].on, "the breakpoints aren't in the database");
     need(debugStopped() && debug().program() && liveOf(outer) == live, "the running program is lost after opening the database");
     key(ImGuiKey_F2, true);
-    over(1);
+    over(kEnded);
 
     for (const auto& b : debug().breakpoints()) debug().remove(b.id);
     draw(2);
@@ -1789,7 +1820,7 @@ static void debugging() {
                 for (int i = 0; i < 6 && debugStopped() && debug().stop().why != Why::Breakpoint; ++i) { key(ImGuiKey_F9); if (!wait(true, "the catch")) break; }
                 need(debug().stop().why == Why::Breakpoint && g.selectedFuncVA == throwing && pseudocodeMark(rowOf("catch") < 0 ? 0 : in).here, "it isn't shown in the catch");
                 key(ImGuiKey_F2, true);
-                over(1);
+                over(kEnded);
             }
             for (const auto& b : debug().breakpoints()) debug().remove(b.id);
             draw(2);
@@ -1799,9 +1830,9 @@ static void debugging() {
     draw(2);
     if (start("raising")) {
         key(ImGuiKey_F9);
-        if (wait(true, "an exception")) need(debug().stop().why == Why::Exception && g.status.find("Access violation") != std::string::npos, "no exception");
+        if (wait(true, "an exception")) need(debug().stop().why == Why::Exception && g.status.find(kFaultText) != std::string::npos, "no exception");
         key(ImGuiKey_F9);
-        over(312);
+        over(kRaised);
     }
     if (start("values")) {
         jumpTo(value, true, true);
@@ -1823,12 +1854,23 @@ static void debugging() {
         over(57);
     }
 
-    STARTUPINFOA si{};
-    si.cb = sizeof si;
-    PROCESS_INFORMATION p{};
-    std::string line = "\"" + g_target + "\" beats";
-    if (need(CreateProcessA(nullptr, line.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &p) != 0, "the target doesn't start")) {
-        g_process = p.dwProcessId;
+#ifndef _WIN32
+    if (start("talks")) {
+        click(windowAt("Debugger", 6.5f / 7, 42), 0);
+        key(ImGuiKey_F9);
+        const auto logged = [&](const std::string& what) { for (int i = 0; i < 500; ++i) { draw(); Sleep(2); for (const std::string& s : debug().log(0)) if (s == what) return true; } return false; };
+        need(logged("Program: your name? "), "what the program prints isn't in the log");
+        const ImGuiWindow* w = ImGui::FindWindowByName("Debugger");
+        click(ImVec2(w->InnerRect.GetCenter().x, w->InnerRect.Max.y - 14), 0);
+        type("Clack");
+        key(ImGuiKey_Enter);
+        need(logged("Program: hello Clack"), "the program doesn't get what is typed");
+        over(5);
+    }
+#endif
+
+    if (Other p; need(p.start(g_target, "beats"), "the target doesn't start")) {
+        g_process = p.id();
         Sleep(100);
         debugger::Launch l;
         l.process = g_process;
@@ -1848,11 +1890,8 @@ static void debugging() {
             wait(true, "a pause");
             debug().detach();
             over(-1);
-            need(WaitForSingleObject(p.hProcess, 100) == WAIT_TIMEOUT, "the program ended after detaching");
+            need(p.runs(), "the program ended after detaching");
         }
-        TerminateProcess(p.hProcess, 0);
-        CloseHandle(p.hThread);
-        CloseHandle(p.hProcess);
         g_process = 0;
     }
     g.resetLayout = true;
@@ -1860,9 +1899,6 @@ static void debugging() {
     clearAll();
     draw(2);
 }
-#else
-static void debugging() {}
-#endif
 
 static void large(const std::string& path) {
     load(path);
@@ -2293,8 +2329,13 @@ int main(int argc, char** argv) {
     g_files.push_back((dir / "broken.dll").string());
 
     if (debuggerWorks()) {
+#ifdef _WIN32
         g_target = (dir / "target.exe").string();
         fs::copy_file(exeFolder() / "debugger_target.exe", g_target, fs::copy_options::overwrite_existing);
+#else
+        g_target = (dir / "target").string();
+        fs::copy_file(exeFolder() / "debugger_target", g_target, fs::copy_options::overwrite_existing);
+#endif
         g_files.push_back(g_target);
     }
     debugHooks.allowed = [](const debugger::Launch& l) { return l.process ? l.process == g_process : l.path == std::filesystem::path(g_target).wstring(); };

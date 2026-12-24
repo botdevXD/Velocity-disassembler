@@ -309,7 +309,11 @@ void askOpen() {
     if (!path.empty()) leave(App::Next::Open, pathText(path));
 }
 
+#ifdef _WIN32
 std::string askProgram() { return pathText(window::askOpen({"Program to debug", {{"Programs (*.exe)", "*.exe"}, {"All Files (*.*)", "*.*"}}})); }
+#else
+std::string askProgram() { return pathText(window::askOpen({"Program to debug", {{"All Files", "*"}}})); }
+#endif
 
 #ifdef _WIN32
 std::string pathText(const std::filesystem::path& path) {

@@ -44,7 +44,7 @@ RowMark pseudocodeMark(i64 row);
 std::optional<VA>  localOf(u64 address);
 std::optional<u64> liveOf(VA va);
 std::string describe(u64 value);
-std::optional<u64> parseLive(const std::string& text);
+std::optional<u64> parseLive(const std::string& text, bool exact = false);
 
 bool        debuggerWorks();
 bool        debugStopped();

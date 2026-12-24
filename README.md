@@ -54,13 +54,14 @@ You get two programs:
 - C++ classes are read from RTTI: vftables, type descriptors, base classes and thrown types get their names without a PDB, and every field is labelled. Linux and Mac programs get their type info and vtables named the same way
 - Export all pseudocode to a `.c` file or the whole disassembly to a text file
 
-**Debugger** (Windows only)
+**Debugger**
 
-- Start a program or attach to a running one, 32-bit and 64-bit. It works on the normal Windows debug API, without a driver
+- Start a program or attach to a running one, 32-bit and 64-bit. On Windows it debugs Windows programs with the normal debug API, on Linux it debugs Linux programs with `ptrace`. There is no driver
 - Breakpoints from the linear view, the graph and the pseudocode, saved in the database. Up to four hardware breakpoints, which also stop when memory is written or read
 - Step by instruction, or by line when you are in the pseudocode. Run to the cursor or until the function returns
 - Registers, flags, stack, call stack, threads, loaded files, memory and the code outside of your program, with names, texts and vftables next to the values. Double-click a value to change it
 - Your image base stays as it is, addresses are translated to where the program really runs
+- On Linux, the **Log** tab shows what the program prints, and you can type into the program there
 
 **Speed**
 
@@ -153,7 +154,8 @@ cmake --build build --parallel $(nproc)
 - **File dialogs:** they come from your desktop through `xdg-desktop-portal`, or from `zenity`. Without either one, drop files on the window or pass the path on the command line
 - **Ready-made version:** the `linux` file of a [release](https://github.com/botdevXD/Velocity-disassembler/releases) runs on the same systems and only needs SDL3 and the fonts. SDL3 is called `sdl3` on Arch and `libsdl3-0` on Ubuntu and Debian
 - **Fonts:** it uses JetBrains Mono and Noto Sans, or DejaVu and Liberation if they are missing
-- **Differences:** the debugger is missing, and plugins are `.so` files. Everything else is the same, and a database made on one system opens on the other
+- **Attaching:** most systems only let a debugger attach to programs it started itself. `sudo sysctl kernel.yama.ptrace_scope=0` allows the rest until the next restart. Starting a program with **F9** always works
+- **Differences:** each system debugs its own programs, and plugins are `.so` files. Everything else is the same, and a database made on one system opens on the other
 
 ### Releases
 
@@ -256,7 +258,7 @@ There are 29 tools:
 - x86 and x86-64 only. Files with nothing but ARM code are refused with a message
 - 32-bit Mac programs are read, but this is not tested
 - Linux kernel modules, object files (`.o`), core dumps and x32 programs can't be opened. Debug information in Linux programs (DWARF) is not read, so names come from the symbols and there are no types
-- The debugger only works on Windows. It runs Windows programs on this PC only, and the 32-bit version of the app can only debug 32-bit programs. It doesn't hide: a program that looks for a debugger finds one
+- The debugger only runs programs on this PC, and only those of the system you are on. The 32-bit version of the app can only debug 32-bit programs. It stays with the program you started: other programs that this one starts run on without it. It doesn't hide: a program that looks for a debugger finds one
 - No patching of files, no scripting, and types can't be edited by hand
 - Big programs need memory: one of 160 MB takes about 2.3 GB while it loads
 - A function is analyzed up to 300,000 instructions. The pseudocode says so when the rest is missing
@@ -349,6 +351,15 @@ This one starts, steps and attaches to a small program of its own and compares e
 ```powershell
 cmake --build build --config Release --target debugger_check
 build/bin/Release/debugger_check.exe build/bin/Release/debugger_target.exe
+```
+
+On Linux it also checks signals, `fork` and `exec`, libraries that are loaded later, and typing into the program. The target can be built in other ways too, like with `-static`. The 32-bit one below needs no 32-bit C library and does parts 1 to 4:
+
+```bash
+cmake --build build --target debugger_check
+build/bin/debugger_check build/bin/debugger_target
+g++ -std=gnu++20 -m32 -DBARE -nostdlib -static -fno-pie -no-pie -ffreestanding -fno-exceptions -fno-rtti -fno-stack-protector tests/debugger/target.cpp -o build/target32
+for part in 1 2 3 4; do build/bin/debugger_check build/target32 $part; done
 ```
 
 The Linux version has its own code to decode Microsoft's C++ names and to compress databases. This one compares both with Windows, so it only runs there. It takes any programs:
