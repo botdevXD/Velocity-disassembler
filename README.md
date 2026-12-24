@@ -4,10 +4,11 @@ A disassembler and decompiler for Windows, Linux and Intel Mac programs, written
 
 You get two programs:
 
-| Program | What it is |
+| Program Windows | What it is |
 | --- | --- |
 | `velocity_dism.exe (if built for Windows Variant)` | The app |
 | `velocity_dism_cli.exe (if built for Windows Variant)` | The same engine for the command line and scripts |
+| Program Linux | What it is |
 | --- | --- |
 | `velocity_dism (if built for Linux)` | The app |
 | `velocity_dism_cli (if built for Linux)` | The same engine for the command line and scripts |
