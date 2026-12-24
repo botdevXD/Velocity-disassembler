@@ -8,6 +8,7 @@ You get two programs:
 | --- | --- |
 | `velocity_dism.exe (if built for Windows Variant)` | The app |
 | `velocity_dism_cli.exe (if built for Windows Variant)` | The same engine for the command line and scripts |
+
 | Program Linux | What it is |
 | --- | --- |
 | `velocity_dism (if built for Linux)` | The app |
