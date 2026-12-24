@@ -1547,6 +1547,7 @@ void Printer::here(const Stmt* s) {
     if (!s || !s->ea) return;
     if (s->k == SK::Ret && !s->from.empty()) places_.push_back({*std::min_element(s->from.begin(), s->from.end()), row_});
     places_.push_back({s->ea, row_});
+    mains_.push_back({row_, s->ea, s->k == SK::Ret});
     for (VA va : s->from) if (va) places_.push_back({va, row_});
 }
 
@@ -1797,6 +1798,7 @@ std::string Printer::run() {
         out_ = head;
         row_ = top;
         places_.clear();
+        mains_.clear();
         print(body, 1);
     }
     out_ += "}\n";

@@ -1,6 +1,7 @@
 #include "gui/App.h"
 #include "gui/Window.h"
 #include "gui/Plugins.h"
+#include "gui/Debug.h"
 #include "imgui_internal.h"
 #include <algorithm>
 #include <cstdio>
@@ -440,7 +441,7 @@ static void drawAbout() {
         {"Ctrl+F", "Filter names or strings"},  {"Shift+F12, Shift+F4", "Strings, names"},            {"Ctrl+S", "Save the database"},
         {"Ctrl+wheel", "Zoom the graph"},       {"Alt+T, I, B", "Search text, values, bytes"}, {"Ctrl+T, I, B", "Find the next one"},
         {"Alt+Up, Down", "Search the highlighted word"}, {"Alt+Shift+Up, Down", "Where a register is set, used"},
-        {"Ctrl+Alt+0", "Keep a word highlighted"},
+        {"Ctrl+Alt+0", "Keep a word highlighted"}, {"F9, F2", "Debug and continue, breakpoint"}, {"F7, F8, Ctrl+F7", "Step into, over, out"}, {"F4", "Run to the cursor"},
     };
     if (ImGui::BeginTable("keys", 2)) {
         ImGui::TableSetupColumn("key", ImGuiTableColumnFlags_WidthFixed, px(142));
@@ -518,6 +519,9 @@ void drawDialogs() {
     drawSearching();
     drawPluginManager();
     drawPluginMessage();
+    drawDebugStart();
+    drawDebugAttach();
+    drawDebugEdit();
 }
 
 }

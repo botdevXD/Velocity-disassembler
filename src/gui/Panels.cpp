@@ -1,6 +1,7 @@
 #include "core/Failure.h"
 #include "gui/App.h"
 #include "gui/Plugins.h"
+#include "gui/Debug.h"
 #include "gui/Window.h"
 #include "imgui_internal.h"
 #include <algorithm>
@@ -149,13 +150,17 @@ static void drawMenus() {
         if (ImGui::MenuItem("Forward", "Ctrl+Enter", false, canStep(1))) step(1);
         ImGui::Separator();
         if (ImGui::MenuItem("Rename...", "N", false, ready)) renameFromView("", g.panes[g.pane]);
-        if (ImGui::MenuItem("References to the function", "Ctrl+X", false, ready && g.selectedFunc >= 0)) showXrefs(g.selectedFuncVA);
+        if (ImGui::MenuItem("References to the function", "Ctrl+X", false, ready)) xrefsHere();
         ImGui::Separator();
         if (ImGui::MenuItem("Rebase program...", nullptr, false, ready)) g.openRebase = true;
         if (ImGui::MenuItem("Reanalyze", nullptr, false, ready)) reanalyze();
         ImGui::Separator();
         if (ImGui::MenuItem("Threads...")) g.openThreads = true;
         if (ImGui::MenuItem("MCP server...")) g.openMcp = true;
+        endMenu();
+    }
+    if (beginMenu("Debugger")) {
+        drawDebugMenu();
         endMenu();
     }
     if (beginMenu("Plugins")) {
@@ -394,6 +399,7 @@ void drawStatusBar() {
             right("Cursor: " + hex(*at), col::kText);
         }
     }
+    if (const std::string s = debugStatus(); !s.empty()) right(s, debugStopped() ? col::kOrange : col::kGreen);
     if (const int port = mcpPort()) right("MCP: " + std::to_string(port), col::kGreen);
     if (r - x > px(60)) textAt(dl, fonts.mono, 12, ImVec2(x + px(12), y), col::kDim, fit(fonts.mono, 12, g.status, r - x - px(24)));
     ImGui::End();
@@ -1163,6 +1169,7 @@ static void nameEntry(const std::string& word) {
 
 static void linearEntries() {
     if (const auto va = cursor()) stringEntry(*va);
+    drawDebugEntries();
     drawPluginEntries();
 }
 
@@ -1175,7 +1182,7 @@ static void drawGraph() {
     if (g.graphSpot) { g.graph.restore(*g.graphSpot); g.graphSpot.reset(); }
     if (g.graphReveal) { g.graph.reveal(g.graphReveal); g.graphReveal = 0; }
     g.graph.setWordMenu(nameEntry);
-    g.graph.setMenu(drawPluginEntries);
+    g.graph.setMenu([] { drawDebugEntries(); drawPluginEntries(); });
     handleGraphEvent(g.graph.draw("graph", cursor().value_or(0)));
 }
 
@@ -1213,7 +1220,7 @@ static void drawPane(size_t pane) {
                 const bool plain = it != g.edits.end() && (it->second.tweaks.plain.count(v->key) || it->second.tweaks.plain.count(v->own));
                 if ((plain || v->pointer) && ImGui::MenuItem(plain ? "Restore pointer type" : "Reset pointer type")) g.retype = w;
             });
-            g.pseudoView.setMenu(drawPluginEntries);
+            g.pseudoView.setMenu([] { drawDebugEntries(); drawPluginEntries(); });
             handleCodeEvent(g.pseudoView.draw("pseudo"), true);
             if (!g.retype.empty() && g.listing) switchType(g.retype);
             g.retype.clear();
@@ -1308,6 +1315,8 @@ static void drawDockSpace() {
         ImGui::DockBuilderSplitNode(middle, ImGuiDir_Down, 0.27f, &below, &middle);
         ImGui::DockBuilderDockWindow("Results", below);
         ImGui::DockBuilderDockWindow("Output", below);
+        ImGui::DockBuilderDockWindow("Debugger", below);
+        ImGui::DockBuilderDockWindow("Registers", right);
         ImGui::DockBuilderDockWindow(kPaneNames[0], middle);
         ImGui::DockBuilderFinish(id);
     } else if (!ImGui::FindWindowByName("Results") && !ImGui::FindWindowSettingsByID(ImHashStr("Results"))) {
@@ -1331,7 +1340,7 @@ static void drawDockSpace() {
             ImGui::DockBuilderFinish(id);
         }
     }
-    for (const char* name : {"Explorer", "Inspector", "Results", "Output", kPaneNames[0], kPaneNames[1], kPaneNames[2]})
+    for (const char* name : {"Explorer", "Inspector", "Results", "Output", "Debugger", "Registers", kPaneNames[0], kPaneNames[1], kPaneNames[2]})
         if (ImGuiWindow* w = ImGui::FindWindowByName(name); w && w->DockNode) {
             const bool bare = w->DockNode->Windows.Size == 1 && !g.showTabs;
             const ImGuiDockNodeFlags f = w->DockNode->LocalFlags & ~ImGuiDockNodeFlags_NoTabBar;

@@ -1430,6 +1430,402 @@ static void madeStrings(const std::string& path) {
     draw(2);
 }
 
+static void lineAddresses(const std::string& path) {
+    load(path);
+    if (g.askPdb != App::Pdb::None || !g.program) { draw(3); press(180); ready(); }
+    const auto need = [](bool ok, const std::string& what) { if (!ok) complain(("lines: " + what).c_str()); return ok; };
+    g_size = ImVec2(1424, 1012);
+    g.resetLayout = true;
+    draw(3);
+    while (g.panes.size() < 2) { addPane(); draw(); }
+    setMode(0, kDecompiler);
+    setMode(1, kLinear);
+    draw(3);
+    const auto clickRow = [](i64 row, bool margin) {
+        const ImGuiWindow* w = ImGui::FindWindowByName("View 1");
+        const auto at = g.pseudoView.spot();
+        if (!w || row < at.top || row >= at.top + 28) return false;
+        g.focusPane = 0;
+        draw();
+        click(ImVec2(w->InnerRect.Min.x + (margin ? 5 : g.pseudoView.gutter() + 14), w->InnerRect.Min.y + 40 + 18 * (float)(row - at.top) + 9), 0);
+        draw(2);
+        return true;
+    };
+    const auto points = [] { return debug().breakpoints().size(); };
+    size_t tops = 0, lines = 0, own = 0, none = 0, graphs = 0, again = 0;
+    for (size_t f = 0; f < g.sortedFns.size() && tops < 70; f += 1 + g.sortedFns.size() / 90) {
+        const analysis::Function* fn = g.sortedFns[f];
+        if (fn->insns.size() > 2000) continue;
+        setMode(1, kLinear);
+        jumpTo(fn->entry);
+        draw(2);
+        if (g.selectedFuncVA != fn->entry || !g.details.body) continue;
+        const std::string name = g.program->nameForVA(fn->entry);
+        const i64 body = g.details.body, rows = std::min<i64>(pseudocodeRows(), 28), head = g.details.head;
+        i64 deep = -1;
+        for (i64 r = body; r < rows; ++r) if (g.details.rows[r] && lineStart(r) != fn->entry) deep = r;
+        ++tops;
+        for (const i64 r : {head, head + 1, body - 1}) {
+            if (r >= rows) continue;
+            if (deep >= 0) { clickRow(deep, false); need(cursor() == lineStart(deep), name + ": the linear view isn't at line " + std::to_string(deep + 1)); }
+            clickRow(r, false);
+            need(cursor() == fn->entry && addressHere() == fn->entry, name + ": line " + std::to_string(r + 1) + " isn't the start of the function");
+            key(ImGuiKey_F2);
+            need(points() == 1 && debugMark(fn->entry).point == RowMark::On && pseudocodeMark(head).point == RowMark::On, name + ": F2 on line " + std::to_string(r + 1) + " sets no breakpoint at the top");
+            for (i64 k = body; k < rows; ++k) need(!pseudocodeMark(k).point || lineStart(k) == fn->entry, name + ": the breakpoint at the top is shown on line " + std::to_string(k + 1));
+            clickRow(head, true);
+            need(points() == 0, name + ": a click next to the first line doesn't remove it");
+        }
+        for (i64 r = body; r < rows; ++r) {
+            const auto want = lineStart(r);
+            clickRow(r, true);
+            ++lines;
+            if (!want) { ++none; need(points() == 0 && g.status == "This line has no code of its own", name + ": a breakpoint somewhere else for line " + std::to_string(r + 1)); continue; }
+            need(points() == 1 && debugMark(*want).point == RowMark::On, name + ": no breakpoint at line " + std::to_string(r + 1) + " [" + g.status + "]");
+            if (g.details.rows[r]) { ++own; need(pseudocodeMark(r).point == RowMark::On, name + ": the breakpoint isn't shown on line " + std::to_string(r + 1)); }
+            clickRow(r, true);
+            need(points() == 0, name + ": it stays at line " + std::to_string(r + 1));
+        }
+        if (deep >= 0) {
+            const analysis::Function* other = g.sortedFns[(f + g.sortedFns.size() / 2) % g.sortedFns.size()];
+            clickRow(deep, false);
+            g.focusPane = 1;
+            draw(2);
+            g.disasmView.moveTo(g.listing->rowForVA(other->entry));
+            draw(2);
+            if (other != fn && g.program->functionContaining(*cursor()) == other) {
+                need(functionHere() == other, name + ": the function at the cursor is another one");
+                key(ImGuiKey_X, true);
+                need(g.xrefVA == other->entry, name + ": Ctrl+X shows the references of another function");
+                ++again;
+            }
+            clickRow(deep, false);
+            need(cursor() == lineStart(deep), name + ": a second click on the same line doesn't go there");
+            setMode(1, kGraph);
+            g.focusPane = 1;
+            draw(3);
+            for (size_t k = 0; k < fn->insns.size(); k += 1 + fn->insns.size() / 6) {
+                const VA va = fn->insns[k].address;
+                const auto want = pseudocodeRowsOf(va);
+                if (want.empty() || g.program->functionContaining(va) != fn) continue;
+                GraphView::Event ev;
+                ev.action = GraphView::Action::Select;
+                ev.va = va;
+                handleGraphEvent(ev);
+                draw(2);
+                ++graphs;
+                need(cursor() == va && std::find(want.begin(), want.end(), (u32)g.pseudoView.caretRow()) != want.end(), name + ": the pseudocode doesn't follow the graph");
+            }
+        }
+        const auto vars = g.details.vars;
+        for (const auto& v : vars) {
+            if (!v.pointer || deep < 0) continue;
+            g.pane = 0;
+            g.pseudoView.moveTo(deep);
+            draw(2);
+            const VA was = g.details.rows[deep];
+            switchType(v.shown);
+            draw(2);
+            const auto& now = g.details.rows;
+            const i64 at = g.pseudoView.caretRow();
+            if (std::find(now.begin(), now.end(), was) != now.end()) need(at < (i64)now.size() && now[at] == was, name + ": the cursor is on another line after a new type");
+            break;
+        }
+        g.edits.clear();
+    }
+    setMode(0, kDecompiler);
+    setMode(1, kLinear);
+    size_t found = 0;
+    for (size_t f = 3; f < g.sortedFns.size() && found < 200; f += 1 + g.sortedFns.size() / 12) {
+        jumpTo(g.sortedFns[f]->entry);
+        g.focusPane = 0;
+        draw(2);
+        VA last = cursor().value_or(0);
+        for (int k = 0; k < 12; ++k) {
+            g.pane = 0;
+            jumpToRow(g.disasmView.caretRow() + 1 + k % 3, 0, 1);
+            const auto at = cursor();
+            draw(3);
+            need(cursor() == at, "the linear view goes back after a jump to a row");
+            if (at && *at >= last) { last = *at; ++found; }
+        }
+    }
+    need(tops > 20 && own > 200, "only " + std::to_string(tops) + " functions and " + std::to_string(own) + " lines");
+    std::printf("  %zu functions, %zu lines, %zu with code, %zu without, %zu other functions, %zu places in graphs\n", tops, lines, own, none, again, graphs);
+    clearAll();
+    draw(2);
+}
+
+static std::string g_target;
+static DWORD       g_process = 0;
+
+static void debugging() {
+    using debugger::State;
+    using debugger::Why;
+    const auto need = [](bool ok, const std::string& what) { if (!ok) complain(("debugger: " + what + " [" + g.status + "]").c_str()); return ok; };
+    const auto wait = [&](bool until, const std::string& what) {
+        for (int i = 0; i < 1500 && debugStopped() != until; ++i) { draw(); Sleep(2); if (debug().state() == State::None && until && i > 20) break; }
+        draw(3);
+        return need(debugStopped() == until, std::string("it isn't ") + (until ? "stopped" : "running") + " after " + what);
+    };
+    const auto over = [&](int code) {
+        for (int i = 0; i < 1500 && debug().state() != State::None; ++i) { draw(); Sleep(2); }
+        draw(3);
+        need(debug().state() == State::None && debugStatus().empty(), "it doesn't end");
+        if (code >= 0) need(debug().exitCode() == (u32)code, "it ended with another code, " + std::to_string((int)debug().exitCode().value_or(~0u)));
+    };
+    const auto start = [&](const char* arguments) {
+        key(ImGuiKey_F9);
+        draw(2);
+        need(ImGui::GetTopMostPopupModal() != nullptr, "no dialog to start");
+        type(arguments);
+        key(ImGuiKey_Enter);
+        return wait(true, "the start");
+    };
+    const auto rowOf = [&](const std::string& text) { for (i64 r = 0; r < pseudocodeRows(); ++r) if (unmarked(pseudocodeRow(r)).find(text) != std::string::npos) return r; return (i64)-1; };
+    const auto settleCode = [&] { for (int i = 0; i < 500 && (g.pseudocode.empty() || g_decompiling); ++i) { draw(); Sleep(1); } draw(2); };
+    const auto windowAt = [&](const char* name, float x, float y) { const ImGuiWindow* w = ImGui::FindWindowByName(name); return w ? ImVec2(w->InnerRect.Min.x + (x < 1 ? w->InnerRect.GetWidth() * x : x), w->InnerRect.Min.y + y) : ImVec2(-1, -1); };
+
+    load(g_target);
+    g_size = ImVec2(1424, 1012);
+    g.resetLayout = true;
+    draw(3);
+    const VA outer = g.program->resolveName("outer").value_or(0), middle = g.program->resolveName("middle").value_or(0), leaf = g.program->resolveName("leaf").value_or(0), value = g.program->resolveName("g_value").value_or(0);
+    if (!need(outer && middle && leaf && value, "the target has no names")) return;
+
+    showMode(kLinear);
+    draw(3);
+    jumpTo(outer, true, true);
+    draw(3);
+    key(ImGuiKey_F2);
+    need(debug().breakpoints().size() == 1 && debugMark(outer).point == RowMark::On && listingMark(g.listing->itemRow(outer)).point == RowMark::On, "F2 sets no breakpoint in the linear view");
+    need(g.dirty, "a breakpoint isn't something to save");
+    key(ImGuiKey_F2);
+    need(debug().breakpoints().empty() && debugMark(outer).point == RowMark::None, "F2 doesn't remove it");
+    const auto spot = g.disasmView.spot();
+    click(windowAt("View 1", 5, 40 + 18 * (float)(spot.row - spot.top) + 9), 0);
+    draw(2);
+    need(debug().breakpoints().size() == 1 && debugMark(outer).point == RowMark::On, "a click next to the row sets no breakpoint");
+    jumpTo(value, true, true);
+    draw(3);
+    key(ImGuiKey_F2);
+    need(debug().breakpoints().size() == 1, "a breakpoint on data");
+    jumpTo(middle, true, true);
+    showMode(kDecompiler);
+    settleCode();
+    g.pseudoView.moveTo(0);
+    draw();
+    key(ImGuiKey_F2);
+    need(debugMark(middle).point == RowMark::On && debug().breakpoints().size() == 2, "F2 on the first line isn't the function's start");
+    key(ImGuiKey_F2);
+    const i64 call = rowOf("leaf(");
+    if (need(call >= 0, "no call in the pseudocode")) {
+        g.pseudoView.moveTo(call);
+        draw();
+        key(ImGuiKey_F2);
+        need(pseudocodeMark(call).point == RowMark::On && debug().breakpoints().size() == 2, "F2 sets no breakpoint in the pseudocode");
+        const auto at = g.pseudoView.spot();
+        click(windowAt("View 1", 6, 40 + 18 * (float)(at.row - at.top) + 9), 0);
+        need(pseudocodeMark(call).point == RowMark::None && debug().breakpoints().size() == 1, "a click next to the line doesn't remove it");
+    }
+
+    if (!start("plain")) return;
+    need(cursor() == g.image->entryPoint() && debugMark(g.image->entryPoint()).here, "it isn't shown at the entry point");
+    need(ImGui::FindWindowByName("Registers") && ImGui::FindWindowByName("Debugger"), "no panels");
+    key(ImGuiKey_F9);
+    if (!wait(true, "F9")) return;
+    settleCode();
+    need(cursor() == outer && debugMark(outer).here, "it isn't shown at the breakpoint");
+    const auto regs = debug().registers(debug().stop().thread);
+    if (!need(regs.has_value(), "no registers")) return;
+    const u64 live = liveOf(outer).value_or(0), sp = regs->general[debugger::kSp];
+    need(regs->ip == live && localOf(live) == outer && !localOf(sp) && !liveOf(1), "wrong addresses");
+    need(describe(live) == "outer" && describe(live + 4) == "outer+4" && describe(5).empty(), "describes it as " + describe(live));
+    need(parseLive("outer") == live && parseLive(regs->x64 ? "rsp+8" : "ESP + 8") == sp + 8 && parseLive("0x10-8") == 8 && !parseLive("nothing here") && !parseLive("") && !parseLive("5+"), "addresses in words are wrong");
+    size_t lines = 0, seen = 0;
+    for (; lines < 60 && debugStopped(); ++lines) {
+        const auto now = debug().registers(debug().stop().thread);
+        const auto va = now ? localOf(now->ip) : std::nullopt;
+        if (!va || g.program->functionContaining(*va) != g.program->function(outer)) break;
+        const i64 row = pseudocodeRowOf(*va, true);
+        seen += row >= 0 && pseudocodeMark(row).here;
+        need(row < 0 || pseudocodeMark(row).here, "the line isn't marked");
+        key(ImGuiKey_F8);
+        if (!wait(true, "F8")) return;
+        const auto next = debug().registers(debug().stop().thread);
+        const auto to = next ? localOf(next->ip) : std::nullopt;
+        if (to && g.program->functionContaining(*to) == g.program->function(outer)) need(pseudocodeRowOf(*to, true) != row, "F8 stays on the same line");
+    }
+    need(lines > 5 && lines < 60 && seen > 5, "stepped " + std::to_string(lines) + " lines");
+
+    click(windowAt("Registers", 60, 41), 1);
+    draw(2);
+    need(ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup), "no menu for a register");
+    key(ImGuiKey_Escape);
+    draw(2);
+    click(windowAt("Registers", 60, 41), 0, 2);
+    draw(2);
+    if (need(ImGui::GetTopMostPopupModal() != nullptr, "no dialog to change a register")) {
+        type("1234");
+        key(ImGuiKey_Enter);
+        draw(2);
+        const auto now = debug().registers(debug().stop().thread);
+        need(now && now->general[0] == 0x1234, "the register didn't change");
+        if (ImGui::GetTopMostPopupModal()) key(ImGuiKey_Escape);
+    }
+    for (int page = 0; page < 7; ++page) {
+        click(windowAt("Debugger", (page + 0.5f) / 7, 42), 0);
+        draw(3);
+        for (const float y : {70.0f, 90.0f, 130.0f}) for (const int button : {1, 0}) { click(windowAt("Debugger", 0.3f, y), button); draw(); if (button) { key(ImGuiKey_DownArrow); key(ImGuiKey_Escape); } }
+        for (int k = 0; k < 3 && ImGui::GetTopMostPopupModal(); ++k) key(ImGuiKey_Escape);
+        if (!debugStopped() && !wait(true, "a click on page " + std::to_string(page))) return;
+    }
+    tour();
+    g.resetLayout = true;
+    draw(3);
+
+    const std::string db = g_dir + "\\debugged.veldb";
+    std::string err;
+    const auto points = savedBreakpoints();
+    need(!points.empty() && saveDatabaseTo(db, err), "saving: " + err);
+    rebase(0x20000000);
+    draw(3);
+    const auto now = debug().registers(debug().stop().thread);
+    need(now && liveOf(g.image->rvaToVA(0x1000)) == debug().program()->base + 0x1000 && savedBreakpoints().size() == points.size(), "wrong after a rebase");
+    load(db);
+    draw(3);
+    const auto again = savedBreakpoints();
+    need(again.size() == points.size() && !again.empty() && again[0].at == points[0].at && again[0].on == points[0].on, "the breakpoints aren't in the database");
+    need(debugStopped() && debug().program() && liveOf(outer) == live, "the running program is lost after opening the database");
+    key(ImGuiKey_F2, true);
+    over(1);
+
+    for (const auto& b : debug().breakpoints()) debug().remove(b.id);
+    draw(2);
+
+    const VA asking = g.program->resolveName("asking").value_or(0), asked = g.program->resolveName("asked").value_or(0), calls = g.program->resolveName("g_calls").value_or(0), throwing = g.program->resolveName("throwing").value_or(0);
+    const auto called = [&] { u32 n = ~0u; const auto at = liveOf(calls); return at && debug().read(*at, &n, 4) == 4 ? n : ~0u; };
+    const auto clickLine = [&](i64 row, float x) { const auto at = g.pseudoView.spot(); click(windowAt("View 1", x, 40 + 18 * (float)(row - at.top) + 9), 0); draw(2); };
+    if (need(asking && asked && calls && throwing, "the target has no asking")) {
+        jumpTo(asking);
+        showMode(kDecompiler);
+        settleCode();
+        const i64 line = rowOf("asked("), top = g.details.head;
+        need(line > top && unmarked(pseudocodeRow(line)).find("if (") != std::string::npos, "no line that calls and compares");
+        clickLine(line, 300);
+        clickLine(top, 300);
+        key(ImGuiKey_F2);
+        need(debug().breakpoints().size() == 1 && pseudocodeMark(top).point == RowMark::On && !pseudocodeMark(line).point, "the breakpoint at the top isn't shown at the top");
+        clickLine(line, 6);
+        need(debug().breakpoints().size() == 2 && pseudocodeMark(line).point == RowMark::On, "no breakpoint on the line with the call");
+        if (start("asks")) {
+            key(ImGuiKey_F9);
+            if (wait(true, "the top")) need(debug().stop().address == liveOf(asking) && pseudocodeMark(top).here && !pseudocodeMark(line).here && g.pseudoView.caretRow() == top, "it doesn't stop at the top");
+            key(ImGuiKey_F9);
+            if (wait(true, "the line")) need(pseudocodeMark(line).here && called() == 0, "the call has run before the line stops, " + std::to_string(called()));
+            key(ImGuiKey_F8);
+            if (wait(true, "a step over the line")) need(!pseudocodeMark(line).here && called() == 1, "a step over the line is something else");
+            key(ImGuiKey_F9);
+            wait(true, "the top again");
+            key(ImGuiKey_F9);
+            if (wait(true, "the line again")) need(pseudocodeMark(line).here && called() == 1, "the second time is different");
+            for (int i = 0; i < 6 && debugStopped(); ++i) {
+                key(ImGuiKey_F7);
+                if (!wait(true, "a step into the line")) break;
+                if (const auto va = localOf(debug().stop().address); va && g.program->functionContaining(*va) == g.program->function(asked)) break;
+            }
+            need(g.selectedFuncVA == asked && pseudocodeMark(g.details.head).here, "F7 doesn't go into the call");
+            key(ImGuiKey_F7, true);
+            if (wait(true, "the return")) need(g.selectedFuncVA == asking && pseudocodeMark(rowOf("asked(")).here, "it isn't shown on the line of the call after the return");
+            key(ImGuiKey_F9);
+            over(13);
+        }
+        for (const auto& b : debug().breakpoints()) debug().remove(b.id);
+        draw(2);
+        jumpTo(throwing);
+        showMode(kDecompiler);
+        settleCode();
+        i64 in = rowOf("catch");
+        while (in >= 0 && in < (i64)g.details.rows.size() && !g.details.rows[in]) ++in;
+        if (need(in > 0 && in < (i64)g.details.rows.size(), "no code in the catch")) {
+            clickLine(in, 6);
+            need(debug().breakpoints().size() == 1 && pseudocodeMark(in).point == RowMark::On, "a breakpoint in a catch isn't shown");
+            if (start("raising")) {
+                for (int i = 0; i < 6 && debugStopped() && debug().stop().why != Why::Breakpoint; ++i) { key(ImGuiKey_F9); if (!wait(true, "the catch")) break; }
+                need(debug().stop().why == Why::Breakpoint && g.selectedFuncVA == throwing && pseudocodeMark(rowOf("catch") < 0 ? 0 : in).here, "it isn't shown in the catch");
+                key(ImGuiKey_F2, true);
+                over(1);
+            }
+            for (const auto& b : debug().breakpoints()) debug().remove(b.id);
+            draw(2);
+        }
+    }
+    showMode(kLinear);
+    draw(2);
+    if (start("raising")) {
+        key(ImGuiKey_F9);
+        if (wait(true, "an exception")) need(debug().stop().why == Why::Exception && g.status.find("Access violation") != std::string::npos, "no exception");
+        key(ImGuiKey_F9);
+        over(312);
+    }
+    if (start("values")) {
+        jumpTo(value, true, true);
+        draw(2);
+        addWatch(value, debugger::Kind::Write, 4);
+        draw(2);
+        key(ImGuiKey_F9);
+        if (wait(true, "a write")) need(debug().stop().why == Why::Watch && g.status.find("written") != std::string::npos && g.program->functionContaining(*cursor()) == g.program->function(*g.program->resolveName("setValue")), "the write isn't shown");
+        clearAll();
+        draw(3);
+        need(debug().breakpoints().empty() && debugStopped() && !localOf(debug().stop().address), "something is left of the closed program");
+        key(ImGuiKey_F7);
+        wait(true, "a step without a program");
+        tour();
+        load(g_target);
+        draw(3);
+        need(localOf(debug().stop().address).has_value(), "the program isn't found again");
+        key(ImGuiKey_F9);
+        over(57);
+    }
+
+    STARTUPINFOA si{};
+    si.cb = sizeof si;
+    PROCESS_INFORMATION p{};
+    std::string line = "\"" + g_target + "\" beats";
+    if (need(CreateProcessA(nullptr, line.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &p) != 0, "the target doesn't start")) {
+        g_process = p.dwProcessId;
+        Sleep(100);
+        debugger::Launch l;
+        l.process = g_process;
+        if (need(startDebugging(l), "it can't be attached") && wait(true, "attaching")) {
+            const VA beat = g.program->resolveName("beat").value_or(0);
+            jumpTo(beat, true, true);
+            draw(2);
+            toggleBreakpoint(beat);
+            for (int i = 0; i < 6; ++i) { key(ImGuiKey_F9); if (!wait(true, "F9 in a running program")) break; need(cursor() == beat, "it isn't shown at beat"); key(ImGuiKey_F7); wait(true, "F7"); }
+            toggleBreakpoint(beat);
+            draw(2);
+            key(ImGuiKey_F9);
+            for (int i = 0; i < 30; ++i) { draw(); Sleep(8); }
+            need(!debugStopped() && debugStatus() == "Debugger: running", "it doesn't run: " + debugStatus());
+            tour();
+            key(ImGuiKey_Pause);
+            wait(true, "a pause");
+            debug().detach();
+            over(-1);
+            need(WaitForSingleObject(p.hProcess, 100) == WAIT_TIMEOUT, "the program ended after detaching");
+        }
+        TerminateProcess(p.hProcess, 0);
+        CloseHandle(p.hThread);
+        CloseHandle(p.hProcess);
+        g_process = 0;
+    }
+    g.resetLayout = true;
+    std::printf("  debugger: %zu lines stepped, %zu breakpoints saved\n", lines, points.size());
+    clearAll();
+    draw(2);
+}
+
 static void large(const std::string& path) {
     load(path);
     if (g.askPdb != App::Pdb::None || !g.program) { draw(3); press(180); ready(); }
@@ -1726,11 +2122,12 @@ static void mcpDialog() {
     draw();
 }
 
+static long g_debugged = 0;
 static void monkey(int steps) {
-    static const ImGuiKey kPlain[] = {ImGuiKey_Escape, ImGuiKey_Enter, ImGuiKey_Space, ImGuiKey_Tab, ImGuiKey_F5, ImGuiKey_G, ImGuiKey_N, ImGuiKey_X, ImGuiKey_H, ImGuiKey_A, ImGuiKey_DownArrow,
+    static const ImGuiKey kPlain[] = {ImGuiKey_Escape, ImGuiKey_Enter, ImGuiKey_Space, ImGuiKey_Tab, ImGuiKey_F5, ImGuiKey_G, ImGuiKey_N, ImGuiKey_X, ImGuiKey_H, ImGuiKey_A, ImGuiKey_F2, ImGuiKey_F4, ImGuiKey_F7, ImGuiKey_F8, ImGuiKey_F9, ImGuiKey_Pause, ImGuiKey_DownArrow,
                                       ImGuiKey_UpArrow, ImGuiKey_LeftArrow, ImGuiKey_RightArrow, ImGuiKey_PageDown, ImGuiKey_PageUp, ImGuiKey_Home, ImGuiKey_End, ImGuiKey_Backspace, ImGuiKey_Delete};
     static const ImGuiKey kCtrl[] = {ImGuiKey_A, ImGuiKey_C, ImGuiKey_S, ImGuiKey_G, ImGuiKey_F, ImGuiKey_X, ImGuiKey_O, ImGuiKey_W, ImGuiKey_Enter,
-                                     ImGuiKey_T, ImGuiKey_I, ImGuiKey_B, ImGuiKey_D, ImGuiKey_U};
+                                     ImGuiKey_T, ImGuiKey_I, ImGuiKey_B, ImGuiKey_D, ImGuiKey_U, ImGuiKey_F7, ImGuiKey_F2};
     static const ImGuiKey kAlt[] = {ImGuiKey_T, ImGuiKey_I, ImGuiKey_B, ImGuiKey_C, ImGuiKey_UpArrow, ImGuiKey_DownArrow, ImGuiKey_UpArrow, ImGuiKey_DownArrow};
     ImGuiIO& io = ImGui::GetIO();
     ImVec2 at(500, 500);
@@ -1739,6 +2136,21 @@ static void monkey(int steps) {
         const int what = roll(0, 119);
         g_doing = "step " + std::to_string(i) + " action " + std::to_string(what);
         if (what >= 100) { work(); continue; }
+        if (debug().state() != debugger::State::None && roll(0, 3) == 0) {
+            static const ImGuiKey kDebug[] = {ImGuiKey_F7, ImGuiKey_F8, ImGuiKey_F8, ImGuiKey_F9, ImGuiKey_F2, ImGuiKey_F4, ImGuiKey_Pause};
+            key(kDebug[roll(0, 6)], false);
+            if (roll(0, 20) == 0) key(ImGuiKey_F7, true);
+            if (roll(0, 60) == 0) debug().detach();
+            if (debugStopped() && g.program) if (const auto va = localOf(debug().stop().address)) if (roll(0, 5) == 0) toggleBreakpoint(*va);
+        }
+        if (roll(0, 40) == 0 && debug().state() == debugger::State::None) {
+            static const wchar_t* const kWhat[] = {L"plain", L"values", L"beats", L"raising", L"hammer", L"says", L"breaking"};
+            debugger::Launch l;
+            l.path = std::filesystem::path(g_target).wstring();
+            l.arguments = kWhat[roll(0, 6)];
+            startDebugging(l);
+            ++g_debugged;
+        }
         ImVec2 p((float)roll(0, (int)g_size.x - 1), (float)roll(0, (int)g_size.y - 1));
         if (roll(0, 5) == 0) p.y = (float)roll(0, 60);
         if (menu > 0) { --menu; p = ImVec2(at.x + roll(5, 160), at.y + roll(3, 130)); }
@@ -1801,6 +2213,16 @@ int main(int argc, char** argv) {
     if (FILE* f = std::fopen((dir / "broken.dll").string().c_str(), "wb")) { std::fputs("MZ not a program", f); std::fclose(f); }
     g_files.push_back((dir / "broken.dll").string());
 
+    g_target = (dir / "target.exe").string();
+    fs::copy_file(exeFolder() / "debugger_target.exe", g_target, fs::copy_options::overwrite_existing);
+    g_files.push_back(g_target);
+    debugHooks.allowed = [](const debugger::Launch& l) { return l.process ? l.process == g_process : l.path == std::filesystem::path(g_target).wstring(); };
+    debugHooks.processes = [] {
+        std::vector<debugger::Process> all;
+        for (int i = 0; i < 40; ++i) all.push_back({(u32)(1000 + i * 4), "other" + std::to_string(i % 7) + ".exe", i % 5 ? "C:\\somewhere\\other.exe" : "", i % 2 == 0, i % 3 != 0});
+        return all;
+    };
+
     fs::create_directories(dir / "plugins");
     setPluginFolder((dir / "plugins").wstring());
     place("test_plugins/probe.dll", "probe.dll");
@@ -1827,6 +2249,7 @@ int main(int argc, char** argv) {
     addSettings();
 
     const auto finish = [&] {
+        stopDebugger();
         stopPlugins();
         clearAll();
         if (g.bgThread.joinable()) g.bgThread.join();
@@ -1835,6 +2258,8 @@ int main(int argc, char** argv) {
         return g_errors.empty() ? 0 : 1;
     };
     if (seed == -2) { g_doing = "following references"; for (int i = 0; i < 2; ++i) following(g_files[i]); return finish(); }
+    if (seed == -9) { g_doing = "addresses of lines"; for (int i = 0; i < 2; ++i) lineAddresses(g_files[i]); return finish(); }
+    if (seed == -8) { g_doing = "debugger"; debugging(); return finish(); }
     if (seed == -7) { g_doing = "made strings"; for (int i = 0; i < 2; ++i) madeStrings(g_files[i]); return finish(); }
     if (seed == -6) { g_doing = "numbers"; for (int i = 0; i < 2; ++i) numbers(g_files[i]); return finish(); }
     if (seed == -5) { g_doing = "comments"; for (int i = 0; i < 2; ++i) comments(g_files[i]); return finish(); }
@@ -1851,6 +2276,10 @@ int main(int argc, char** argv) {
         for (int i = 0; i < 2; ++i) following(g_files[i]);
         g_doing = "strings and names";
         for (int i = 0; i < 2; ++i) quotes(g_files[i]);
+        g_doing = "debugger";
+        debugging();
+        g_doing = "addresses of lines";
+        for (int i = 0; i < 2; ++i) lineAddresses(g_files[i]);
         g_doing = "made strings";
         for (int i = 0; i < 2; ++i) madeStrings(g_files[i]);
         g_doing = "numbers";
@@ -1906,12 +2335,14 @@ int main(int argc, char** argv) {
     for (auto& t : talkers) t.join();
     if (!g_wrong.empty()) complain(("MCP: " + g_wrong).c_str());
     if (g.bgThread.joinable()) g.bgThread.join();
+    stopDebugger();
     stopPlugins();
     int bad = 0;
     for (const auto& [msg, n] : g_errors) bad += n;
     std::error_code ignored;
     fs::remove_all(dir, ignored);
     std::printf("  %ld frames with a program, %ld with a menu or dialog, %zu functions seen, %zu places, %zu names\n", g_loaded, g_popups, g_shown.size(), g_places, g_named);
+    std::printf("  %ld programs debugged\n", g_debugged);
     std::printf("  %ld answers through MCP, %ld times no\n", g_answers.load(), g_refused.load());
     std::printf("gui check: seed %d, %ld frames toured, %ld frames of random input, %d complaints\n", seed, toured, g_frames - toured, bad);
     return bad ? 1 : 0;

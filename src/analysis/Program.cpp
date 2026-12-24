@@ -197,6 +197,20 @@ const Guarded* Program::guardsOf(const Function& fn) const {
     return it != guards_.end() && it->fn == rva && rva ? &*it : nullptr;
 }
 
+const Function* Program::ownerOf(const Function& fn) const {
+    const Function* top = &fn;
+    for (int depth = 0; depth < 16; ++depth) {
+        const u32 rva = static_cast<u32>(image_->vaToRVA(top->entry));
+        const auto it = std::find_if(guards_.begin(), guards_.end(), [&](const Guarded& g) {
+            return std::any_of(g.tries.begin(), g.tries.end(), [&](const Guard& t) { return t.funclet && t.handler == rva; });
+        });
+        const Function* up = it == guards_.end() ? nullptr : function(image_->rvaToVA(it->fn));
+        if (!up || up == top) break;
+        top = up;
+    }
+    return top;
+}
+
 void Program::setRtti(Rtti rtti) {
     rtti_ = std::move(rtti);
     image_->addSymbols(rtti_.names, false);

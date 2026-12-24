@@ -1,6 +1,7 @@
 #include "gui/App.h"
 #include "gui/Window.h"
 #include "gui/Plugins.h"
+#include "gui/Debug.h"
 #include "imgui_internal.h"
 #include <shellapi.h>
 
@@ -24,14 +25,14 @@ static void shortcuts() {
         return;
     }
     searchKeys(typing);
-    if (!typing) pluginKeys();
+    if (!typing) { pluginKeys(); debugKeys(); }
     if (io.KeyCtrl && !io.KeyAlt) {
         if (pressed(ImGuiKey_O)) askOpen();
         if (pressed(ImGuiKey_W)) leave(App::Next::Close);
         if (pressed(ImGuiKey_S)) saveDatabase(io.KeyShift);
         if (pressed(ImGuiKey_G) && g.program) g.openGoto = true;
         if (pressed(ImGuiKey_F) && g.program) { if (g.explorerTab == kSegments) g.explorerTab = kSymbols; g.focusFilter = true; }
-        if (pressed(ImGuiKey_X) && !typing && g.selectedFunc >= 0) showXrefs(g.selectedFuncVA);
+        if (pressed(ImGuiKey_X) && !typing && g.listing) xrefsHere();
         if (pressed(ImGuiKey_Enter) && !typing) step(1);
     }
     if (ImGui::IsMouseClicked(3)) step(-1);
@@ -61,6 +62,7 @@ static void frame() {
     if (const std::wstring path = window::dropped(); !path.empty()) dropFile(pathText(path));
     serveMcp();
     servePlugins();
+    serveDebugger();
     shortcuts();
 
     static std::string shown;
@@ -74,6 +76,7 @@ static void frame() {
     drawStatusBar();
     drawPanels();
     if (const auto va = std::exchange(g.toString, std::nullopt)) toggleString(*va);
+    drawDebugger();
     drawPlugins();
     syncViews();
     drawDialogs();
@@ -94,6 +97,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int show) {
     }
 
     window::run(frame);
+    stopDebugger();
     stopPlugins();
     stopMcp();
     stopSearch();

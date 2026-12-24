@@ -80,6 +80,7 @@ set_target_properties(velocity_dism_cli PROPERTIES
 add_executable(velocity_dism WIN32
   "${CMAKE_SOURCE_DIR}/src/gui/GuiMain.cpp"
   "${CMAKE_SOURCE_DIR}/src/gui/App.cpp"
+  "${CMAKE_SOURCE_DIR}/src/gui/Debug.cpp"
   "${CMAKE_SOURCE_DIR}/src/gui/Dialogs.cpp"
   "${CMAKE_SOURCE_DIR}/src/gui/Mcp.cpp"
   "${CMAKE_SOURCE_DIR}/src/gui/Panels.cpp"
@@ -120,6 +121,7 @@ set_target_properties(codeview_check PROPERTIES
 
 add_executable(gui_check EXCLUDE_FROM_ALL
   "${CMAKE_SOURCE_DIR}/tests/gui/check.cpp"
+  "${CMAKE_SOURCE_DIR}/src/gui/Debug.cpp"
   "${CMAKE_SOURCE_DIR}/src/gui/Dialogs.cpp"
   "${CMAKE_SOURCE_DIR}/src/gui/Mcp.cpp"
   "${CMAKE_SOURCE_DIR}/src/gui/Panels.cpp"
@@ -137,8 +139,23 @@ add_library(probe MODULE EXCLUDE_FROM_ALL "${CMAKE_SOURCE_DIR}/tests/plugins/pro
 target_include_directories(probe PRIVATE "${CMAKE_SOURCE_DIR}/sdk")
 set_target_properties(probe PROPERTIES
   LIBRARY_OUTPUT_DIRECTORY "$<TARGET_FILE_DIR:gui_check>/test_plugins")
-add_dependencies(gui_check probe sig_maker)
+add_dependencies(gui_check probe sig_maker debugger_target)
 set_target_properties(gui_check PROPERTIES
+  RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+
+add_executable(debugger_target EXCLUDE_FROM_ALL "${CMAKE_SOURCE_DIR}/tests/debugger/target.cpp")
+target_compile_options(debugger_target PRIVATE /GS-)
+set_target_properties(debugger_target PROPERTIES
+  RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+add_executable(debugger_check EXCLUDE_FROM_ALL "${CMAKE_SOURCE_DIR}/tests/debugger/check.cpp")
+target_link_libraries(debugger_check PRIVATE velocity_dism_core)
+add_dependencies(debugger_check debugger_target)
+set_target_properties(debugger_check PROPERTIES
+  RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+
+add_executable(lines_check EXCLUDE_FROM_ALL "${CMAKE_SOURCE_DIR}/tests/lines/check.cpp")
+target_link_libraries(lines_check PRIVATE velocity_dism_core)
+set_target_properties(lines_check PROPERTIES
   RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 
 add_executable(search_check EXCLUDE_FROM_ALL

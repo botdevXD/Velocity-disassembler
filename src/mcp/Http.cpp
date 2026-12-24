@@ -106,21 +106,21 @@ static bool readBody(Connection& c, const Request& r, std::string& body, int& st
         for (;;) {
             std::string line, end;
             if (!c.until("\r\n", 1024, line)) return false;
-            size_t n = 0;
+            unsigned long long n = 0;
             const auto parsed = std::from_chars(line.data(), line.data() + line.size(), n, 16);
             if (parsed.ec != std::errc()) return false;
             if (n > kMostBody - body.size()) { status = 413; return false; }
             if (!n) { do if (!c.until("\r\n", 8192, line)) return false; while (line != "\r\n"); return true; }
-            if (!c.exactly(n, body) || !c.exactly(2, end)) return false;
+            if (!c.exactly((size_t)n, body) || !c.exactly(2, end)) return false;
         }
     }
     const std::string& length = r.header("content-length");
     if (length.empty()) return true;
-    size_t n = 0;
+    unsigned long long n = 0;
     const auto parsed = std::from_chars(length.data(), length.data() + length.size(), n);
     if (parsed.ec != std::errc() || parsed.ptr != length.data() + length.size()) return false;
     if (n > kMostBody) { status = 413; return false; }
-    return c.exactly(n, body);
+    return c.exactly((size_t)n, body);
 }
 
 static bool answer(Connection& c, const Response& r, bool keep) {

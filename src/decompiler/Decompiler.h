@@ -44,9 +44,10 @@ struct Details {
     std::vector<Variable> vars;
     std::vector<Field>    fields;
     std::vector<std::pair<VA, u32>> places;
-    std::vector<VA>       rows;
+    std::vector<VA>       rows, starts;
     std::vector<std::pair<u32, std::string>> declared;
     u32                   head = 0, body = 0;
+    VA                    entry = 0;
 };
 
 struct Note {
@@ -57,6 +58,7 @@ struct Note {
 };
 
 i64               rowOf(const analysis::Function& fn, const Details& d, VA va, bool exact = false);
+std::vector<u32>  rowsOf(const analysis::Program& prog, const analysis::Function& fn, const Details& d, VA va);
 std::vector<Note> notesOf(const analysis::Program& prog, const analysis::Function& fn, const Details& d, const Tweaks& tweaks);
 bool              notePlace(const analysis::Program& prog, const analysis::Function& fn, const Details& d, u32 row, Note& at);
 std::string       withNotes(const std::string& text, const std::vector<Note>& notes);

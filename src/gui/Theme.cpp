@@ -211,6 +211,17 @@ void drawIcon(ImDrawList* dl, Icon icon, ImVec2 c, float size, ImU32 color) {
         case Icon::Close:    line(-0.7f, -0.7f, 0.7f, 0.7f); line(0.7f, -0.7f, -0.7f, 0.7f); break;
         case Icon::Back:     line(-0.85f, 0, 0.85f, 0); line(-0.85f, 0, -0.2f, -0.65f); line(-0.85f, 0, -0.2f, 0.65f); break;
         case Icon::Forward:  line(-0.85f, 0, 0.85f, 0); line(0.85f, 0, 0.2f, -0.65f); line(0.85f, 0, 0.2f, 0.65f); break;
+        case Icon::Play:     dl->AddTriangleFilled(ImVec2(c.x - 0.6f * r, c.y - 0.85f * r), ImVec2(c.x + 0.85f * r, c.y), ImVec2(c.x - 0.6f * r, c.y + 0.85f * r), color); break;
+        case Icon::Pause:    box(-0.65f, -0.8f, -0.15f, 0.8f); box(0.15f, -0.8f, 0.65f, 0.8f); break;
+        case Icon::Stop:     box(-0.7f, -0.7f, 0.7f, 0.7f); break;
+        case Icon::Into:     line(0, -0.95f, 0, 0.3f); line(0, 0.3f, -0.45f, -0.15f); line(0, 0.3f, 0.45f, -0.15f); dl->AddCircleFilled(ImVec2(c.x, c.y + 0.78f * r), 0.22f * r, color); break;
+        case Icon::Out:      line(0, 0.3f, 0, -0.95f); line(0, -0.95f, -0.45f, -0.5f); line(0, -0.95f, 0.45f, -0.5f); dl->AddCircleFilled(ImVec2(c.x, c.y + 0.78f * r), 0.22f * r, color); break;
+        case Icon::Over:
+            dl->PathArcTo(ImVec2(c.x - 0.05f * r, c.y + 0.15f * r), 0.75f * r, -3.0f, -0.25f);
+            dl->PathStroke(color, 0, t);
+            line(0.72f, 0.0f, 0.95f, -0.55f); line(0.72f, 0.0f, 0.2f, -0.2f);
+            dl->AddCircleFilled(ImVec2(c.x - 0.05f * r, c.y + 0.78f * r), 0.22f * r, color);
+            break;
     }
 }
 

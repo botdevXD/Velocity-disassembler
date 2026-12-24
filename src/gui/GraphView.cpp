@@ -260,6 +260,10 @@ GraphView::Event GraphView::draw(const char* id, VA cursor) {
             const VA next = r + 1 < (int)box.rows.size() ? box.rows[r + 1].va : fn_->blocks[i].end;
             if (cursor >= row.va && cursor < next) dl->AddRectFilled(ImVec2(a.x + 5 * z, y), ImVec2(b.x - 5 * z, y + rh), col::kSelect);
             const std::string& s = row.text.s;
+            if (const RowMark mark = marks_ ? marks_(row.va) : RowMark{}; mark.point || mark.here) {
+                dl->AddRectFilled(ImVec2(a.x + 5 * z, y), ImVec2(b.x - 5 * z, y + rh), markColor(mark));
+                drawMark(dl, ImVec2(a.x + kPadX * z * 0.45f, y + rh / 2), 2.9f * z, mark);
+            }
             drawLit(dl, row.text, mark_, ImVec2(tx, y), cw, rh);
             const size_t sp = s.find(' ');
             dl->AddText(fonts.mono, fs, ImVec2(tx, ty), col::kDim, s.c_str(), s.c_str() + sp);

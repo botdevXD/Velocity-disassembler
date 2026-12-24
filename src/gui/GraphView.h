@@ -1,6 +1,7 @@
 #pragma once
 #include "analysis/AsmPrinter.h"
 #include "analysis/Program.h"
+#include "gui/CodeView.h"
 #include "gui/Graph.h"
 #include "gui/Theme.h"
 #include <memory>
@@ -29,6 +30,7 @@ public:
     void  setNameKind(NameKind kind) { nameKind_ = std::move(kind); }
     void  setRewrite(std::function<std::string(VA, std::string)> f) { rewrite_ = std::move(f); }
     void  setMenu(std::function<void()> items) { menu_ = std::move(items); }
+    void  setMarks(std::function<RowMark(VA)> marks) { marks_ = std::move(marks); }
     void  setWordMenu(std::function<void(const std::string&)> items) { wordMenu_ = std::move(items); }
     Event draw(const char* id, VA cursor);
 
@@ -60,6 +62,7 @@ private:
     NameKind                              nameKind_;
     std::function<void(const std::string&)> wordMenu_;
     std::function<void()> menu_;
+    std::function<RowMark(VA)> marks_;
 };
 
 }

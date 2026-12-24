@@ -8,10 +8,18 @@
 
 namespace velocity_dism::gui {
 
+struct RowMark {
+    enum Point : u8 { None, On, Off, Waiting };
+    Point point = None;
+    bool  here = false;
+};
+void drawMark(ImDrawList* dl, ImVec2 centre, float size, const RowMark& mark);
+ImU32 markColor(const RowMark& mark);
+
 class CodeView {
 public:
     enum class Syntax { C, Asm, Hex };
-    enum class Action { None, Jump, Xrefs, Number, Rename, Comment, String };
+    enum class Action { None, Jump, Xrefs, Number, Rename, Comment, String, Point };
 
     struct Event {
         Action      action = Action::None;
@@ -29,6 +37,8 @@ public:
     void  setMenu(std::function<void()> items) { menu_ = std::move(items); }
     void  setNameKind(NameKind kind) { nameKind_ = std::move(kind); }
     void  setGlow(std::function<std::pair<int, int>(i64)> columns) { glow_ = std::move(columns); }
+    void  setMarks(std::function<RowMark(i64)> marks) { marks_ = std::move(marks); }
+    std::pair<i64, int> picked() const { return {pick_.row, pick_.col}; }
     void  scrollTo(i64 row);
     void  show(i64 row);
     void  moveTo(i64 row);
@@ -43,6 +53,7 @@ public:
     Event draw(const char* id);
 
     i64 caretRow() const { return caret_.row; }
+    u64 clicks() const { return clicks_; }
 
     struct Spot {
         i64 top = 0, row = 0;
@@ -82,9 +93,11 @@ private:
     std::function<void()>           menu_;
     NameKind                        nameKind_;
     std::function<std::pair<int, int>(i64)> glow_;
+    std::function<RowMark(i64)>     marks_;
     i64                             page_ = 1;
     bool                            sideways_ = false;
     bool                            numbers_ = false;
+    u64                             clicks_ = 0;
 };
 
 }

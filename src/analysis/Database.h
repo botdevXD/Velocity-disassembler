@@ -35,6 +35,8 @@ struct Database {
     std::map<RVA, std::string>   comments;
     std::map<RVA, Program::MadeString> strings;
     std::vector<Number>          numbers;
+    struct Point { std::string module; u64 at = 0; u8 kind = 0, size = 1; bool on = true; };
+    std::vector<Point>           points;
 };
 
 bool isDatabase(const std::string& path);

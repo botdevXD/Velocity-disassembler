@@ -59,6 +59,16 @@ void CodeView::moveTo(i64 row) {
     anchor_ = caret_ = pick_ = Pos{row, 0};
 }
 
+ImU32 markColor(const RowMark& m) { return m.here ? col::rgb(0x34D399, 46) : m.point == RowMark::On ? col::rgb(0xFB7185, 42) : m.point ? col::rgb(0xFB7185, 18) : 0; }
+
+void drawMark(ImDrawList* dl, ImVec2 c, float size, const RowMark& m) {
+    if (m.point == RowMark::On) dl->AddCircleFilled(c, m.here ? size * 1.35f : size, col::kRed);
+    else if (m.point) dl->AddCircle(c, size - 0.5f, m.point == RowMark::Off ? col::kDim : col::kRed, 0, std::max(1.0f, size * 0.3f));
+    if (!m.here) return;
+    const float r = size * 0.95f;
+    dl->AddTriangleFilled(ImVec2(c.x - r * 0.75f, c.y - r), ImVec2(c.x + r, c.y), ImVec2(c.x - r * 0.75f, c.y + r), m.point == RowMark::On ? IM_COL32_WHITE : col::kGreen);
+}
+
 float CodeView::gutter() const {
     if (!numbers_) return 0;
     int digits = 3;
@@ -165,8 +175,14 @@ CodeView::Event CodeView::draw(const char* id) {
         return line(p.row).wordAt(p.col, a, b);
     };
 
+    if (hovered && rows_ > 0 && (ImGui::IsMouseClicked(ImGuiMouseButton_Left) || ImGui::IsMouseClicked(ImGuiMouseButton_Right))) ++clicks_;
     if (rows_ > 0) {
-        if (hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+        const bool margin = marks_ && io.MousePos.x < p0.x + (numbers_ ? side : pad) && io.MousePos.x >= p0.x;
+        if (hovered && margin) ImGui::SetMouseCursor(ImGuiMouseCursor_Arrow);
+        if (hovered && margin && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+            if (const i64 r = top_ + (i64)ImFloor((io.MousePos.y - p0.y) / lh); r < rows_) { ev.action = Action::Point; ev.row = r; anchor_ = caret_ = pick_ = Pos{r, 0}; }
+            ImGui::ClearActiveID();
+        } else if (hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
             int n = ImGui::GetMouseClickedCount(ImGuiMouseButton_Left), a = 0, b = 0;
             Pos p = hit(io.MousePos);
             std::string w = wordUnder(io.MousePos, &a, &b);
@@ -282,13 +298,16 @@ CodeView::Event CodeView::draw(const char* id) {
         const std::string& s = row.s;
         const float y = p0.y + i * lh;
         maxCols_ = std::max(maxCols_, (int)s.size());
+        const RowMark mark = marks_ ? marks_(r) : RowMark{};
         if (r == caret_.row)
             dl->AddRectFilled(ImVec2(p0.x, y), ImVec2(p1.x, y + lh), col::rgb(0x352B4D, 150));
+        if (const ImU32 tint = markColor(mark)) dl->AddRectFilled(ImVec2(p0.x, y), ImVec2(p1.x, y + lh), tint);
         if (numbers_) {
             const std::string number = std::to_string(r + 1);
             dl->AddText(ImVec2(p0.x + side - px(9) - number.size() * cw, y + down), r == caret_.row ? col::kText2 : col::kFaint, number.c_str());
+            if (mark.point || mark.here) drawMark(dl, ImVec2(p0.x + px(7), y + lh / 2), px(4), mark);
             dl->PushClipRect(ImVec2(p0.x + side, p0.y), p1, true);
-        }
+        } else if (mark.point || mark.here) drawMark(dl, ImVec2(p0.x + pad / 2, y + lh / 2), px(4), mark);
         drawLit(dl, row, mark_, ImVec2(x0, y), cw, lh);
         if (!(a == b) && r >= a.row && r <= b.row) {
             float from = r == a.row ? a.col * cw : 0.0f;

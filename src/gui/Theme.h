@@ -51,7 +51,7 @@ struct FontScope {
 };
 
 enum class Icon { Search, Terminal, Refresh, Graph, Linear, Code, ZoomIn, ZoomOut, Fit, ChevronDown, ChevronRight,
-                  Function, Minimize, Maximize, Restore, Close, Back, Forward };
+                  Function, Minimize, Maximize, Restore, Close, Back, Forward, Play, Pause, Stop, Into, Over, Out };
 void drawIcon(ImDrawList* dl, Icon icon, ImVec2 centre, float size, ImU32 color);
 
 bool iconButton(const char* id, Icon icon, ImVec2 size, bool enabled = true, const char* tip = nullptr);

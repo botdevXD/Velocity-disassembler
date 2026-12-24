@@ -7,6 +7,7 @@
 #include <chrono>
 #include <mutex>
 #include <thread>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace velocity_dism::decomp {
@@ -37,10 +38,7 @@ std::string variableProblem(const analysis::Program& prog, const std::vector<Var
     return {};
 }
 
-static std::vector<RVA> commentsIn(const analysis::Program& prog, const analysis::Function& fn, bool one = false) {
-    std::vector<RVA> out;
-    const auto& all = prog.comments();
-    if (all.empty()) return out;
+static std::vector<const analysis::Function*> partsOf(const analysis::Program& prog, const analysis::Function& fn) {
     std::vector<const analysis::Function*> parts{&fn};
     for (size_t i = 0; i < parts.size() && parts.size() < 2000; ++i)
         if (const analysis::Guarded* g = prog.guardsOf(*parts[i]))
@@ -48,7 +46,14 @@ static std::vector<RVA> commentsIn(const analysis::Program& prog, const analysis
                 const analysis::Function* f = t.funclet && t.handler ? prog.function(prog.image()->rvaToVA(t.handler)) : nullptr;
                 if (f && std::find(parts.begin(), parts.end(), f) == parts.end()) parts.push_back(f);
             }
-    for (const analysis::Function* f : parts)
+    return parts;
+}
+
+static std::vector<RVA> commentsIn(const analysis::Program& prog, const analysis::Function& fn, bool one = false) {
+    std::vector<RVA> out;
+    const auto& all = prog.comments();
+    if (all.empty()) return out;
+    for (const analysis::Function* f : partsOf(prog, fn))
         for (const analysis::BasicBlock& b : f->blocks) {
             const RVA to = prog.image()->vaToRVA(b.end);
             for (auto it = all.lower_bound(prog.image()->vaToRVA(b.start)); it != all.end() && it->first < to; ++it) {
@@ -61,17 +66,214 @@ static std::vector<RVA> commentsIn(const analysis::Program& prog, const analysis
     return out;
 }
 
-i64 rowOf(const analysis::Function& fn, const Details& d, VA va, bool exact) {
+static VA placeOf(const analysis::Function& fn, const Details& d, VA va, bool exact) {
     const auto& all = d.places;
-    if (all.empty()) return -1;
+    if (all.empty()) return 0;
     const auto it = std::lower_bound(all.begin(), all.end(), va, [](const auto& p, VA x) { return p.first < x; });
-    if (it != all.end() && it->first == va) return it->second;
-    if (exact) return -1;
+    if (it != all.end() && it->first == va) return va;
+    if (exact) return 0;
     auto b = std::upper_bound(fn.blocks.begin(), fn.blocks.end(), va, [](VA v, const analysis::BasicBlock& x) { return v < x.start; });
-    if (b == fn.blocks.begin() || va >= (--b)->end) return -1;
-    if (it != all.end() && it->first < b->end) return it->second;
-    if (it != all.begin() && std::prev(it)->first >= b->start) return std::prev(it)->second;
-    return it != all.end() ? it->second : all.back().second;
+    if (b == fn.blocks.begin() || va >= (--b)->end) return 0;
+    if (it != all.end() && it->first < b->end) return it->first;
+    if (it != all.begin() && std::prev(it)->first >= b->start) return std::prev(it)->first;
+    return it != all.end() ? it->first : all.back().first;
+}
+
+i64 rowOf(const analysis::Function& fn, const Details& d, VA va, bool exact) {
+    const VA at = placeOf(fn, d, va, exact);
+    if (!at) return -1;
+    return std::lower_bound(d.places.begin(), d.places.end(), at, [](const auto& p, VA x) { return p.first < x; })->second;
+}
+
+std::vector<u32> rowsOf(const analysis::Program& prog, const analysis::Function& fn, const Details& d, VA va) {
+    std::vector<u32> out;
+    if (!d.body) return out;
+    const auto add = [&](u32 row) { if (std::find(out.begin(), out.end(), row) == out.end()) out.push_back(row); };
+    if (va == fn.entry) {
+        for (u32 r = d.body; r < d.starts.size(); ++r) if (d.rows[r] && d.starts[r] == va) add(r);
+        if (out.empty()) add(d.head);
+        return out;
+    }
+    const analysis::Function* in = &fn;
+    const auto holds = [&](const analysis::Function& f) {
+        const auto b = std::upper_bound(f.blocks.begin(), f.blocks.end(), va, [](VA v, const analysis::BasicBlock& x) { return v < x.start; });
+        return b != f.blocks.begin() && va < std::prev(b)->end;
+    };
+    if (!holds(fn)) {
+        const auto parts = partsOf(prog, fn);
+        const auto it = std::find_if(parts.begin(), parts.end(), [&](const analysis::Function* f) { return holds(*f); });
+        if (it == parts.end()) return out;
+        in = *it;
+    }
+    const VA at = placeOf(*in, d, va, false);
+    if (!at) { if (in == &fn) add(d.head); return out; }
+    for (auto it = std::lower_bound(d.places.begin(), d.places.end(), at, [](const auto& p, VA x) { return p.first < x; }); it != d.places.end() && it->first == at; ++it) add(it->second);
+    return out;
+}
+
+static std::vector<int> dominators(const analysis::Function& fn) {
+    const int n = (int)fn.blocks.size();
+    std::vector<int> idom(n, -1), order, number(n, -1);
+    const size_t top = fn.blockIndex(fn.entry);
+    if (top == analysis::Function::kNoBlock) return idom;
+    std::vector<std::pair<int, size_t>> stack{{(int)top, 0}};
+    std::vector<char> seen(n, 0);
+    seen[top] = 1;
+    while (!stack.empty()) {
+        auto& [b, k] = stack.back();
+        if (k < fn.blocks[b].succs.size()) {
+            const size_t to = fn.blockIndex(fn.blocks[b].succs[k++]);
+            if (to != analysis::Function::kNoBlock && !seen[to]) { seen[to] = 1; stack.push_back({(int)to, 0}); }
+            continue;
+        }
+        number[b] = (int)order.size();
+        order.push_back(b);
+        stack.pop_back();
+    }
+    std::vector<std::vector<int>> into(n);
+    for (const int b : order) for (const VA s : fn.blocks[b].succs) if (const size_t to = fn.blockIndex(s); to != analysis::Function::kNoBlock) into[to].push_back(b);
+    idom[top] = (int)top;
+    for (bool again = true; again;) {
+        again = false;
+        for (size_t i = order.size(); i-- > 0;) {
+            const int b = order[i];
+            if (b == (int)top) continue;
+            int d = -1;
+            for (int p : into[b]) {
+                if (idom[p] < 0) continue;
+                if (d < 0) { d = p; continue; }
+                while (p != d) { while (number[p] < number[d]) p = idom[p]; while (number[d] < number[p]) d = idom[d]; }
+            }
+            if (d != idom[b]) { idom[b] = d; again = true; }
+        }
+    }
+    return idom;
+}
+
+namespace {
+class Starts {
+public:
+    Starts(const analysis::Program& prog, const analysis::Function& fn, Details& d) : prog_(prog), fn_(fn), d_(d), decoder_(prog.image()->bitness()) {}
+
+    void find(const std::vector<Printer::Main>& mains, const std::string& text) {
+        d_.starts.assign(d_.rows.size(), 0);
+        std::vector<std::pair<u32, VA>> byRow;
+        for (const auto& [va, row] : d_.places) byRow.push_back({row, va});
+        std::sort(byRow.begin(), byRow.end());
+        byRow.erase(std::unique(byRow.begin(), byRow.end()), byRow.end());
+        size_t m = 0;
+        for (size_t i = 0, to; i < byRow.size(); i = to) {
+            const u32 row = byRow[i].first;
+            for (to = i; to < byRow.size() && byRow[to].first == row; ++to) {}
+            while (m < mains.size() && mains[m].row < row) ++m;
+            size_t end = m;
+            while (end < mains.size() && mains[end].row == row) ++end;
+            if (row < d_.starts.size()) d_.starts[row] = startOf(row, {byRow.begin() + i, byRow.begin() + to}, {mains.begin() + m, mains.begin() + end});
+        }
+        openers(text);
+    }
+
+private:
+    struct Spot { const analysis::Function* fn = nullptr; int block = -1; VA va = 0; };
+
+    const analysis::Program& prog_;
+    const analysis::Function& fn_;
+    Details& d_;
+    disasm::Disassembler decoder_;
+    std::unordered_map<const analysis::Function*, std::vector<int>> idoms_;
+
+    Spot spot(VA va) {
+        const auto in = [&](const analysis::Function& f) {
+            const auto b = std::upper_bound(f.blocks.begin(), f.blocks.end(), va, [](VA v, const analysis::BasicBlock& x) { return v < x.start; });
+            return b != f.blocks.begin() && va < std::prev(b)->end ? (int)(b - f.blocks.begin()) - 1 : -1;
+        };
+        if (const int b = in(fn_); b >= 0) return {&fn_, b, va};
+        const analysis::Function* other = prog_.functionContaining(va);
+        return other ? Spot{other, in(*other), va} : Spot{};
+    }
+
+    bool acts(const Spot& s) {
+        const auto i = std::lower_bound(s.fn->insns.begin(), s.fn->insns.end(), s.va, [](const disasm::Instruction& x, VA v) { return x.address < v; });
+        if (i == s.fn->insns.end() || i->address != s.va) return false;
+        if (i->isCall()) return true;
+        ZydisDecodedInstruction in;
+        ZydisDecodedOperand o[ZYDIS_MAX_OPERAND_COUNT];
+        if (!decoder_.reDecode(*i, in, o)) return false;
+        for (int k = 0; k < in.operand_count_visible; ++k)
+            if (o[k].type == ZYDIS_OPERAND_TYPE_MEMORY && (o[k].actions & ZYDIS_OPERAND_ACTION_MASK_WRITE)) return true;
+        return false;
+    }
+
+    bool above(const Spot& a, const Spot& b) {
+        if (a.fn != b.fn || a.block < 0 || b.block < 0) return false;
+        if (a.block == b.block) return true;
+        auto [it, fresh] = idoms_.try_emplace(a.fn);
+        if (fresh) it->second = dominators(*a.fn);
+        const auto& idom = it->second;
+        for (int x = b.block; idom[x] >= 0 && idom[x] != x;) if ((x = idom[x]) == a.block) return true;
+        return false;
+    }
+
+    size_t rowsAt(VA va) const {
+        const auto [a, b] = std::equal_range(d_.places.begin(), d_.places.end(), std::pair<VA, u32>{va, 0}, [](const auto& x, const auto& y) { return x.first < y.first; });
+        size_t n = 0;
+        for (auto i = a; i != b; ++i) n += std::none_of(a, i, [&](const auto& p) { return p.second == i->second; });
+        return n;
+    }
+
+    VA startOf(u32 row, const std::vector<std::pair<u32, VA>>& all, const std::vector<Printer::Main>& mains) {
+        std::vector<Spot> own, acting;
+        for (const auto& [r, va] : all) if (const Spot s = spot(va); s.block >= 0) { own.push_back(s); if (acts(s)) acting.push_back(s); }
+        std::vector<Spot> firsts = acting;
+        for (const auto& m : mains) {
+            Spot at = spot(m.ea);
+            if (at.block < 0) continue;
+            if (m.ret && rowsAt(m.ea) > 1) {
+                const Spot* best = nullptr;
+                for (const Spot& s : own) if (s.va != m.ea && rowsAt(s.va) == 1 && (!best || above(*best, s))) best = &s;
+                if (best) at = *best;
+            }
+            firsts.push_back(at);
+        }
+        if (firsts.empty()) return d_.rows[row];
+        const auto top = [&](const std::vector<Spot>& of) -> const Spot* {
+            for (const Spot& a : of) if (std::all_of(of.begin(), of.end(), [&](const Spot& b) { return above(a, b); })) return &a;
+            return nullptr;
+        };
+        const Spot* lead = top(firsts);
+        if (!lead && !acting.empty()) lead = top(acting);
+        if (!lead) lead = &firsts[acting.size() < firsts.size() ? acting.size() : 0];
+        Spot from = *lead;
+        for (const Spot& s : firsts) if (s.fn == from.fn && s.block == from.block && s.va < from.va) from = s;
+        const VA begin = from.fn->blocks[from.block].start;
+        auto it = std::lower_bound(d_.places.begin(), d_.places.end(), from.va, [](const auto& p, VA x) { return p.first < x; });
+        while (it != d_.places.begin()) {
+            const VA before = std::prev(it)->first;
+            if (before < begin) break;
+            bool mine = false;
+            while (it != d_.places.begin() && std::prev(it)->first == before) mine |= (--it)->second == row;
+            if (!mine) break;
+            from.va = before;
+        }
+        return from.va;
+    }
+
+    void openers(const std::string& text) {
+        std::vector<size_t> lines{0};
+        for (size_t i = 0; i < text.size(); ++i) if (text[i] == '\n') lines.push_back(i + 1);
+        const auto opens = [&](u32 row) {
+            if (row + 1 >= lines.size()) return false;
+            const size_t at = text.find_first_not_of(' ', lines[row]);
+            if (at == std::string::npos || at + 1 >= lines[row + 1]) return true;
+            const std::string_view s = std::string_view(text).substr(at, lines[row + 1] - 1 - at);
+            for (const char* w : {"{", "else", "do", "try", "__try", "__finally", "default:"}) if (s == w) return true;
+            for (const char* w : {"case ", "LABEL_", "catch ", "__except"}) if (s.starts_with(w)) return true;
+            return false;
+        };
+        for (u32 r = (u32)d_.starts.size(); r-- > d_.body;)
+            if (!d_.starts[r] && r + 1 < d_.starts.size() && opens(r)) d_.starts[r] = d_.starts[r + 1];
+    }
+};
 }
 
 static VA spotOf(const analysis::Function& fn, const Details& d, u32 row, bool start = false) {
@@ -163,7 +365,7 @@ std::string Decompiler::decompile(const analysis::Function& fn, const Tweaks& tw
     u32 skipped = 0;
     if (fn.cut) { ++skipped; text = "// Only the first " + std::to_string(fn.insns.size()) + " instructions of this function were analyzed\n" + text; }
     if (details) {
-        *details = {printer.args(), printer.returnType(), printer.returnWhere(), printer.variables(), printer.fields(), printer.places(), {}, printer.declared(), printer.head() + skipped, printer.body() + skipped};
+        *details = {printer.args(), printer.returnType(), printer.returnWhere(), printer.variables(), printer.fields(), printer.places(), {}, {}, printer.declared(), printer.head() + skipped, printer.body() + skipped, fn.entry};
         for (auto& [row, key] : details->declared) row += skipped;
         details->rows.assign((size_t)std::count(text.begin(), text.end(), '\n') + 1, 0);
         for (auto& [va, row] : details->places) {
@@ -171,6 +373,9 @@ std::string Decompiler::decompile(const analysis::Function& fn, const Tweaks& tw
             if (row < details->rows.size() && !details->rows[row]) details->rows[row] = va;
         }
         std::stable_sort(details->places.begin(), details->places.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+        auto mains = printer.mains();
+        for (auto& m : mains) m.row += skipped;
+        Starts(prog_, fn, *details).find(mains, text);
     }
     if (notes) text = withNotes(text, notesOf(prog_, fn, own, tweaks));
     return marked ? text : unmarked(text);

@@ -47,6 +47,14 @@ You get two programs:
 - C++ classes are read from RTTI: vftables, type descriptors, base classes and thrown types get their names without a PDB, and every field is labelled. Mac programs get their type info and vtables named the same way
 - Export all pseudocode to a `.c` file or the whole disassembly to a text file
 
+**Debugger**
+
+- Start a program or attach to a running one, 32-bit and 64-bit. It works on the normal Windows debug API, without a driver
+- Breakpoints from the linear view, the graph and the pseudocode, saved in the database. Up to four hardware breakpoints, which also stop when memory is written or read
+- Step by instruction, or by line when you are in the pseudocode. Run to the cursor or until the function returns
+- Registers, flags, stack, call stack, threads, loaded files, memory and the code outside of your program, with names, texts and vftables next to the values. Double-click a value to change it
+- Your image base stays as it is, addresses are translated to where the program really runs
+
 **Speed**
 
 - A 160 MB program with 365,000 functions and 26 million instructions opens in 1 to 1.5 seconds on a Ryzen 9 5950X with 16 threads
@@ -102,11 +110,22 @@ If you already have the sources of Zydis (with its `dependencies/zycore` submodu
 cmake -S . -B build -DFETCHCONTENT_SOURCE_DIR_ZYDIS=C:/src/zydis -DFETCHCONTENT_SOURCE_DIR_IMGUI=C:/src/imgui
 ```
 
+### Releases
+
+GitHub builds every push to `main` for x64 and x86. If the version in `assets/velocity.rc` has no release yet, it also makes one:
+
+1. Change the version in `assets/velocity.rc`, for example to `1.0.7`.
+2. Commit and push. When both builds are done, the release `v1.0.7` is online with `Velocity-Disassembler.win.x64.7z` and `Velocity-Disassembler.win.x86.7z`.
+
+The descriptions of the commits since the last release become its notes. If a build fails, nothing is released. The **Actions** tab shows why, and has the files of every push. The steps are in `.github/workflows/release.yml`.
+
 ## Use the app
 
 1. Start `velocity_dism.exe` and drop a program on the window. **File > Open...** and passing the file on the command line work too.
 2. Pick a function on the left. **Space** switches between graph and linear, **F5** shows the pseudocode.
 3. **Ctrl+S** saves your work as a `.veldb`. Open that file, or the program again, to continue.
+
+To debug it, press **F9**, enter its arguments and press Enter. It stops at the entry point. For a program that already runs use **Debugger > Attach to a process...**. If you open a dump, attach to the program it was made from: it is recognized by its header, and in the **Files** tab you can choose another file yourself.
 
 To add a PDB, drop it on the window or use **File > Load PDB file...**. It stays in the database. You get a warning if the PDB belongs to a different build.
 
@@ -130,6 +149,12 @@ To add a PDB, drop it on the window or use **File > Load PDB file...**. It stays
 | Ctrl+T, Ctrl+I, Ctrl+B | Find the next one |
 | Alt+Up, Alt+Down | Previous / next highlighted word |
 | Alt+Shift+Up, Alt+Shift+Down | Where a register is set / used |
+| F9 | Start debugging, continue |
+| F2 | Breakpoint on and off. A click left of the line does the same |
+| F7, F8 | Step into, step over |
+| Ctrl+F7 | Run until the function returns |
+| F4 | Run to the cursor |
+| Pause, Ctrl+F2 | Pause the program, end it |
 | Ctrl+S | Save the database |
 | Ctrl+wheel | Zoom the graph |
 
@@ -184,7 +209,8 @@ There are 28 tools:
 
 - x86 and x86-64 only. Files with nothing but ARM code are refused with a message
 - 32-bit Mac programs are read, but this is not tested
-- No debugger, no patching, no scripting, and types can't be edited by hand
+- The debugger runs Windows programs on this PC only, and the 32-bit version of the app can only debug 32-bit programs. It doesn't hide: a program that looks for a debugger finds one
+- No patching of files, no scripting, and types can't be edited by hand
 - Big programs need memory: one of 160 MB takes about 2.3 GB while it loads
 - A function is analyzed up to 300,000 instructions. The pseudocode says so when the rest is missing
 - Pseudocode is a reconstruction. Check it against the disassembly when a detail matters
@@ -200,6 +226,7 @@ There are 28 tools:
 | `src/disasm` | Decoding instructions with Zydis |
 | `src/analysis` | Functions, references, strings, search, databases |
 | `src/decompiler` | From instructions to pseudocode |
+| `src/debugger` | Running and controlling another program |
 | `src/gui` | The app |
 | `src/app` | The command line program |
 | `src/mcp` | The MCP server |
@@ -258,6 +285,20 @@ python tests/rtti/build.py build/rtti
 
 ```powershell
 python tests/rtti/run.py build/bin/Release/velocity_dism_cli.exe build/rtti/msvc_x64_O2/msvc_x64_O2.dll build/rtti/msvc_x64_O2/msvc_x64_O2.pdb
+```
+
+This one checks where every line of pseudocode starts: a breakpoint on a line has to stop before anything in that line runs, and has to show up on that line. It takes any program:
+
+```powershell
+cmake --build build --config Release --target lines_check
+build/bin/Release/lines_check.exe build/roundtrip/subject.dll
+```
+
+This one starts, steps and attaches to a small program of its own and compares every step, breakpoint and call stack with what should happen. Pass the 32-bit target to the 64-bit check too:
+
+```powershell
+cmake --build build --config Release --target debugger_check
+build/bin/Release/debugger_check.exe build/bin/Release/debugger_target.exe
 ```
 
 The scripts in `tests/pdb`, `tests/macho` and `tests/rtti` also need LLVM in `C:\Program Files\LLVM`.

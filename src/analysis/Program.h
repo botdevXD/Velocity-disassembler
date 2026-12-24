@@ -78,6 +78,7 @@ public:
     void setGuards(std::vector<Guarded> guards);
     std::vector<Guarded>& guards() { return guards_; }
     const Guarded* guardsOf(const Function& fn) const;
+    const Function* ownerOf(const Function& fn) const;
     void setRtti(Rtti rtti);
     const Rtti& rtti() const { return rtti_; }
     const RttiField* rttiAt(u32 rva) const;

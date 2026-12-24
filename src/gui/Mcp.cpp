@@ -1,5 +1,6 @@
 #include <winsock2.h>
 #include "gui/App.h"
+#include "gui/Debug.h"
 #include "gui/Plugins.h"
 #include "gui/Window.h"
 #include "imgui_internal.h"
@@ -136,7 +137,7 @@ public:
             if (!s.open) return;
             s.base = g.image->imageBase();
             s.cursor = cursor().value_or(0);
-            if (const auto* fn = shownFunction()) s.function = fn->entry;
+            if (const auto* fn = functionHere()) s.function = fn->entry;
         });
         return s;
     }
@@ -231,11 +232,16 @@ void addSettings() {
     h.TypeName = "Velocity";
     h.TypeHash = ImHashStr(h.TypeName);
     h.ReadOpenFn = [](ImGuiContext*, ImGuiSettingsHandler*, const char* name) -> void* {
-        return !std::strcmp(name, "MCP") ? (void*)&mcpSettings : !std::strcmp(name, "Analysis") ? (void*)&analysisSettings : !std::strcmp(name, "Plugins") ? (void*)&g_pluginSection : nullptr;
+        return !std::strcmp(name, "MCP") ? (void*)&mcpSettings : !std::strcmp(name, "Analysis") ? (void*)&analysisSettings : !std::strcmp(name, "Plugins") ? (void*)&g_pluginSection : !std::strcmp(name, "Debugger") ? (void*)&debugSettings : nullptr;
     };
     h.ReadLineFn = [](ImGuiContext*, ImGuiSettingsHandler*, void* of, const char* line) {
         int n = 0;
         if (of == &g_pluginSection) return readPluginSetting(line);
+        if (of == &debugSettings) {
+            if (std::sscanf(line, "StopAt=%d", &n) == 1 && n >= 0 && n < 3) debugSettings.stopAt = n;
+            if (std::sscanf(line, "Exceptions=%d", &n) == 1) debugSettings.exceptions = n != 0;
+            return;
+        }
         if (of == &analysisSettings) {
             if (std::sscanf(line, "Threads=%d", &n) == 1 && n >= 0) analysisSettings.threads = std::min(n, threadsHere());
             return;
@@ -246,6 +252,7 @@ void addSettings() {
     h.WriteAllFn = [](ImGuiContext*, ImGuiSettingsHandler* own, ImGuiTextBuffer* out) {
         out->appendf("[%s][MCP]\nPort=%d\nAutostart=%d\n\n", own->TypeName, mcpSettings.port, mcpSettings.autostart ? 1 : 0);
         out->appendf("[%s][Analysis]\nThreads=%d\n\n", own->TypeName, analysisSettings.threads);
+        out->appendf("[%s][Debugger]\nStopAt=%d\nExceptions=%d\n\n", own->TypeName, debugSettings.stopAt, debugSettings.exceptions ? 1 : 0);
         writePluginSettings(*out, own->TypeName);
     };
     ImGui::AddSettingsHandler(&h);

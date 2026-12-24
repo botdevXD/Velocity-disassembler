@@ -1,0 +1,85 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency: release
+
+jobs:
+  build:
+    name: Build ${{ matrix.arch }}
+    runs-on: windows-2025
+    strategy:
+      matrix:
+        include:
+          - arch: x64
+            platform: x64
+          - arch: x86
+            platform: Win32
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Configure
+        run: cmake -S . -B build -A ${{ matrix.platform }}
+
+      - name: Build
+        run: cmake --build build --config Release --parallel
+
+      - name: Decompile itself
+        run: build/bin/Release/velocity_dism_cli.exe build/bin/Release/velocity_dism.exe --export-c build/check.c
+
+      - name: Pack
+        working-directory: build/bin/Release
+        run: 7z a -mx=9 ../../../Velocity-Disassembler.win.${{ matrix.arch }}.7z velocity_dism.exe velocity_dism_cli.exe plugins
+
+      - uses: actions/upload-artifact@v7
+        with:
+          path: Velocity-Disassembler.win.${{ matrix.arch }}.7z
+          archive: false
+          if-no-files-found: error
+
+  release:
+    name: Release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - uses: actions/download-artifact@v8
+        with:
+          path: files
+          merge-multiple: true
+
+      - name: Publish
+        shell: bash
+        run: |
+          version=$(tr -d '\000\r' < assets/velocity.rc | sed -nE 's/.*"FileVersion", *"([0-9]+(\.[0-9]+)+)".*/\1/p')
+          if [ -z "$version" ]; then
+            echo "::error::No FileVersion in assets/velocity.rc"
+            exit 1
+          fi
+          tag=v$version
+          if gh release view "$tag" > /dev/null 2>&1; then
+            echo "::notice::$tag is already released. Change the version in assets/velocity.rc to make a new release"
+            exit 0
+          fi
+          range=$(git describe --tags --abbrev=0 --match 'v*')..HEAD
+          changes() {
+            git log --no-merges --reverse --format="$1" "$range" -- . ':!assets/velocity.rc'
+          }
+          if [ "$(changes %h | wc -l)" -eq 1 ]; then
+            changes %b > notes.md
+          else
+            changes '## %s%n%n%b' > notes.md
+          fi
+          gh release create "$tag" files/*.7z --target "$GITHUB_SHA" --title "Velocity Disassembler $tag" --notes-file notes.md

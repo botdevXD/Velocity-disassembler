@@ -1,4 +1,5 @@
 #include "gui/App.h"
+#include "gui/Debug.h"
 #include "gui/Window.h"
 #include "gui/Plugins.h"
 #include "core/Failure.h"
@@ -38,6 +39,7 @@ static void clearAll() {
     stopDecompiling();
     waitForPacking();
     const Change change;
+    debugClosed();
     g.results.reset();
     lit = {};
     g.sortedFns.clear();
@@ -205,6 +207,7 @@ void finishAnalysis() {
     g.dirty |= r->newDebug;
 
     rebuildViews(std::move(r->listing));
+    debugOpened();
     if (r->restore) applyEdits(r->db);
     if (g.selectedFunc < 0 && !(r->restore && r->db.cursor)) {
         if (g.image->entryPoint() && g.program->functionContaining(g.image->entryPoint())) jumpTo(g.image->entryPoint(), false);
@@ -322,6 +325,19 @@ void askOpen() {
     ofn.lpstrTitle  = "Open";
     if (GetOpenFileNameA(&ofn))
         leave(App::Next::Open, path);
+}
+
+std::string askProgram() {
+    char path[MAX_PATH] = {0};
+    OPENFILENAMEA ofn = {};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner   = window::handle();
+    ofn.lpstrFilter = "Programs (*.exe)\0*.exe\0All Files (*.*)\0*.*\0";
+    ofn.lpstrFile   = path;
+    ofn.nMaxFile    = MAX_PATH;
+    ofn.Flags       = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    ofn.lpstrTitle  = "Program to debug";
+    return GetOpenFileNameA(&ofn) ? path : "";
 }
 
 std::string pathText(const std::wstring& path) {
@@ -443,9 +459,9 @@ static void startDecompiling(VA fn, bool again, std::optional<CodeView::Spot> sp
 
 static void showPseudocode(std::string text, VA fn);
 
-static struct { i64 dis = -1, pseudo = -1; VA fn = 0; } g_synced;
+static struct { i64 dis = -1, pseudo = -1; VA fn = 0; u64 clicks = 0; } g_synced;
 
-static void synced() { g_synced = {g.disasmView.caretRow(), g.pseudoView.caretRow(), g.selectedFuncVA}; }
+static void synced() { g_synced = {g.disasmView.caretRow(), g.pseudoView.caretRow(), g.selectedFuncVA, g.pseudoView.clicks()}; }
 
 static i64 linearRowOf(VA va, bool exact = false) {
     const analysis::Function* fn = g.program->functionContaining(va);
@@ -453,37 +469,59 @@ static i64 linearRowOf(VA va, bool exact = false) {
     return item >= 0 ? item : g.listing->rowForVA(va);
 }
 
-i64 pseudocodeRowOf(VA va, bool exact) {
-    const analysis::Function* fn = g.pseudocode.empty() ? nullptr : g.program->function(g.selectedFuncVA);
-    if (!fn || (va == fn->entry && !exact)) return -1;
-    return decomp::rowOf(*fn, g.details, va);
+std::vector<u32> pseudocodeRowsOf(VA va) {
+    const analysis::Function* fn = !g.program || g.pseudocode.empty() ? nullptr : g.program->function(g.selectedFuncVA);
+    return fn ? decomp::rowsOf(*g.program, *fn, g.details, va) : std::vector<u32>();
 }
 
-static VA addressOfPseudo(i64 row) {
-    const auto& rows = g.details.rows;
-    if (row < 0 || row >= (i64)rows.size()) return 0;
-    for (i64 r = row; r >= 0 && row - r < 4; --r) if (rows[r]) return rows[r];
-    for (i64 r = row; r < (i64)rows.size(); ++r) if (rows[r]) return rows[r];
+i64 pseudocodeRowOf(VA va, bool exact) {
+    if (va == g.selectedFuncVA && !exact) return -1;
+    const auto rows = pseudocodeRowsOf(va);
+    return rows.empty() ? -1 : (i64)rows[0];
+}
+
+i64 rowOfStop(VA va) {
+    static struct { VA fn = 0; u32 row = 0; } last;
+    const auto rows = pseudocodeRowsOf(va);
+    if (rows.empty()) return -1;
+    if (last.fn != g.selectedFuncVA || std::find(rows.begin(), rows.end(), last.row) == rows.end()) last = {g.selectedFuncVA, rows[0]};
+    return last.row;
+}
+
+std::optional<VA> lineStart(i64 row) {
+    const auto& d = g.details;
+    if (row < 0 || !g.program || g.pseudocode.empty()) return std::nullopt;
+    if (row < (i64)d.body || d.starts.empty()) return g.selectedFuncVA;
+    return row < (i64)d.starts.size() && d.starts[row] ? std::optional<VA>(d.starts[row]) : std::nullopt;
+}
+
+VA addressOfPseudo(i64 row) {
+    row = std::min<i64>(row, std::max<i64>(0, (i64)g.details.starts.size() - 1));
+    for (i64 r = row; r >= 0; --r) if (const auto va = lineStart(r)) return *va;
     return 0;
 }
 
 static void showInPseudocode(VA va, bool exact = false) {
     if (g_decompiling && g_decompiling->fn == g.selectedFuncVA && !g_decompiling->again) { g_decompiling->goal = va; return; }
-    if (const i64 row = pseudocodeRowOf(va, exact); row >= 0) g.pseudoView.moveTo(row);
-    else if (va == g.selectedFuncVA) g.pseudoView.moveTo(0);
+    if (va == g.selectedFuncVA && !exact) { g.pseudoView.moveTo(0); return; }
+    const auto rows = pseudocodeRowsOf(va);
+    if (rows.empty()) return;
+    const i64 now = g.pseudoView.caretRow();
+    g.pseudoView.moveTo(std::find(rows.begin(), rows.end(), (u32)now) != rows.end() ? now : (i64)rows[0]);
 }
 
 void syncViews() {
     if (!g.program || !g.listing || g.pseudocode.empty() || (g_decompiling && !g_decompiling->again)) return;
     const int mode = g.panes[g.pane];
     const bool same = g_synced.fn == g.selectedFuncVA;
-    if (mode == kDecompiler && same && g.pseudoView.caretRow() != g_synced.pseudo) {
-        if (const VA va = addressOfPseudo(g.pseudoView.caretRow())) g.disasmView.moveTo(linearRowOf(va));
-    } else if (mode == kLinear && same && g.disasmView.caretRow() != g_synced.dis) {
-        if (const auto va = cursor()) {
-            const analysis::Function* fn = g.program->functionContaining(*va);
-            if (fn && fn->entry == g.selectedFuncVA) showInPseudocode(*va, g.listing->itemRow(*va) == g.disasmView.caretRow());
-        }
+    const i64 row = g.pseudoView.caretRow();
+    if (mode == kDecompiler && same && (row != g_synced.pseudo || g.pseudoView.clicks() != g_synced.clicks)) {
+        const auto now = cursor();
+        const auto rows = row == g_synced.pseudo && now ? pseudocodeRowsOf(*now) : std::vector<u32>();
+        const VA va = addressOfPseudo(row);
+        if (va && std::find(rows.begin(), rows.end(), (u32)row) == rows.end()) g.disasmView.moveTo(linearRowOf(va));
+    } else if (mode != kDecompiler && same && g.disasmView.caretRow() != g_synced.dis) {
+        if (const auto va = cursor(); va && !pseudocodeRowsOf(*va).empty()) showInPseudocode(*va, mode == kGraph || g.listing->itemRow(*va) == g.disasmView.caretRow());
     }
     synced();
 }
@@ -630,8 +668,8 @@ static void visit(bool remember, F&& move) {
     g.place = g.places.size() - 1;
 }
 
-static void follow(VA va, bool exact = false) {
-    if (const analysis::Function* fn = g.program->functionContaining(va)) { showFunction(fn); g.graphReveal = va; showInPseudocode(va, exact); return; }
+static void follow(VA va, bool exact = false, bool owner = false) {
+    if (const analysis::Function* fn = g.program->functionContaining(va)) { showFunction(owner ? g.program->ownerOf(*fn) : fn); g.graphReveal = va; showInPseudocode(va, exact); return; }
     g.xrefVA = va;
     if (!showing(kLinear)) g.panes[g.pane] = kLinear;
 }
@@ -644,19 +682,23 @@ void jumpToRow(i64 row, int from, int to) {
         follow(*va);
         if (!showing(kLinear) && !showing(kGraph)) g.panes[g.pane] = g.lastAsm;
     });
+    synced();
 }
 
 void jumpToLine(RVA rva, i64 line, int from, int to) {
     const analysis::Function* fn = g.program ? g.program->function(g.image->rvaToVA(rva)) : nullptr;
     if (!fn) return;
     visit(true, [&] {
-        if (fn->entry != g.selectedFuncVA) { g.disasmView.scrollTo(g.listing->rowForVA(fn->entry)); follow(fn->entry); }
+        if (fn->entry != g.selectedFuncVA) follow(fn->entry);
         g.pseudoView.select(line, from, to);
+        if (g_decompiling && g_decompiling->fn == fn->entry && !g_decompiling->again) g_decompiling->spot = CodeView::Spot{std::max<i64>(0, line - 3), line, from};
+        g.disasmView.scrollTo(linearRowOf(addressOfPseudo(line)));
         if (!showing(kDecompiler)) g.panes[g.pane] = kDecompiler;
     });
+    synced();
 }
 
-bool jumpTo(VA va, bool remember, bool exact) {
+bool jumpTo(VA va, bool remember, bool exact, bool owner) {
     if (!g.program || !g.listing) return false;
     i64 row = linearRowOf(va, exact);
     if (row < 0) {
@@ -665,9 +707,47 @@ bool jumpTo(VA va, bool remember, bool exact) {
         g.status = buf;
         return false;
     }
-    visit(remember, [&] { g.disasmView.scrollTo(row); follow(va, exact); });
+    visit(remember, [&] { g.disasmView.scrollTo(row); follow(va, exact, owner); });
     synced();
     return true;
+}
+
+bool jumpToCode(VA va, bool remember) { return jumpTo(va, remember, true, g.panes[g.pane] == kDecompiler); }
+
+void showStop(VA va) {
+    if (!g.program || !g.listing) return;
+    const analysis::Function* fn = g.program->functionContaining(va);
+    if (pseudocodeRowsOf(va).empty() || (g.panes[g.pane] != kDecompiler && fn && fn->entry != g.selectedFuncVA)) jumpToCode(va, false);
+    if (const i64 row = linearRowOf(va, true); row >= 0) g.disasmView.moveTo(row);
+    if (const i64 row = rowOfStop(va); row >= 0) g.pseudoView.moveTo(row);
+    g.graphReveal = va;
+    synced();
+}
+
+std::optional<VA> addressHere() {
+    if (!g.program || !g.listing) return std::nullopt;
+    if (g.panes[g.pane] != kDecompiler || g.pseudocode.empty()) return cursor();
+    return lineStart(g.pseudoView.caretRow());
+}
+
+const analysis::Function* functionHere() {
+    if (g.program && g.listing && g.panes[g.pane] == kLinear) if (const auto at = cursor()) return g.program->functionContaining(*at);
+    return shownFunction();
+}
+
+void xrefsHere() {
+    if (const analysis::Function* fn = functionHere()) showXrefs(fn->entry);
+    else if (const auto at = g.panes[g.pane] == kLinear ? cursor() : std::nullopt) showXrefs(*at);
+}
+
+std::vector<std::pair<VA, VA>> lineOf(VA va) {
+    std::vector<std::pair<VA, VA>> out;
+    const i64 row = rowOfStop(va);
+    const analysis::Function* fn = row < 0 ? nullptr : g.program->functionContaining(va);
+    if (!fn || fn->insns.size() > 20000) return out;
+    for (const auto& i : fn->insns)
+        if (const auto rows = pseudocodeRowsOf(i.address); std::find(rows.begin(), rows.end(), (u32)row) != rows.end()) out.push_back({i.address, i.address + i.length});
+    return out;
 }
 
 void jumpFromXrefs(VA va) {
@@ -688,8 +768,11 @@ void setMode(size_t pane, int mode) {
     if (!at) return;
     const analysis::Function* fn = g.program->functionContaining(*at);
     if (old == kLinear && fn) {
-        if (fn->entry != g.selectedFuncVA) { showFunction(fn); showInPseudocode(*at); synced(); }
+        if (pseudocodeRowsOf(*at).empty() || (mode == kGraph && fn->entry != g.selectedFuncVA)) { showFunction(fn); showInPseudocode(*at, true); synced(); }
         g.graphReveal = *at;
+    } else if (mode == kDecompiler && !fn && !g.pseudocode.empty()) {
+        g.disasmView.scrollTo(linearRowOf(addressOfPseudo(g.pseudoView.caretRow())));
+        synced();
     } else if (mode == kLinear && g.selectedFunc >= 0 && (!fn || fn->entry != g.selectedFuncVA))
         g.disasmView.scrollTo(g.listing->rowForVA(g.selectedFuncVA));
 }
@@ -917,6 +1000,11 @@ void handleCodeEvent(const CodeView::Event& ev, bool pseudo) {
         else commentAddress(g.listing->addressOf(ev.row).value_or(~VA(0)));
         return;
     }
+    if (ev.action == Action::Point) {
+        const auto va = pseudo ? lineStart(ev.row) : g.listing->addressOf(ev.row);
+        if (va) toggleBreakpoint(*va); else g.status = "This line has no code of its own";
+        return;
+    }
     if (ev.action == Action::String) {
         const auto va = pseudo ? wordToVA(ev.word) : g.listing->addressOf(ev.row);
         if (va) toggleString(*va); else g.status = "Click a name of data first";
@@ -985,6 +1073,9 @@ static void rebuildViews(std::unique_ptr<analysis::Listing> listing) {
     g.pseudoView.setNameKind(kind);
     g.pseudoView.setLineNumbers(true);
     g.graph.setNameKind(kind);
+    g.disasmView.setMarks(listingMark);
+    g.pseudoView.setMarks(pseudocodeMark);
+    g.graph.setMarks(debugMark);
     g.graph.setRewrite([](VA va, std::string text) {
         static const std::string kPlace = ".:0 ";
         if (g.asmNumbers.empty()) return text;
@@ -1029,6 +1120,7 @@ static analysis::Database collectEdits() {
     for (const auto& [r, line] : g.asmNumbers)
         if (auto va = g.listing->addressOf(r))
             for (const auto& [i, b] : line) db.numbers.push_back({g.image->vaToRVA(*va), (u32)i, b.hex, b.value});
+    db.points = savedBreakpoints();
     return db;
 }
 
@@ -1050,6 +1142,7 @@ static void applyEdits(const analysis::Database& db) {
             break;
         }
     }
+    loadBreakpoints(db.points);
     if (db.cursor) jumpTo(g.image->rvaToVA(db.cursor));
 }
 
