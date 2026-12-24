@@ -11,8 +11,8 @@ You get two programs:
 
 | Program Linux | What it is |
 | --- | --- |
-| `velocity_dism` | Same as the windows version |
-| `velocity_dism_cli` | Same as the windows version |
+| `velocity_dism` | Same as the windows version, except it works for linux |
+| `velocity_dism_cli` | Same as the windows version, except it works for linux |
 
 ## Features
 
