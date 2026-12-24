@@ -7,6 +7,7 @@
 #include <dlfcn.h>
 #include <pthread.h>
 #include <spawn.h>
+#include <sys/prctl.h>
 #include <sys/time.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -231,6 +232,7 @@ int main(int argc, char** argv) {
     if (!strcmp(what, "crash")) { crash(); return 1; }
 #endif
 #if !defined(_WIN32) && !defined(BARE)
+    if (!strcmp(what, "hidden")) { prctl(PR_SET_DUMPABLE, 0); what = "beats"; }
     if (!strcmp(what, "says")) { printf("hello from the target\nand wide \xC3\xA4\n"); fflush(stdout); pthread_setname_np(pthread_self(), "the main one"); return answer(); }
     if (!strcmp(what, "hammer")) {
         pthread_t all[8];

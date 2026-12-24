@@ -6,6 +6,7 @@
 #else
 #include <csignal>
 #include <fcntl.h>
+#include <sched.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
 #include <thread>
@@ -56,8 +57,16 @@ struct Other {
     mutable int   status = 0;
     bool start(const std::string& path, const std::string& arguments) {
         p = fork();
-        if (!p) { execl(path.c_str(), path.c_str(), arguments.c_str(), nullptr); _exit(127); }
+        if (!p) { if (arguments == "hidden") sandbox(); execl(path.c_str(), path.c_str(), arguments.c_str(), nullptr); _exit(127); }
         return p > 0;
+    }
+    static void sandbox() {
+        const auto put = [](const char* file, const std::string& s) { const int fd = open(file, O_WRONLY); if (fd >= 0) { [[maybe_unused]] const ssize_t n = write(fd, s.data(), s.size()); close(fd); } };
+        const std::string user = std::to_string(getuid()), group = std::to_string(getgid());
+        if (unshare(CLONE_NEWUSER)) return;
+        put("/proc/self/setgroups", "deny");
+        put("/proc/self/uid_map", user + " " + user + " 1");
+        put("/proc/self/gid_map", group + " " + group + " 1");
     }
     u32  id() const { return (u32)p; }
     bool runs(int ms) const {
@@ -163,6 +172,9 @@ struct Run {
 static int leafOf(int a, int b) { return (a * 3 + b) ^ 0x55; }
 static int outerOf(int a) { int s = 0; for (int i = 0; i < 3; ++i) s += leafOf(a + i, a + i) + 1; return s; }
 static const int kPlain = outerOf(4) + 8 + 7;
+
+static void attachTo(const std::string& path, const char* what);
+static void attaching(const std::string& path) { g_doing = "attach"; attachTo(path, "beats"); }
 
 static void starting(const std::string& path) {
     g_doing = "start";
@@ -498,10 +510,9 @@ static void threads(const std::string& path) {
 
 static u32 beats(Run& r) { int v = 0; r.d.read(r.to("g_beats"), &v, 4); return (u32)v; }
 
-static void attaching(const std::string& path) {
-    g_doing = "attach";
+static void attachTo(const std::string& path, const char* what) {
     Other p;
-    if (!need(p.start(path, "beats"), "the target doesn't start")) return;
+    if (!need(p.start(path, what), "the target doesn't start")) return;
     Sleep(150);
     bool listed = false;
     for (const Process& x : processes()) if (x.id == p.id()) listed = x.here && path.find(x.name) != std::string::npos;
@@ -586,6 +597,8 @@ static bool logged(Run& r, const std::string& what, int ms = 1000) {
     }
     return false;
 }
+
+static void hidden(const std::string& path) { g_doing = "attach to a sandbox"; attachTo(path, "hidden"); }
 
 static void onLinux(const std::string& path) {
     g_doing = "children";
@@ -811,6 +824,7 @@ int main(int argc, char** argv) {
         run("7", attaching);
 #ifndef _WIN32
         run("8", onLinux);
+        run("9", hidden);
 #endif
     }
     std::printf("debugger check: %d checks, %d problems\n", g_done, g_bad);

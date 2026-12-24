@@ -18,6 +18,7 @@
 #include <sys/ptrace.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/uio.h>
 #include <sys/wait.h>
 #include <termios.h>
 #include <unistd.h>
@@ -238,6 +239,47 @@ struct Linux : Debugger::Impl {
         served.notify_all();
     }
 
+    void openMemory() {
+        if (memory >= 0) close(memory);
+        memory = open((proc(pid) + "/mem").c_str(), O_RDWR | O_CLOEXEC);
+    }
+
+    u32 anyone(bool stopped) const {
+        const auto main = tasks.find(pid);
+        if (main != tasks.end() && !main->second.gone && (!stopped || main->second.stopped)) return pid;
+        for (const auto& [id, t] : tasks) if (!t.gone && (!stopped || t.stopped)) return id;
+        return 0;
+    }
+
+    static size_t peek(u32 id, u64 at, u8* out, size_t n) {
+        size_t done = 0;
+        while (done < n) {
+            const u64 base = (at + done) & ~7ull, skip = at + done - base;
+            const size_t part = (size_t)std::min<u64>(8 - skip, n - done);
+            errno = 0;
+            const long word = trace(PTRACE_PEEKDATA, id, base, 0);
+            if (errno) break;
+            std::memcpy(out + done, (const u8*)&word + skip, part);
+            done += part;
+        }
+        return done;
+    }
+
+    static size_t pokeAs(u32 id, u64 at, const u8* from, size_t n) {
+        size_t done = 0;
+        while (done < n) {
+            const u64 base = (at + done) & ~7ull, skip = at + done - base;
+            const size_t part = (size_t)std::min<u64>(8 - skip, n - done);
+            errno = 0;
+            long word = trace(PTRACE_PEEKDATA, id, base, 0);
+            if (errno) break;
+            std::memcpy((u8*)&word + skip, from + done, part);
+            if (trace(PTRACE_POKEDATA, id, base, word)) break;
+            done += part;
+        }
+        return done;
+    }
+
     size_t rawRead(u64 at, void* out, size_t n) const override {
         size_t done = 0;
         while (memory >= 0 && done < n && at + done < 1ull << 63) {
@@ -245,14 +287,26 @@ struct Linux : Debugger::Impl {
             if (got <= 0) break;
             done += (size_t)got;
         }
+        const u32 id = memory < 0 ? anyone(false) : 0;
+        while (id && done < n && at + done < 1ull << 63) {
+            const u64 here = at + done;
+            const iovec mine{(u8*)out + done, std::min<size_t>(n - done, 1u << 20)}, theirs{(void*)here, mine.iov_len};
+            ssize_t got = process_vm_readv((pid_t)id, &mine, 1, &theirs, 1, 0);
+            if (got <= 0)
+                if (const u32 held = std::this_thread::get_id() == self ? anyone(true) : 0) got = (ssize_t)peek(held, here, (u8*)out + done, std::min<size_t>(n - done, 4096 - (here & 4095)));
+            if (got <= 0) break;
+            done += (size_t)got;
+        }
         return done;
     }
 
     bool rawWrite(u64 at, const void* from, size_t n) override {
-        if (memory < 0 || at >= 1ull << 63) { errno = EIO; return false; }
+        if (at >= 1ull << 63) { errno = EIO; return false; }
         size_t done = 0;
+        const u32 id = memory < 0 ? anyone(false) : 0;
         while (done < n) {
-            const ssize_t put = pwrite(memory, (const u8*)from + done, n - done, (off_t)(at + done));
+            const iovec mine{(u8*)from + done, n - done}, theirs{(void*)(at + done), n - done};
+            const ssize_t put = memory >= 0 ? pwrite(memory, (const u8*)from + done, n - done, (off_t)(at + done)) : id ? process_vm_writev((pid_t)id, &mine, 1, &theirs, 1, 0) : -1;
             if (put <= 0) break;
             done += (size_t)put;
         }
@@ -261,19 +315,21 @@ struct Linux : Debugger::Impl {
 
     bool poke(u64 at, const u8* from, size_t n) {
         quiet();
-        const auto t = std::find_if(tasks.begin(), tasks.end(), [](const auto& x) { return x.second.stopped; });
-        if (t == tasks.end()) { errno = ESRCH; return false; }
-        for (size_t done = 0; done < n;) {
-            const u64 base = (at + done) & ~7ull, skip = at + done - base;
-            const size_t part = (size_t)std::min<u64>(8 - skip, n - done);
-            errno = 0;
-            long word = trace(PTRACE_PEEKDATA, t->first, base, 0);
-            if (errno) return false;
-            std::memcpy((u8*)&word + skip, from + done, part);
-            if (trace(PTRACE_POKEDATA, t->first, base, word)) return false;
-            done += part;
-        }
-        return true;
+        const u32 id = anyone(true);
+        if (!id) { errno = ESRCH; return false; }
+        return pokeAs(id, at, from, n) == n;
+    }
+
+    void plant(u64 at, bool out) {
+        const auto p = planted.find(at);
+        if (p == planted.end()) return;
+        const u8 stopByte = 0xCC;
+        const u8* const from = out ? &p->second : &stopByte;
+        if (memory >= 0) { [[maybe_unused]] const ssize_t n = pwrite(memory, from, 1, (off_t)at); return; }
+        if (const u32 id = anyone(true); id && pokeAs(id, at, from, 1) == 1) return;
+        if (out) return;
+        planted.erase(p);
+        stale = true;
     }
 
     std::string lastError() const override { return std::strerror(errno); }
@@ -357,11 +413,10 @@ struct Linux : Debugger::Impl {
     bool isThread(u32 id) const { return !access((proc(pid) + "/task/" + std::to_string(id)).c_str(), F_OK); }
 
     void bare(bool out) {
-        const u8 stopByte = 0xCC;
-        for (const auto& [at, byte] : planted) {
-            const bool up = std::any_of(tasks.begin(), tasks.end(), [&, at = at](const auto& t) { return t.second.lifted == at; });
-            if (!up) [[maybe_unused]] const ssize_t n = pwrite(memory, out ? &byte : &stopByte, 1, (off_t)at);
-        }
+        std::vector<u64> all;
+        for (const auto& [at, byte] : planted)
+            if (std::none_of(tasks.begin(), tasks.end(), [&, at = at](const auto& t) { return t.second.lifted == at; })) all.push_back(at);
+        for (const u64 at : all) plant(at, out);
     }
 
     void letGo(u32 child, bool copy) {
@@ -371,7 +426,7 @@ struct Linux : Debugger::Impl {
         if (WIFSTOPPED(status) || !status) {
             const int fd = copy ? open((proc(child) + "/mem").c_str(), O_RDWR | O_CLOEXEC) : -1;
             for (const auto& [at, byte] : planted)
-                if (fd >= 0 && !lifted(at)) [[maybe_unused]] const ssize_t n = pwrite(fd, &byte, 1, (off_t)at);
+                if (copy && !lifted(at) && (fd < 0 || pwrite(fd, &byte, 1, (off_t)at) != 1)) pokeAs(child, at, &byte, 1);
             if (fd >= 0) close(fd);
             trace(PTRACE_DETACH, child, 0, 0);
         }
@@ -394,8 +449,7 @@ struct Linux : Debugger::Impl {
         t.stopped = true;
         armed = {};
         t.armed = true;
-        if (memory >= 0) close(memory);
-        memory = open((proc(pid) + "/mem").c_str(), O_RDWR | O_CLOEXEC);
+        openMemory();
     }
 
     void drop(u32 id) {
@@ -403,9 +457,8 @@ struct Linux : Debugger::Impl {
         if (t == tasks.end()) return;
         const u64 at = t->second.lifted;
         tasks.erase(t);
-        const u8 stopByte = 0xCC;
         if (sharing.erase(id) && sharing.empty() && !over) bare(false);
-        if (at && planted.count(at) && !lifted(at) && !over) [[maybe_unused]] const ssize_t n = pwrite(memory, &stopByte, 1, (off_t)at);
+        if (at && planted.count(at) && !lifted(at) && !over) plant(at, false);
         if (alone == id) alone = 0;
         std::erase(queue, id);
         stale |= std::erase_if(temps, [&](const Temp& x) { return x.thread == id; }) != 0;
@@ -691,7 +744,8 @@ struct Linux : Debugger::Impl {
             seen[{r.from, r.path}] = m;
             now.push_back(std::move(m));
         }
-        std::stable_partition(now.begin(), now.end(), [&](const Module& m) { return entry >= m.base && entry - m.base < m.size; });
+        const std::string program = entry ? "" : undeleted(linkOf(living() + "/exe"));
+        std::stable_partition(now.begin(), now.end(), [&](const Module& m) { return entry ? entry >= m.base && entry - m.base < m.size : !program.empty() && m.path == program; });
         const auto same = [](const Module& a, const Module& b) { return a.base == b.base && a.size == b.size && a.path == b.path; };
         const auto within = [&](const std::vector<Module>& in, const Module& m) { return std::any_of(in.begin(), in.end(), [&](const Module& x) { return same(x, m); }); };
         bool changed = false;
@@ -900,12 +954,13 @@ struct Linux : Debugger::Impl {
             if (key == 7) loader = v;
             if (key == 9) entry = v;
         }
+        const bool blind = all.empty();
         modules.clear();
         exports.clear();
         unwinds.clear();
         refresh();
         for (const Module& m : modules) {
-            if (loader ? m.base != loader : !m.entry || m.entry != entry) continue;
+            if (blind ? m.name.compare(0, 3, "ld-") != 0 && m.name.compare(0, 3, "ld.") != 0 : loader ? m.base != loader : !m.entry || m.entry != entry) continue;
             for (const auto& [rva, name] : namesOf(m)) if (name == "_dl_debug_state") hook = m.base + rva;
         }
     }
@@ -955,9 +1010,8 @@ struct Linux : Debugger::Impl {
         } while (tasks.size() != before);
         if (tasks.empty()) return false;
         err.clear();
-        memory = open((proc(id) + "/mem").c_str(), O_RDWR | O_CLOEXEC);
-        if (memory < 0) err = refusal(id, errno);
-        return memory >= 0;
+        openMemory();
+        return true;
     }
 
     int openTerminal(std::string& name) {

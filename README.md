@@ -154,7 +154,7 @@ cmake --build build --parallel $(nproc)
 - **File dialogs:** they come from your desktop through `xdg-desktop-portal`, or from `zenity`. Without either one, drop files on the window or pass the path on the command line
 - **Ready-made version:** the `linux` file of a [release](https://github.com/botdevXD/Velocity-disassembler/releases) runs on the same systems and only needs SDL3 and the fonts. SDL3 is called `sdl3` on Arch and `libsdl3-0` on Ubuntu and Debian
 - **Fonts:** it uses JetBrains Mono and Noto Sans, or DejaVu and Liberation if they are missing
-- **Attaching:** most systems only let a debugger attach to programs it started itself. `sudo sysctl kernel.yama.ptrace_scope=0` allows the rest until the next restart. Starting a program with **F9** always works. Linux allows one debugger per program, so a program that another one already traces can't be attached to. Some programs do that to themselves on purpose. The message says which program it is
+- **Attaching:** most systems only let a debugger attach to programs it started itself. `sudo sysctl kernel.yama.ptrace_scope=0` allows the rest until the next restart. Starting a program with **F9** always works. Linux allows one debugger per program, so a program that another one already traces can't be attached to. The message says which program it is. Programs in a sandbox like Flatpak work too
 - **Differences:** each system debugs its own programs, and plugins are `.so` files. Everything else is the same, and a database made on one system opens on the other
 
 ### Releases
