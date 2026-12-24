@@ -466,6 +466,7 @@ ExprPtr resize(const ExprPtr& e, int w, bool fp) {
         return w < 4 ? mkCast(r, w, false) : r;
     }
     if (e->fp && w > e->w) return mkIntrin(e->w == 8 ? "_mm_set_sd" : "_mm_set_ss", {e}, w);
+    if (fp && !e->fp && w == 4 && e->w == 8) return resize(simplify(mkCast(e, 4, false)), 4, true);
     if (e->w == w) return mkIntrin(fp ? (w == 8 ? "COERCE_DOUBLE" : "COERCE_FLOAT")
                                       : (w == 8 ? "COERCE_UNSIGNED_INT64" : "COERCE_UNSIGNED_INT"), {e}, w, fp);
     return mkIntrin(w == 4 ? "LODWORD" : "LOBYTE", {e}, w, fp);
@@ -521,6 +522,21 @@ ExprPtr condOf(CC cc, const Expr& f) {
         if (cc == CC::O)  return mkIntrin("__OFADD__", {a, b}, 1);
         if (cc == CC::NO) return mkUn(UOp::LNot, mkIntrin("__OFADD__", {a, b}, 1), 1);
         a = mkBin(Op::Add, a, b, a->w);
+    }
+    if (k == FK::Borrow) {
+        const ExprPtr& less = f.a[2];
+        const bool wide = cc == CC::L || cc == CC::NL || cc == CC::B || cc == CC::NB || cc == CC::S || cc == CC::NS;
+        const bool none = less->k == EK::Const && !less->imm;
+        if (wide && (none || (less->k == EK::Bin && less->op == Op::Ult && less->a[0]->w == 4))) {
+            const auto pair = [](const ExprPtr& hi, const ExprPtr& lo) {
+                if (hi->k == EK::Const && lo->k == EK::Const) return mkConst(hi->imm << 32 | (lo->imm & 0xFFFFFFFF), 8);
+                return mkIntrin("__PAIR64__", {clone(hi), clone(lo)}, 8);
+            };
+            const ExprPtr x = none ? a : pair(a, less->a[0]), y = none ? b : pair(b, less->a[1]);
+            if (cc == CC::S || cc == CC::NS) return simplify(cmp(cc == CC::S ? Op::Slt : Op::Sge, mkBin(Op::Sub, x, y, x->w), mkConst(0, x->w)));
+            return simplify(cmp(cc == CC::L ? Op::Slt : cc == CC::NL ? Op::Sge : cc == CC::B ? Op::Ult : Op::Uge, x, y));
+        }
+        a = mkBin(Op::Sub, mkBin(Op::Sub, a, b, a->w), mkCast(clone(less), a->w, false), a->w);
     }
     if (k == FK::Test && !equal(a, b)) a = mkBin(Op::And, a, b, a->w);
     ExprPtr z = mkConst(0, a->w);

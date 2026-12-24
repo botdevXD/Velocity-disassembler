@@ -18,7 +18,7 @@ static bool rawGet(std::span<const u8> raw, size_t off, T& out) {
 bool Image::parse(std::string& err, ThreadPool* pool) {
     DosHeader dos;
     if (!rawGet(raw_, 0, dos) || dos.e_magic != kDosMagic) {
-        err = "not a PE file (bad DOS magic)";
+        err = "this is not a Windows, Linux or Mac program";
         return false;
     }
     if (dos.e_lfanew < 0 ||

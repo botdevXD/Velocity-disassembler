@@ -53,9 +53,10 @@ void Program::setDebug(std::shared_ptr<const DebugInfo> debug) {
 }
 
 std::string Program::plainName(VA va, const char* symbol) const {
-    if (image_->format() == Format::MachO) {
+    if (image_->isUnix()) {
         if (std::strncmp(symbol, "__imp_", 6) == 0 && image_->isExtern(va)) symbol += 6;
         if (isMangled(symbol)) return pretty(symbol, false);
+        if (!image_->underscored()) return symbol;
         std::string s = symbol + (symbol[0] == '_' && symbol[1]);
         if (s.compare(0, 5, "OBJC_") == 0) std::replace(s.begin(), s.end(), '$', '_');
         return s;
@@ -110,7 +111,7 @@ std::vector<Xref> Program::xrefsTo(VA va) const {
     auto data = [&](u64 at) { out.push_back({image_->rvaToVA(at), va, XrefKind::Offset}); };
 
     const u64 stored = image_->storedAddress(va);
-    if (!image_->is64() && !image_->relocs().empty()) {
+    if (!image_->is64() && image_->exactPointers()) {
         for (u32 r : image_->relocs()) {
             u32 v;
             if (r + 4ull > size) break;
@@ -399,7 +400,17 @@ std::optional<VA> Program::resolveName(const std::string& name) const {
     for (const auto& [va, fn] : funcs_) if (fn.name == name) return va;
     for (const auto& s : image_->imports()) if (s.name == name) return s.iatVA;
     for (const auto& s : image_->exports()) if (s.name == name && s.va) return s.va;
-    return std::nullopt;
+    const size_t from = name.find_last_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_");
+    const std::string last = from == std::string::npos ? name : name.substr(from + 1);
+    if (last.empty()) return std::nullopt;
+    std::optional<VA> stub;
+    for (const auto& [va, fn] : funcs_) {
+        const char* s = image_->symbolForVA(va);
+        if (!s || !isMangled(s) || !std::strstr(s, last.c_str()) || nameForVA(va) != name) continue;
+        if (!fn.thunk) return va;
+        if (!stub) stub = va;
+    }
+    return stub;
 }
 
 bool Program::neverReturns(VA target) const {
@@ -415,7 +426,7 @@ char Program::importReturn(VA va) const {
     struct Entry { u64 id = 0; const char* name = nullptr; char kind = 0; };
     static thread_local std::vector<Entry> cache(1024);
     Entry& e = cache[(reinterpret_cast<uintptr_t>(name) * 0x9E3779B97F4A7C15ull) >> 54];
-    if (e.id != image_->symbolsId() || e.name != name) e = {image_->symbolsId(), name, returnOf(name, image_->format() == Format::MachO)};
+    if (e.id != image_->symbolsId() || e.name != name) e = {image_->symbolsId(), name, returnOf(name, image_->format())};
     return e.kind;
 }
 
@@ -424,22 +435,23 @@ char Program::returnKind(VA target) const {
         const Function* f = function(target);
         if (!f) return importReturn(target);
         if (!f->thunk) return f->bareRax ? 'v' : 0;
-        if (!f->insns[0].hasTarget) return f->slot ? importReturn(f->slot) : 0;
-        target = f->insns[0].target;
+        if (!f->jump().hasTarget) return f->slot ? importReturn(f->slot) : 0;
+        target = f->jump().target;
     }
     return 0;
 }
 
-static bool neverReturnsOnMac(const char* s) {
+static bool neverReturnsOnUnix(const char* s, bool underscored) {
     static const std::unordered_set<std::string> kNames = {
         "abort", "exit", "_exit", "_Exit", "quick_exit", "__cxa_throw", "__cxa_rethrow", "__cxa_bad_cast", "__cxa_bad_typeid", "__cxa_throw_bad_array_new_length",
         "__cxa_pure_virtual", "__cxa_deleted_virtual", "_Unwind_Resume", "__clang_call_terminate", "__stack_chk_fail", "__assert_rtn", "__assert_fail", "__chk_fail_overflow",
         "objc_exception_throw", "objc_exception_rethrow", "objc_terminate", "longjmp", "_longjmp", "siglongjmp", "pthread_exit", "err", "errx", "verr", "verrx",
-        "abort_report_np", "NSUnimplementedMethod_", "xpc_main", "dispatch_main", "UIApplicationMain", "_os_crash", "__swift_runtime_failure"};
-    if (*s != '_') return false;
-    if (std::strncmp(s, "__Z", 3) != 0) return kNames.count(s + 1) != 0;
-    return std::strstr(s, "__throw_") || !std::strcmp(s, "__ZSt9terminatev") || !std::strcmp(s, "__ZSt10unexpectedv") ||
-           !std::strncmp(s, "__ZSt17rethrow_exception", 24);
+        "abort_report_np", "NSUnimplementedMethod_", "xpc_main", "dispatch_main", "UIApplicationMain", "_os_crash", "__swift_runtime_failure",
+        "__chk_fail", "__fortify_fail", "__assert_perror_fail", "__assert", "__longjmp_chk", "__libc_fatal", "__stack_chk_fail_local", "__libc_start_main", "thrd_exit"};
+    if (underscored && *s++ != '_') return false;
+    if (std::strncmp(s, "_Z", 2) != 0) return kNames.count(s) != 0;
+    return std::strstr(s, "__throw_") || !std::strcmp(s, "_ZSt9terminatev") || !std::strcmp(s, "_ZSt10unexpectedv") ||
+           !std::strncmp(s, "_ZSt17rethrow_exception", 23);
 }
 
 bool Program::namedNoReturn(VA target) const {
@@ -447,10 +459,10 @@ bool Program::namedNoReturn(VA target) const {
                                    "_CxxThrowException", "abort", "exit", "_exit", "quick_exit",
                                    "terminate", "_invoke_watson", "_invalid_parameter_noinfo_noreturn",
                                    "__report_rangecheckfailure", "RtlExitUserThread", "FreeLibraryAndExitThread"};
-    if (image_->format() == Format::MachO) {
+    if (image_->isUnix()) {
         const char* s = image_->importAt(target);
         if (!s) s = image_->symbolForVA(target);
-        return s && neverReturnsOnMac(s);
+        return s && neverReturnsOnUnix(s, image_->underscored());
     }
     if (const char* sym = image_->symbolForVA(target)) {
         const std::string s = sym;

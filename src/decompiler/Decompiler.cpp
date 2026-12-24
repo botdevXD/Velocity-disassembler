@@ -38,22 +38,32 @@ std::string variableProblem(const analysis::Program& prog, const std::vector<Var
     return {};
 }
 
-static std::vector<const analysis::Function*> partsOf(const analysis::Program& prog, const analysis::Function& fn) {
+static std::vector<const analysis::Function*> partsOf(const analysis::Program& prog, const analysis::Function& fn, bool unwinds) {
     std::vector<const analysis::Function*> parts{&fn};
-    for (size_t i = 0; i < parts.size() && parts.size() < 2000; ++i)
-        if (const analysis::Guarded* g = prog.guardsOf(*parts[i]))
+    const Image& img = *prog.image();
+    for (size_t i = 0; i < parts.size() && parts.size() < 2000; ++i) {
+        const analysis::Guarded* g = prog.guardsOf(*parts[i]);
+        analysis::Guarded more;
+        if (unwinds) {
+            VA end = parts[i]->entry;
+            for (const auto& b : parts[i]->blocks) end = std::max(end, b.end);
+            more = analysis::withCleanups(img, g, (u32)img.vaToRVA(parts[i]->entry), (u32)img.vaToRVA(end));
+            g = &more;
+        }
+        if (g)
             for (const analysis::Guard& t : g->tries) {
-                const analysis::Function* f = t.funclet && t.handler ? prog.function(prog.image()->rvaToVA(t.handler)) : nullptr;
+                const analysis::Function* f = t.funclet && t.handler ? prog.function(img.rvaToVA(t.handler)) : nullptr;
                 if (f && std::find(parts.begin(), parts.end(), f) == parts.end()) parts.push_back(f);
             }
+    }
     return parts;
 }
 
-static std::vector<RVA> commentsIn(const analysis::Program& prog, const analysis::Function& fn, bool one = false) {
+static std::vector<RVA> commentsIn(const analysis::Program& prog, const analysis::Function& fn, bool unwinds, bool one = false) {
     std::vector<RVA> out;
     const auto& all = prog.comments();
     if (all.empty()) return out;
-    for (const analysis::Function* f : partsOf(prog, fn))
+    for (const analysis::Function* f : partsOf(prog, fn, unwinds))
         for (const analysis::BasicBlock& b : f->blocks) {
             const RVA to = prog.image()->vaToRVA(b.end);
             for (auto it = all.lower_bound(prog.image()->vaToRVA(b.start)); it != all.end() && it->first < to; ++it) {
@@ -100,7 +110,7 @@ std::vector<u32> rowsOf(const analysis::Program& prog, const analysis::Function&
         return b != f.blocks.begin() && va < std::prev(b)->end;
     };
     if (!holds(fn)) {
-        const auto parts = partsOf(prog, fn);
+        const auto parts = partsOf(prog, fn, d.unwinds);
         const auto it = std::find_if(parts.begin(), parts.end(), [&](const analysis::Function* f) { return holds(*f); });
         if (it == parts.end()) return out;
         in = *it;
@@ -307,7 +317,7 @@ bool notePlace(const analysis::Program& prog, const analysis::Function& fn, cons
 std::vector<Note> notesOf(const analysis::Program& prog, const analysis::Function& fn, const Details& d, const Tweaks& tweaks) {
     std::vector<Note> out;
     if (!d.body) return out;
-    for (const RVA rva : commentsIn(prog, fn)) {
+    for (const RVA rva : commentsIn(prog, fn, tweaks.unwinds)) {
         const VA va = prog.image()->rvaToVA(rva);
         const i64 row = va == fn.entry ? (i64)d.head : rowOf(fn, d, va);
         if (row >= 0) out.push_back({(u32)row, va, {}, *prog.comment(va)});
@@ -349,7 +359,7 @@ std::string Decompiler::decompile(const analysis::Function& fn, const Tweaks& tw
         if (stop_ && *stop_) return {};
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
-    Flow flow(prog_, fn, stop_);
+    Flow flow(prog_, fn, stop_, tweaks.unwinds);
     try {
         flow.run();
     } catch (const Flow::Stopped&) {
@@ -360,12 +370,13 @@ std::string Decompiler::decompile(const analysis::Function& fn, const Tweaks& tw
     Printer printer(flow, tweaks);
     std::string text = printer.run();
     Details own;
-    const bool notes = !details && (!tweaks.notes.empty() || !commentsIn(prog_, fn, true).empty());
+    const bool notes = !details && (!tweaks.notes.empty() || !commentsIn(prog_, fn, tweaks.unwinds, true).empty());
     if (notes) details = &own;
     u32 skipped = 0;
     if (fn.cut) { ++skipped; text = "// Only the first " + std::to_string(fn.insns.size()) + " instructions of this function were analyzed\n" + text; }
     if (details) {
         *details = {printer.args(), printer.returnType(), printer.returnWhere(), printer.variables(), printer.fields(), printer.places(), {}, {}, printer.declared(), printer.head() + skipped, printer.body() + skipped, fn.entry};
+        details->unwinds = tweaks.unwinds;
         for (auto& [row, key] : details->declared) row += skipped;
         details->rows.assign((size_t)std::count(text.begin(), text.end(), '\n') + 1, 0);
         for (auto& [va, row] : details->places) {

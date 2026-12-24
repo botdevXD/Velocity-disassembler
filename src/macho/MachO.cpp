@@ -1,5 +1,6 @@
 #include "image/Image.h"
 #include "core/Log.h"
+#include "image/Unwind.h"
 #include <algorithm>
 #include <cstring>
 #include <unordered_map>
@@ -219,27 +220,8 @@ struct MachOReader {
         return true;
     }
 
-    static u64 uleb(const u8*& p, const u8* end) {
-        u64 v = 0;
-        for (int shift = 0; p < end; shift += 7) {
-            const u8 b = *p++;
-            if (shift < 64) v |= (u64)(b & 0x7F) << shift;
-            if (!(b & 0x80)) break;
-        }
-        return v;
-    }
-    static i64 sleb(const u8*& p, const u8* end) {
-        i64 v = 0;
-        int shift = 0;
-        u8 b = 0;
-        do {
-            if (p >= end) break;
-            b = *p++;
-            if (shift < 64) v |= (i64)(b & 0x7F) << shift;
-            shift += 7;
-        } while (b & 0x80);
-        return (b & 0x40) && shift < 64 ? v | -((i64)1 << shift) : v;
-    }
+    static u64 uleb(const u8*& p, const u8* end) { return unwind::uleb(p, end); }
+    static i64 sleb(const u8*& p, const u8* end) { return unwind::sleb(p, end); }
     std::pair<const u8*, const u8*> range(const Range& r) const {
         if (r.off >= size) return {file, file};
         return {file + r.off, file + r.off + std::min<u64>(r.size, size - r.off)};
@@ -641,6 +623,8 @@ struct MachOReader {
         helpers();
         std::sort(img.pads_.begin(), img.pads_.end());
         img.pads_.erase(std::unique(img.pads_.begin(), img.pads_.end()), img.pads_.end());
+        std::sort(img.tables_.begin(), img.tables_.end());
+        img.tables_.erase(std::unique(img.tables_.begin(), img.tables_.end()), img.tables_.end());
         std::sort(img.starts_.begin(), img.starts_.end());
         img.starts_.erase(std::unique(img.starts_.begin(), img.starts_.end()), img.starts_.end());
     }
@@ -687,35 +671,11 @@ struct MachOReader {
     }
 
     void table(u32 fn, u32 at) {
-        const u8* const mem = img.mapped_.data();
-        if (at >= img.mapped_.size() || fn >= img.mapped_.size()) return;
-        const u8 *p = mem + at, *const end = mem + img.mapped_.size();
-        const auto value = [&](u8 enc) -> u64 {
-            switch (enc & 0x0F) {
-                case 0x01: return uleb(p, end);
-                case 0x02: case 0x0A: { u16 v = 0; if (end - p >= 2) std::memcpy(&v, p, 2); p += 2; return v; }
-                case 0x03: case 0x0B: { u32 v = 0; if (end - p >= 4) std::memcpy(&v, p, 4); p += 4; return v; }
-                case 0x09: return (u64)sleb(p, end);
-                case 0x04: case 0x0C: case 0x00: { u64 v = 0; if (end - p >= ptr) std::memcpy(&v, p, ptr); p += ptr; return v; }
-                default: p = end; return 0;
-            }
-        };
-        if (end - p < 4) return;
-        const u8 start = *p++;
-        if (start != 0xFF) return;
-        const u8 types = *p++;
-        if (types != 0xFF) uleb(p, end);
-        if (p >= end) return;
-        const u8 enc = *p++;
-        const u64 bytes = uleb(p, end);
-        const u8* const stop = bytes < (u64)(end - p) ? p + bytes : end;
-        while (p < stop) {
-            value(enc);
-            value(enc);
-            const u64 pad = value(enc);
-            uleb(p, end);
-            if (pad && fn + pad < img.mapped_.size() && img.isExecutableVA(img.imageBase_ + fn + pad)) img.pads_.push_back({fn, (u32)(fn + pad)});
-        }
+        if (fn >= img.mapped_.size()) return;
+        std::vector<u32> pads;
+        unwind::landingPads({img.mapped_.data(), img.mapped_.size(), 0, ptr}, fn, at, pads);
+        for (const u32 to : pads) if (img.isExecutableVA(img.imageBase_ + to)) img.pads_.push_back({fn, to});
+        if (!pads.empty()) img.tables_.push_back({fn, at});
     }
 
     bool run() {

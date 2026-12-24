@@ -70,6 +70,7 @@ struct Function {
 
     std::vector<SwitchTable> switches;
 
+    const disasm::Instruction& jump() const { return insns.back(); }
     const SwitchTable* switchAt(VA jmp) const {
         for (const auto& s : switches) if (s.jmp == jmp) return &s;
         return nullptr;

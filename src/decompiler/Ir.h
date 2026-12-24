@@ -28,7 +28,7 @@ enum class EK : u8 {
     Cond
 };
 
-enum class FK : u8 { Cmp, Test, Res, Add, Fp, Bit, Ah };
+enum class FK : u8 { Cmp, Test, Res, Add, Fp, Bit, Ah, Borrow };
 
 enum class CC : u8 { O, NO, B, NB, Z, NZ, BE, NBE, S, NS, P, NP, L, NL, LE, NLE };
 

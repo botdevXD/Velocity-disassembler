@@ -112,8 +112,8 @@ std::unique_ptr<Image> Image::fromBytes(std::span<const u8> raw, const std::stri
     const u32 magic = img->raw_.size() < 4 ? 0 : p[0] | p[1] << 8 | p[2] << 16 | (u32)p[3] << 24;
     const bool mach = magic == 0xFEEDFACF || magic == 0xFEEDFACE || magic == 0xCFFAEDFE || magic == 0xCEFAEDFE ||
                       magic == 0xBEBAFECA || magic == 0xBFBAFECA;
-    if (magic == 0x464C457F) { err = "this is a Linux program (ELF), only Windows and Mac programs can be opened"; return nullptr; }
-    if (mach ? !img->parseMachO(err) : !img->parse(err, pool)) return nullptr;
+    const bool elf = magic == 0x464C457F;
+    if (mach ? !img->parseMachO(err) : elf ? !img->parseElf(err) : !img->parse(err, pool)) return nullptr;
     img->raw_ = {};
     return img;
 }
@@ -171,7 +171,7 @@ bool Image::isCodeSection(VA va) const {
 
 std::optional<VA> Image::absToVA(RVA at, u64 raw, int size) const {
     if (raw < origBase_ || raw - origBase_ >= mapped_.size()) return std::nullopt;
-    if (!relocs_.empty() && size == (is64() ? 8 : 4)) {
+    if (exactPointers() && size == (is64() ? 8 : 4)) {
         if (!std::binary_search(relocs_.begin(), relocs_.end(), static_cast<u32>(at))) return std::nullopt;
     } else if (origBase_ < 0x10000) {
         return std::nullopt;
@@ -186,8 +186,22 @@ void Image::setImageBase(VA newBase) {
     for (auto& s : exports_) if (s.va) s.va += delta;
 }
 
+int Image::pcThunk(VA function) const {
+    if (is64() || !isUnix() || !isExecutableVA(function)) return -1;
+    const u8* p = ptrFromVA(function);
+    return p && vaInImage(function, 4) && p[0] == 0x8B && (p[1] & 0xC7) == 0x04 && p[2] == 0x24 && p[3] == 0xC3 && p[1] >> 3 != 4 ? p[1] >> 3 : -1;
+}
+
+const Image::Based* Image::basedAt(VA insn) const {
+    if (based_.empty() || !vaInImage(insn)) return nullptr;
+    const u32 rva = static_cast<u32>(insn - imageBase_);
+    const auto it = std::lower_bound(based_.begin(), based_.end(), rva, [](const Based& b, u32 r) { return b.at < r; });
+    return it != based_.end() && it->at == rva ? &*it : nullptr;
+}
+
 const char* Image::kind() const {
     if (format_ == Format::MachO) return is64() ? "Mach-O x86-64" : "Mach-O x86";
+    if (format_ == Format::Elf) return is64() ? "ELF x86-64" : "ELF x86";
     return is64() ? "PE32+ x86-64" : "PE32 x86";
 }
 
@@ -218,9 +232,19 @@ const char* Image::importAt(VA va, u32* addend) const {
 }
 
 std::optional<VA> Image::slotValue(VA va) const {
-    if (format_ != Format::MachO || !vaInImage(va, is64() ? 8 : 4)) return std::nullopt;
+    if (format_ == Format::PE || !vaInImage(va, is64() ? 8 : 4)) return std::nullopt;
     const Section* s = sectionForVA(va);
     if (!s || s->executable || !s->rawSize) return std::nullopt;
+    if (format_ == Format::Elf) {
+        if (s->name.rfind(".got", 0) != 0 && s->name != "LOAD") return std::nullopt;
+        const u32 rva = static_cast<u32>(va - imageBase_);
+        if (!std::binary_search(relocs_.begin(), relocs_.end(), rva)) return std::nullopt;
+        if (s->name == "LOAD" && !importAt(va)) return std::nullopt;
+        u64 v = 0;
+        std::memcpy(&v, mapped_.data() + rva, is64() ? 8 : 4);
+        v = v - origBase_ + imageBase_;
+        return vaInImage(v) ? std::optional<VA>(v) : std::nullopt;
+    }
     const u32 type = s->characteristics & 0xFF;
     if (type != 6 && type != 7 && s->name != "__got" && s->name.rfind("__objc_selrefs", 0) != 0 && s->name.rfind("__objc_classrefs", 0) != 0 &&
         s->name.rfind("__objc_superrefs", 0) != 0) return std::nullopt;
@@ -233,8 +257,20 @@ std::optional<VA> Image::slotValue(VA va) const {
 }
 
 std::optional<VA> Image::symbolNamed(const std::string& name) const {
-    for (const Sym& s : syms_) if (name == pool_.data() + s.name) return imageBase_ + s.rva;
-    return std::nullopt;
+    std::optional<VA> stub;
+    for (const Sym& s : syms_) {
+        if (name != pool_.data() + s.name) continue;
+        if (std::none_of(stubs_.begin(), stubs_.end(), [&](const Stub& x) { return x.start == s.rva && x.inner; })) return imageBase_ + s.rva;
+        stub = imageBase_ + s.rva;
+    }
+    return stub;
+}
+
+const Image::Stub* Image::stubAt(VA jump) const {
+    if (stubs_.empty() || jump < imageBase_) return nullptr;
+    const u64 rva = jump - imageBase_;
+    const auto it = std::lower_bound(stubs_.begin(), stubs_.end(), rva, [](const Stub& s, u64 v) { return s.jump < v; });
+    return it != stubs_.end() && it->jump == rva ? &*it : nullptr;
 }
 
 void Image::addFunctionStarts(const std::vector<u32>& more) {

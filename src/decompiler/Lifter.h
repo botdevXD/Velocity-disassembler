@@ -39,6 +39,8 @@ private:
     int  x87Effect(const Insn& in, int& depth, bool& afterCall);
 
     bool needsOldFlags(size_t i) const;
+    bool comparesWide(size_t i) const;
+    bool rounds(const Insn& in, ZydisMnemonic m, int within, bool after) const;
     bool flagsUsed(size_t i) const;
 
     E    reg(ZydisRegister r) const;

@@ -51,6 +51,7 @@ struct Packed {
 };
 
 struct State { u32 at; i32 state; };
+struct Step { i32 to = -1; u32 action = 0, destroys = 0; i32 object = 0; bool pointed = false; };
 
 class Finder {
 public:
@@ -60,13 +61,95 @@ public:
         if (r_.img.format() != Format::PE) return {};
         if (r_.img.is64()) wide(); else narrow(pool);
         std::erase_if(out_, [](const Guarded& g) { return g.tries.empty(); });
-        for (Guarded& g : out_) if (g.tries[0].cpp) std::stable_sort(g.tries.begin(), g.tries.end(), [](const Guard& a, const Guard& b) { return a.high - a.low != b.high - b.low ? a.high - a.low < b.high - b.low : a.block < b.block; });
+        for (Guarded& g : out_) order(g);
         std::sort(out_.begin(), out_.end(), [](const Guarded& a, const Guarded& b) { return a.fn != b.fn ? a.fn < b.fn : a.anchor < b.anchor; });
+        std::sort(cleanups.begin(), cleanups.end());
+        cleanups.erase(std::unique(cleanups.begin(), cleanups.end()), cleanups.end());
         return std::move(out_);
     }
 
+    Guarded lookup(const Guarded* known, u32 fn, u32 end) {
+        Guarded out = known ? *known : Guarded{};
+        out.fn = fn;
+        if (r_.img.format() != Format::PE) return out;
+        if (!r_.img.is64()) {
+            Found f;
+            for (u32 at = fn; at < std::min(end, fn + 0x40) && r_.fits(at, 24); ++at) {
+                if (known && known->anchor && at != known->anchor) continue;
+                if (!anchored(at, nullptr, f)) continue;
+                out.anchor = f.anchor;
+                out.state = f.state;
+                if (f.cpp) addSteps(out.tries, oldSteps(f.table), nullptr, r_.word(f.table + 12));
+                else { out.tries.clear(); oldScopes(out, f.table, true); }
+                break;
+            }
+            order(out);
+            return out;
+        }
+        const Part* const p = partAt(fn);
+        if (!p || p->begin != fn || !(r_.byte(p->info) >> 3 & 3) || (r_.byte(p->info) >> 3 & 4)) return out;
+        const Part part = *p;
+        const u32 data = part.info + 4 + 2 * ((r_.byte(part.info + 2) + 1u) & ~1u);
+        if (!r_.fits(data, 12) || !r_.code(r_.word(data))) return out;
+        if (const u8 frame = r_.byte(part.info + 3); frame & 15) { out.frameReg = frame & 15; out.frameOff = (frame >> 4) * 16; }
+        const u32 first = r_.word(data + 4);
+        if (r_.fits(first, 40) && first > 0x1000 && r_.word(first) >= kMagic && r_.word(first) <= kMagic + 2) {
+            const u32 blocks = r_.word(first + 12), entries = r_.word(first + 20), ips = r_.word(first + 24);
+            out.info = first;
+            if (blocks > kMost || entries > 1u << 20 || !r_.fits(ips, 8ull * entries)) return out;
+            std::vector<State> map;
+            for (u32 i = 0; i < entries; ++i) map.push_back({r_.word(ips + 8 * i), (i32)r_.word(ips + 8 * i + 4)});
+            addSteps(out.tries, stepsAt(r_.word(first + 4), r_.word(first + 8)), &map, blocks);
+        } else {
+            std::vector<Guard> tries;
+            if (scopesOf(part, data + 4, tries, true)) out.tries = std::move(tries);
+            else packed(part, first, &out);
+        }
+        order(out);
+        return out;
+    }
+
+    bool quiet(u32 fn, u32 end) const {
+        if (r_.img.format() != Format::PE) return false;
+        if (!r_.img.is64()) {
+            Found f;
+            for (u32 at = fn; at < std::min(end, fn + 0x40) && r_.fits(at, 24); ++at) if (anchored(at, nullptr, f)) return f.cpp && r_.word(f.table) == kMagic + 2 && (r_.word(f.table + 32) & 4);
+            return false;
+        }
+        const Part* const p = partAt(fn);
+        if (!p || p->begin != fn || !(r_.byte(p->info) >> 3 & 3) || (r_.byte(p->info) >> 3 & 4)) return false;
+        const u32 data = p->info + 4 + 2 * ((r_.byte(p->info + 2) + 1u) & ~1u);
+        if (!r_.fits(data, 8) || !r_.code(r_.word(data))) return false;
+        const u32 info = r_.word(data + 4);
+        if (info < 0x1000 || !r_.fits(info, 40)) return false;
+        if (r_.word(info) == kMagic + 2) return (r_.word(info + 36) & 4) != 0;
+        std::vector<Guard> tries;
+        if (scopesOf(*p, data + 4, tries, true)) return false;
+        const u8 head = r_.byte(info);
+        return (head & 0xC0) == 0x40 && !r_.code(info);
+    }
+
+    std::vector<u32> cleanups;
+
 private:
+    struct Found { u32 anchor = 0, table = 0; i32 state = -4; bool cpp = false; };
+
+    static void order(Guarded& g) {
+        if (g.tries.empty() || !g.tries[0].cpp) return;
+        std::stable_sort(g.tries.begin(), g.tries.end(), [](const Guard& a, const Guard& b) { return a.high - a.low != b.high - b.low ? a.high - a.low < b.high - b.low : a.block < b.block; });
+    }
+
     const Part* partAt(u32 at) const {
+        if (parts_.empty() && r_.img.is64()) {
+            const auto& dir = r_.img.directory(pe::DIR_EXCEPTION);
+            if (!dir.VirtualAddress || (u64)dir.VirtualAddress + dir.Size > r_.size) return nullptr;
+            u32 lo = 0, hi = dir.Size / 12;
+            while (lo < hi) { const u32 mid = (lo + hi) / 2; if (r_.word(dir.VirtualAddress + 12 * mid) <= at) lo = mid + 1; else hi = mid; }
+            if (!lo) return nullptr;
+            const u32 e = dir.VirtualAddress + 12 * (lo - 1);
+            last_ = {r_.word(e), r_.word(e + 4), r_.word(e), r_.word(e + 8)};
+            return at < last_.end && !(last_.info & 3) && r_.fits(last_.info, 8) ? &last_ : nullptr;
+        }
         const auto it = std::upper_bound(parts_.begin(), parts_.end(), at, [](u32 v, const Part& p) { return v < p.begin; });
         return it != parts_.begin() && at < std::prev(it)->end ? &*std::prev(it) : nullptr;
     }
@@ -101,7 +184,14 @@ private:
             if (r_.fits(first, 40) && first > 0x1000 && r_.word(first) >= kMagic && r_.word(first) <= kMagic + 2) shared[first].push_back(p);
             else if (!scopes(p, data)) packed(p, first);
         }
-        for (const auto& [info, all] : shared) classic(info, all);
+        for (const auto& [info, all] : shared) {
+            loose(stepsAt(r_.word(info + 4), r_.word(info + 8)));
+            classic(info, all);
+        }
+    }
+
+    void loose(const std::vector<Step>& steps) {
+        for (const Step& s : steps) if (const u32 at = s.action ? s.action : s.destroys; at && !partAt(at)) cleanups.push_back(at);
     }
 
     Guarded& add(const Part& p) {
@@ -113,26 +203,124 @@ private:
     }
 
     bool scopes(const Part& p, u32 data) {
+        std::vector<Guard> tries;
+        if (!scopesOf(p, data, tries, false)) return false;
+        if (!tries.empty()) add(p).tries = std::move(tries);
+        return true;
+    }
+
+    bool scopesOf(const Part& p, u32 data, std::vector<Guard>& tries, bool all) const {
         const u32 count = r_.word(data);
         if (!count || count > kMost || !r_.fits(data + 4, 16ull * count)) return false;
-        std::vector<Guard> tries;
         for (u32 i = 0; i < count; ++i) {
             const u32 at = data + 4 + 16 * i, begin = r_.word(at), end = r_.word(at + 4), filter = r_.word(at + 8), target = r_.word(at + 12);
-            const Part* in = partAt(begin);
+            const Part* in = all ? &p : partAt(begin);
             if (begin >= end || !in || in->owner != p.owner || !(filter == 1 || r_.code(filter)) || (target && !r_.code(target))) return false;
-            if (!target) continue;
+            if (!target && (!all || filter == 1)) continue;
+            const bool last = !target;
             Guard* same = nullptr;
-            for (Guard& g : tries) if (g.handler == target && g.filter == filter) same = &g;
+            for (Guard& g : tries) if (g.cleanup == last && g.handler == (last ? filter : target) && (last || g.filter == filter)) same = &g;
             if (!same) {
                 same = &tries.emplace_back();
-                same->handler = target;
-                same->filter = filter;
+                same->handler = last ? filter : target;
+                same->filter = last ? 0 : filter;
+                same->cleanup = same->funclet = last;
                 same->block = (u32)tries.size();
             }
             same->ranges.push_back({begin, end});
         }
-        if (!tries.empty()) add(p).tries = std::move(tries);
+        const auto size = [](const Guard& g) { u64 n = 0; for (const auto& [from, to] : g.ranges) n += to - from; return n; };
+        bool mixed = false;
+        for (size_t i = 0; i < tries.size() && tries.size() < 256; ++i)
+            for (size_t k = i + 1; k < tries.size() && !mixed; ++k) {
+                if (tries[i].ranges.size() < 2 || size(tries[i]) <= size(tries[k])) continue;
+                mixed = std::all_of(tries[k].ranges.begin(), tries[k].ranges.end(), [&](const auto& r) { return std::any_of(tries[i].ranges.begin(), tries[i].ranges.end(), [&](const auto& w) { return r.first >= w.first && r.second <= w.second; }); });
+            }
+        if (mixed) std::stable_sort(tries.begin(), tries.end(), [&](const Guard& a, const Guard& b) { return size(a) < size(b); });
         return true;
+    }
+
+    void addSteps(std::vector<Guard>& tries, const std::vector<Step>& steps, const std::vector<State>* map, u32 blocks) const {
+        const i32 n = (i32)steps.size();
+        for (i32 s = 0; s < n; ++s) if (steps[(size_t)s].to >= s || steps[(size_t)s].to < -1) return;
+        std::vector<i32> top((size_t)n), own((size_t)n, -1);
+        for (i32 s = n; s-- > 0;) {
+            top[(size_t)s] = std::max(top[(size_t)s], s);
+            if (const i32 up = steps[(size_t)s].to; up >= 0) top[(size_t)up] = std::max(top[(size_t)up], top[(size_t)s]);
+        }
+        const size_t first = tries.size();
+        for (i32 s = 0; s < n && tries.size() < kMost; ++s) {
+            const Step& step = steps[(size_t)s];
+            if (!step.action && !step.destroys) continue;
+            own[(size_t)s] = (i32)tries.size();
+            Guard& g = tries.emplace_back();
+            g.cpp = g.cleanup = true;
+            g.funclet = step.action != 0;
+            g.handler = step.action;
+            g.destroys = step.destroys;
+            g.object = step.object;
+            g.pointed = step.pointed;
+            g.block = blocks + 1 + (u32)s;
+            g.low = s;
+            g.high = top[(size_t)s];
+            g.within = step.to;
+        }
+        size_t budget = 1u << 20;
+        const auto climb = [&](i32 state, const auto& f) {
+            for (; state >= 0 && state < n && budget; state = steps[(size_t)state].to, --budget) if (own[(size_t)state] >= 0) f(tries[(size_t)own[(size_t)state]]);
+        };
+        if (!map) for (i32 s = 0; s < n; ++s) climb(s, [&](Guard& g) { if (!g.states.empty() && g.states.back().second == s - 1) g.states.back().second = s; else g.states.push_back({s, s}); });
+        else
+            for (size_t i = 0; i < map->size(); ++i) {
+                const State& m = (*map)[i];
+                const Part* p = m.state >= 0 ? partAt(m.at) : nullptr;
+                if (!p) continue;
+                const u32 end = i + 1 < map->size() && (*map)[i + 1].at > m.at ? std::min((*map)[i + 1].at, p->end) : p->end;
+                climb(m.state, [&](Guard& g) { if (!g.ranges.empty() && g.ranges.back().second == m.at) g.ranges.back().second = end; else g.ranges.push_back({m.at, end}); });
+            }
+        tries.erase(std::remove_if(tries.begin() + (ptrdiff_t)first, tries.end(), [](const Guard& g) { return g.ranges.empty() && g.states.empty(); }), tries.end());
+    }
+
+    std::vector<Step> stepsAt(u32 n, u32 at) const {
+        std::vector<Step> steps;
+        if (!n || n > 1u << 16 || !r_.fits(at, 8ull * n)) return steps;
+        for (u32 i = 0; i < n; ++i) {
+            const u32 action = r_.word(at + 8 * i + 4);
+            if (action && !r_.code(action)) return {};
+            steps.push_back({(i32)r_.word(at + 8 * i), action});
+        }
+        return steps;
+    }
+
+    std::vector<Step> oldSteps(u32 info) const {
+        std::vector<Step> steps;
+        const u32 n = r_.word(info + 4), at = r_.pointer(info + 8);
+        if (!n || n > 1u << 16 || !at || !r_.fits(at, 8ull * n)) return steps;
+        for (u32 i = 0; i < n; ++i) {
+            const u32 action = r_.pointer(at + 8 * i + 4);
+            if (r_.word(at + 8 * i + 4) && !r_.code(action)) return {};
+            steps.push_back({(i32)r_.word(at + 8 * i), action});
+        }
+        return steps;
+    }
+
+    std::vector<Step> packedSteps(u32 at) const {
+        std::vector<Step> steps;
+        Packed c{r_, at};
+        const u32 n = c.number();
+        if (!n || n > 1u << 16) return steps;
+        std::unordered_map<u32, i32> starts;
+        for (u32 i = 0; i < n; ++i) {
+            const u32 here = c.at, head = c.number(), back = head >> 2;
+            starts[here] = (i32)i;
+            Step s;
+            if (const auto it = starts.find(here - back); back && it != starts.end()) s.to = it->second;
+            if ((head & 3) == 3) s.action = c.word();
+            else if (head & 3) { s.destroys = c.word(); s.object = (i32)c.number(); s.pointed = (head & 3) == 2; }
+            if (c.bad || (s.action && !r_.code(s.action)) || (s.destroys && !r_.code(s.destroys))) return {};
+            steps.push_back(s);
+        }
+        return steps;
     }
 
     std::vector<u32> resumesOf(u32 handler, u32 owner, const std::vector<u32>& rooms = {}) const {
@@ -193,16 +381,18 @@ private:
         }
     }
 
-    void packed(const Part& p, u32 info) {
+    void packed(const Part& p, u32 info, Guarded* only = nullptr) {
         if (info < 0x1000 || !r_.fits(info, 8) || r_.code(info)) return;
         Packed c{r_, info};
         const u8 head = c.byte();
-        if ((head & 0x80) || !(head & 0x10)) return;
+        if ((head & 0x80) || !(head & (only ? 8 : 0x18))) return;
         if (head & 4) c.number();
-        if (head & 8) c.word();
-        Packed blocks{r_, c.word()};
+        const u32 unwinds = head & 8 ? c.word() : 0;
+        if (!only && !c.bad && unwinds && r_.fits(unwinds, 2) && !r_.code(unwinds)) loose(packedSteps(unwinds));
+        if (!only && !(head & 0x10)) return;
+        Packed blocks{r_, head & 0x10 ? c.word() : 0};
         const u32 states = c.word();
-        if (c.bad || !r_.fits(blocks.at, 8) || !r_.fits(states, 2) || r_.code(blocks.at) || r_.code(states)) return;
+        if (c.bad || ((head & 0x10) && (!r_.fits(blocks.at, 8) || r_.code(blocks.at))) || !r_.fits(states, 2) || r_.code(states)) return;
 
         std::vector<State> map;
         const auto read = [&](u32 at, u32 from) {
@@ -220,6 +410,13 @@ private:
             for (u32 i = 0; i < n; ++i) { const u32 from = s.word(), at = s.word(); if (s.bad || !read(at, from)) return; }
         } else if (!read(states, p.begin)) return;
 
+        if (only) {
+            if (!r_.fits(unwinds, 2) || r_.code(unwinds)) return;
+            const u32 count = head & 0x10 ? blocks.number() : 0;
+            std::sort(map.begin(), map.end(), [](const State& a, const State& b) { return a.at < b.at; });
+            addSteps(only->tries, packedSteps(unwinds), &map, count);
+            return;
+        }
         const u32 count = blocks.number();
         if (!count || count > kMost) return;
         std::vector<Guard> tries;
@@ -259,7 +456,6 @@ private:
             for (u32 at = (u32)(s.rva + 3) & ~3u; at + 36 <= end; at += 4)
                 if (const u32 m = r_.word(at); m >= kMagic && m <= kMagic + 2 && r_.word(at + 4) < 1u << 20 && r_.word(at + 12) <= kMost) infos.emplace(at, 0);
         }
-        struct Found { u32 anchor, table; i32 state; bool cpp; };
         std::vector<std::pair<u32, u32>> pieces;
         for (const Section& s : r_.img.sections()) {
             if (!s.executable) continue;
@@ -268,47 +464,55 @@ private:
         }
         std::vector<std::vector<Found>> found(pieces.size());
         pool.parallelFor(0, pieces.size(), [&](size_t i) {
-            for (u32 at = pieces[i].first; at < pieces[i].second && r_.fits(at, 24); ++at) {
-                i32 state = -4;
-                u32 to = 0;
-                const bool pushed = r_.mem[at] == 0x68;
-                const auto calls = [&] { const u8* p = r_.mem + at + 5; return p[0] == 0xE8 || (p[0] == 0x6A && p[2] == 0xE8) || (p[0] == 0x68 && p[5] == 0xE8); };
-                if (pushed) to = r_.pointer(at + 1);
-                else if (r_.mem[at] == 0xB8 && calls()) to = r_.pointer(at + 1);
-                else if (r_.mem[at] == 0xC7 && r_.mem[at + 1] == 0x45) { to = r_.pointer(at + 3); state = (i8)r_.mem[at + 2] + 4; }
-                else if (r_.mem[at] == 0xC7 && r_.mem[at + 1] == 0x85) { to = r_.pointer(at + 6); state = (i32)r_.word(at + 2) + 4; }
-                if (!to || state >= 0) continue;
-                if (r_.code(to)) {
-                    if (infos.empty()) continue;
-                    for (u32 k = to; k < to + 48 && r_.fits(k, 10); ++k) {
-                        if (r_.mem[k] == 0xC3 || r_.mem[k] == 0xCC) break;
-                        if (r_.mem[k] != 0xB8 || r_.mem[k + 5] != 0xE9) continue;
-                        if (const u32 info = r_.pointer(k + 1); infos.count(info)) { found[i].push_back({at, info, state, true}); break; }
-                    }
-                    continue;
-                }
-                if (r_.mem[at] == 0xB8) continue;
-                if (!pushed) {
-                    bool linked = false;
-                    for (u32 k = at; k < at + 64 && r_.fits(k, 8) && !linked; ++k) linked = r_.mem[k] == 0x64 && (!r_.word(k + 2) || !r_.word(k + 3));
-                    if (linked) found[i].push_back({at, to, state, false});
-                    continue;
-                }
-                static constexpr u8 kLink[] = {0x64, 0xA1, 0, 0, 0, 0}, kHelper[] = {0x64, 0xFF, 0x35, 0, 0, 0, 0};
-                const bool plain = r_.mem[at + 5] == 0x68 && !std::memcmp(r_.mem + at + 10, kLink, sizeof kLink);
-                bool helped = false;
-                if (!plain && r_.mem[at + 5] == 0xE8)
-                    if (const u32 call = at + 10 + r_.word(at + 6); r_.code(call) && r_.fits(call, 12)) helped = r_.mem[call] == 0x68 && (!std::memcmp(r_.mem + call + 5, kHelper, sizeof kHelper) || !std::memcmp(r_.mem + call + 5, kLink, sizeof kLink));
-                if (plain || helped) found[i].push_back({at, to, state, false});
-            }
+            Found f;
+            for (u32 at = pieces[i].first; at < pieces[i].second && r_.fits(at, 24); ++at) if (anchored(at, &infos, f)) found[i].push_back(f);
         });
         for (const auto& list : found)
             for (const Found& f : list) {
                 Guarded g;
                 g.anchor = f.anchor;
                 g.state = f.state;
-                if (f.cpp ? oldClassic(g, f.table) : oldScopes(g, f.table)) out_.push_back(std::move(g));
+                if (f.cpp) { for (const Step& s : oldSteps(f.table)) if (s.action) cleanups.push_back(s.action); }
+                else {
+                    Guarded whole;
+                    oldScopes(whole, f.table, true);
+                    for (const Guard& t : whole.tries) if (t.cleanup) cleanups.push_back(t.handler);
+                }
+                if (f.cpp ? oldClassic(g, f.table) : oldScopes(g, f.table, false)) out_.push_back(std::move(g));
             }
+    }
+
+    bool anchored(u32 at, const std::unordered_map<u32, u32>* infos, Found& out) const {
+        i32 state = -4;
+        u32 to = 0;
+        const bool pushed = r_.mem[at] == 0x68;
+        const auto calls = [&] { const u8* p = r_.mem + at + 5; return p[0] == 0xE8 || (p[0] == 0x6A && p[2] == 0xE8) || (p[0] == 0x68 && p[5] == 0xE8); };
+        if (pushed) to = r_.pointer(at + 1);
+        else if (r_.mem[at] == 0xB8 && calls()) to = r_.pointer(at + 1);
+        else if (r_.mem[at] == 0xC7 && r_.mem[at + 1] == 0x45) { to = r_.pointer(at + 3); state = (i8)r_.mem[at + 2] + 4; }
+        else if (r_.mem[at] == 0xC7 && r_.mem[at + 1] == 0x85) { to = r_.pointer(at + 6); state = (i32)r_.word(at + 2) + 4; }
+        if (!to || state >= 0) return false;
+        const auto known = [&](u32 info) { return infos ? infos->count(info) != 0 : r_.fits(info, 36) && r_.word(info) >= kMagic && r_.word(info) <= kMagic + 2; };
+        if (r_.code(to)) {
+            if (infos && infos->empty()) return false;
+            for (u32 k = to; k < to + 48 && r_.fits(k, 10); ++k) {
+                if (r_.mem[k] == 0xC3 || r_.mem[k] == 0xCC) break;
+                if (r_.mem[k] != 0xB8 || r_.mem[k + 5] != 0xE9) continue;
+                if (const u32 info = r_.pointer(k + 1); known(info)) { out = {at, info, state, true}; return true; }
+            }
+            return false;
+        }
+        if (r_.mem[at] == 0xB8) return false;
+        out = {at, to, state, false};
+        if (!pushed) {
+            for (u32 k = at; k < at + 64 && r_.fits(k, 8); ++k) if (r_.mem[k] == 0x64 && (!r_.word(k + 2) || !r_.word(k + 3))) return true;
+            return false;
+        }
+        static constexpr u8 kLink[] = {0x64, 0xA1, 0, 0, 0, 0}, kHelper[] = {0x64, 0xFF, 0x35, 0, 0, 0, 0};
+        if (r_.mem[at + 5] == 0x68 && !std::memcmp(r_.mem + at + 10, kLink, sizeof kLink)) return true;
+        if (r_.mem[at + 5] != 0xE8) return false;
+        const u32 call = at + 10 + r_.word(at + 6);
+        return r_.code(call) && r_.fits(call, 12) && r_.mem[call] == 0x68 && (!std::memcmp(r_.mem + call + 5, kHelper, sizeof kHelper) || !std::memcmp(r_.mem + call + 5, kLink, sizeof kLink));
     }
 
     bool oldClassic(Guarded& out, u32 info) const {
@@ -337,7 +541,7 @@ private:
         return true;
     }
 
-    bool oldScopes(Guarded& out, u32 table) const {
+    bool oldScopes(Guarded& out, u32 table, bool complete) const {
         u32 at = table;
         i32 none = -1;
         if (r_.word(table) != ~0u) {
@@ -353,10 +557,11 @@ private:
             all.push_back(e);
         }
         for (size_t i = all.size(); i-- > 0;) {
-            if (!all[i].filter) continue;
+            if (!all[i].filter && !complete) continue;
             Guard& g = out.tries.emplace_back();
             g.handler = all[i].handler;
             g.filter = all[i].filter;
+            g.cleanup = g.funclet = !all[i].filter;
             g.block = (u32)(all.size() - i);
             g.within = all[i].outer;
             for (size_t k = i; k < all.size(); ++k) {
@@ -370,11 +575,20 @@ private:
 
     Reader               r_;
     std::vector<Part>    parts_;
+    mutable Part         last_{};
     std::vector<Guarded> out_;
 };
 
 }
 
-std::vector<Guarded> findGuards(const Image& img, ThreadPool& pool) { return Finder(img).run(pool); }
+std::vector<Guarded> findGuards(const Image& img, ThreadPool& pool, std::vector<u32>& cleanups) {
+    Finder f(img);
+    std::vector<Guarded> all = f.run(pool);
+    cleanups = std::move(f.cleanups);
+    return all;
+}
+
+Guarded withCleanups(const Image& img, const Guarded* known, u32 fn, u32 end) { return Finder(img).lookup(known, fn, end); }
+bool neverThrows(const Image& img, u32 fn, u32 end) { return Finder(img).quiet(fn, end); }
 
 }

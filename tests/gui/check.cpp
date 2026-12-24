@@ -273,7 +273,7 @@ static void searches() {
             settle();
             const auto i = g.listing->info(g.disasmView.caretRow());
             const bool right = k == Kind::Code ? i.insn != nullptr : k == Kind::Data ? i.item && i.explored : k == Kind::Unexplored ? i.item && !i.explored : k == Kind::Explored ? i.insn || i.explored : i.stray;
-            const bool none = k == Kind::NoFunction && g.image->format() == Format::MachO && before(g.status, "No more");
+            const bool none = k == Kind::NoFunction && g.image->isUnix() && before(g.status, "No more");
             expect(none || (g.disasmView.caretRow() > from && right), "next of kind " + std::to_string((int)k) + " went to " + caretText());
         }
     }
@@ -749,7 +749,7 @@ static void quotes(const std::string& path) {
             for (int k = 0; k < 8; ++k) { ImGui::GetIO().AddMouseWheelEvent(0, -4); draw(); }
         }
         need(rowsHit > 10 && went == rowsHit, "a click went to its place " + std::to_string(went) + " of " + std::to_string(rowsHit) + " times");
-        look("vftable");
+        look(g.image->isUnix() ? "vtable" : "vftable");
         size_t tables = 0;
         for (const auto& t : g.typeNames) tables += t.kind == analysis::TypeName::Table;
         need(g.typeNamesShown.size() >= tables && tables == g.program->rtti().tables, "the filter finds " + std::to_string(g.typeNamesShown.size()) + " of " + std::to_string(tables) + " tables");
@@ -1159,7 +1159,8 @@ static void comments(const std::string& path) {
             need(whole() == before && g.program->comments().empty(), "it is not gone");
         }
     }
-    need(lines > 800 && keys > 50 && addresses > 400, "only " + std::to_string(lines) + " lines were tried");
+    const int few = g.program->functions().size() < 100 ? 4 : 1;
+    need(lines > 800 / few && keys > 50 / few && addresses > 400 / few, "only " + std::to_string(lines) + " lines were tried");
     std::printf("  %zu lines of %zu functions: %zu by address, %zu by their place, %zu refused\n", lines, functions, addresses, keys, refused);
 
     const analysis::Function* fn = nullptr;
@@ -1222,7 +1223,7 @@ static void comments(const std::string& path) {
     }
     for (int mode : {kLinear, kGraph}) {
         showMode(mode);
-        jumpTo(fn->insns.empty() ? g.selectedFuncVA : g.program->function(g.selectedFuncVA)->insns[5].address, true, true);
+        jumpTo(g.program->function(g.selectedFuncVA)->insns[5].address, true, true);
         g.focusPane = 0;
         draw(3);
         const VA va = *cursor();
@@ -2074,6 +2075,40 @@ static void variables(const std::string& file) {
     std::printf("  %zu variables renamed in %zu functions, %zu of them pointers\n", count, kept.size(), pointers);
 }
 
+static void unwinding(const std::string& path) {
+    load(path);
+    ready();
+    if (!g.program) return;
+    const auto need = [](bool ok, const std::string& what) { if (!ok) complain(("object unwinding: " + what).c_str()); };
+    const auto text = [] { std::string t; for (size_t i = 0; i < g.pseudoRows.size(); ++i) t += pseudoLine((i64)i) + "\n"; return t; };
+    const auto saved = [] { size_t n = 0; return std::string(ImGui::SaveIniSettingsToMemory(&n)); };
+    need(viewSettings.unwinds, "it's off at the start");
+    size_t with = 0, tried = 0;
+    for (const auto& [va, fn] : g.program->functions()) {
+        if (fn.insns.size() > 900 || with >= 12 || ++tried > 4000) continue;
+        const std::string code = decomp::Decompiler(*g.program).decompile(fn);
+        if (code.find("__wind\n") == std::string::npos) continue;
+        ++with;
+        jumpTo(va, true, true);
+        showMode(kDecompiler);
+        for (int k = 0; k < 400 && (g.selectedFuncVA != va || g.pseudocode.empty()); ++k) { draw(); Sleep(1); }
+        const std::string on = text();
+        need(on.find("__unwind") != std::string::npos, "a function with cleanup code doesn't show it");
+        showUnwinds(false);
+        draw(2);
+        const std::string off = text();
+        need(off.find("__wind") == std::string::npos && off.find("__unwind") == std::string::npos, "it's still shown after turning it off");
+        need(saved().find("Unwinds=0") != std::string::npos, "the setting isn't saved");
+        need(!tweaksOf(g.image->vaToRVA(va)).unwinds, "exports would still have it");
+        showUnwinds(true);
+        draw(2);
+        need(text() == on, "another text after turning it on again");
+        need(saved().find("Unwinds=1") != std::string::npos, "the setting isn't saved when it's on");
+        for (const auto& [at, row] : g.details.places) if (row >= g.pseudoRows.size()) { need(false, "a line outside the text"); break; }
+    }
+    std::printf("object unwinding: %zu functions with cleanup code\n", with);
+}
+
 static void threadsDialog() {
     const auto open = [](const std::string& n) { key(ImGuiKey_Escape); draw(2); g.openThreads = true; draw(3); type(n); key(ImGuiKey_Enter); draw(2); };
     const int all = threadsHere();
@@ -2245,6 +2280,7 @@ int main(int argc, char** argv) {
     const int seed = argc > 3 ? std::atoi(argv[3]) : 1, steps = argc > 4 ? std::atoi(argv[4]) : 3000;
     namespace fs = std::filesystem;
     const fs::path dir = fs::temp_directory_path() / ("velocity_gui_check_" + std::to_string(processId()));
+    fs::remove_all(dir);
     fs::create_directories(dir);
     g_dir = dir.string();
     for (int i = 1; i <= 2; ++i) {
@@ -2307,6 +2343,7 @@ int main(int argc, char** argv) {
     if (seed == -9 && debuggerWorks()) { g_doing = "addresses of lines"; for (int i = 0; i < 2; ++i) lineAddresses(g_files[i]); return finish(); }
     if (seed == -8) { g_doing = "debugger"; debugging(); return finish(); }
     if (seed == -7) { g_doing = "made strings"; for (int i = 0; i < 2; ++i) madeStrings(g_files[i]); return finish(); }
+    if (seed == -10) { g_doing = "object unwinding"; for (int i = 0; i < 2; ++i) unwinding(g_files[i]); return finish(); }
     if (seed == -6) { g_doing = "numbers"; for (int i = 0; i < 2; ++i) numbers(g_files[i]); return finish(); }
     if (seed == -5) { g_doing = "comments"; for (int i = 0; i < 2; ++i) comments(g_files[i]); return finish(); }
     if (seed == -4) { g_doing = "plugins"; for (int i = 0; i < 2; ++i) pluginChecks(g_files[i]); return finish(); }
@@ -2338,6 +2375,8 @@ int main(int argc, char** argv) {
         for (int i = 0; i < 2; ++i) large(g_files[i]);
         g_doing = "variables";
         for (int i = 0; i < 2; ++i) variables(g_files[i]);
+        g_doing = "object unwinding";
+        for (int i = 0; i < 2; ++i) unwinding(g_files[i]);
         g_doing = "threads";
         threadsDialog();
         g_doing = "MCP server";

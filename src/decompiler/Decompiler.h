@@ -12,6 +12,7 @@ struct Tweaks {
     std::set<std::string>              plain;
     std::map<std::string, std::string> names;
     std::map<std::string, std::string> notes;
+    bool                               unwinds = true;
 };
 
 struct Variable {
@@ -48,6 +49,7 @@ struct Details {
     std::vector<std::pair<u32, std::string>> declared;
     u32                   head = 0, body = 0;
     VA                    entry = 0;
+    bool unwinds = false;
 };
 
 struct Note {

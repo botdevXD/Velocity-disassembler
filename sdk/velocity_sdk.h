@@ -37,7 +37,7 @@ typedef struct VdPluginInfo {
         return &info;                                                                                   \
     }
 
-enum { VD_FORMAT_PE = 0, VD_FORMAT_MACHO = 1 };
+enum { VD_FORMAT_PE = 0, VD_FORMAT_MACHO = 1, VD_FORMAT_ELF = 2 };
 enum { VD_READABLE = 1, VD_WRITABLE = 2, VD_EXECUTABLE = 4 };
 enum { VD_FUNCTION_THUNK = 1, VD_FUNCTION_NO_RETURN = 2 };
 enum { VD_FLOW_NORMAL = 0, VD_FLOW_CALL = 1, VD_FLOW_JUMP = 2, VD_FLOW_BRANCH = 3, VD_FLOW_RETURN = 4, VD_FLOW_INTERRUPT = 5 };

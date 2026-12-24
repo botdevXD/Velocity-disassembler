@@ -12,7 +12,7 @@
 
 namespace velocity_dism {
 
-enum class Format : u8 { PE, MachO };
+enum class Format : u8 { PE, MachO, Elf };
 
 struct Section {
     std::string name;
@@ -52,7 +52,9 @@ public:
     static std::unique_ptr<Image> fromBytes(std::span<const u8> raw, const std::string& path, std::string& err, ThreadPool* pool = nullptr);
 
     Format  format()      const { return format_; }
-    bool    sysv()        const { return format_ == Format::MachO && is64(); }
+    bool    isUnix()        const { return format_ != Format::PE; }
+    bool    sysv()        const { return isUnix() && is64(); }
+    bool    underscored() const { return format_ == Format::MachO; }
     const char* kind()    const;
     Bitness bitness()     const { return bitness_; }
     bool    is64()        const { return bitness_ == Bitness::Bits64; }
@@ -70,6 +72,8 @@ public:
 
     u64 storedAddress(VA va) const { return va - imageBase_ + origBase_; }
     const std::vector<u32>& relocs() const { return relocs_; }
+    bool exactPointers() const { return !loose_ && !relocs_.empty(); }
+    bool lowAddresses() const { return loose_ && is64() && imageBase_ >= 0x10000 && imageBase_ + mapped_.size() < 0x80000000ull; }
 
     struct RvaTable {
         u32  rva = 0, count = 0, stride = 4;
@@ -121,11 +125,25 @@ public:
     std::optional<VA> slotValue(VA va) const;
     bool isExtern(VA va) const { return va - imageBase_ >= externs_.first && va - imageBase_ < externs_.second; }
     const std::vector<std::pair<u32, u32>>& landingPads() const { return pads_; }
+    const std::vector<std::pair<u32, u32>>& exceptionTables() const { return tables_; }
+
+    const std::vector<std::pair<u32, u32>>& functionRanges() const { return ranges_; }
+    const std::vector<std::pair<u32, u32>>& pieces() const { return pieces_; }
+    struct Stub { u32 start = 0, jump = 0, slot = 0, inner = 0; };
+    const Stub* stubAt(VA jump) const;
+    u32 got() const { return got_; }
+    int pcThunk(VA function) const;
+
+    struct Based { u32 at = 0, to = 0; bool index = false; };
+    const Based* basedAt(VA insn) const;
+    void setBased(std::vector<Based> sorted) { based_ = std::move(sorted); }
 
 private:
     bool parse(std::string& err, ThreadPool* pool);
     bool parseMachO(std::string& err);
+    bool parseElf(std::string& err);
     friend struct MachOReader;
+    friend struct ElfReader;
     void buildMappedImage(ThreadPool* pool);
     void parseImports();
     void parseExports();
@@ -163,8 +181,13 @@ private:
     std::vector<char> pool_;
     u64               symbolsId_ = 0;
     std::vector<u32>  starts_;
-    std::vector<std::pair<u32, u32>> pads_;
+    std::vector<std::pair<u32, u32>> pads_, tables_;
     std::pair<u32, u32> externs_{};
+    std::vector<std::pair<u32, u32>> ranges_, pieces_;
+    std::vector<Stub> stubs_;
+    std::vector<Based> based_;
+    u32  got_ = 0;
+    bool loose_ = false;
     int codeSection_ = -1;
 };
 

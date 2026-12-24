@@ -89,8 +89,10 @@ ExprPtr Lifter::address(const Insn& in, const ZydisDecodedOperand& op) const {
     E e;
     auto target = analysis::memTarget(*prog_.image(), in.raw->address, in.d, op);
     const bool rip = m.base == ZYDIS_REGISTER_RIP || m.base == ZYDIS_REGISTER_EIP;
-    if (m.base != ZYDIS_REGISTER_NONE && !rip) e = mkCast(reg(m.base), ptr_, false);
-    if (m.index != ZYDIS_REGISTER_NONE) {
+    const Image::Based* based = target ? prog_.image()->basedAt(in.raw->address) : nullptr;
+    const bool stub = target && m.base == ZYDIS_REGISTER_EBX && prog_.image()->stubAt(in.raw->address);
+    if (m.base != ZYDIS_REGISTER_NONE && !rip && !stub && !(based && !based->index)) e = mkCast(reg(m.base), ptr_, false);
+    if (m.index != ZYDIS_REGISTER_NONE && !(based && based->index)) {
         E x = mkCast(reg(m.index), ptr_, false);
         if (m.scale > 1) x = mkBin(Op::Mul, x, mkConst(m.scale, ptr_), ptr_);
         e = e ? mkBin(Op::Add, e, x, ptr_) : x;
@@ -106,7 +108,7 @@ ExprPtr Lifter::address(const Insn& in, const ZydisDecodedOperand& op) const {
 
 ExprPtr Lifter::segmentLoad(const Insn& in, const ZydisDecodedOperand& op, int w) const {
     E at = simplify(address(in, op));
-    if (at->k == EK::Const) {
+    if (at->k == EK::Const && !prog_.image()->isUnix()) {
         struct Field { u64 off64, off32; const char* text; };
         static const Field f[] = {
             {0x00, 0x00, "NtCurrentTeb()->NtTib.ExceptionList"}, {0x08, 0x04, "NtCurrentTeb()->NtTib.StackBase"},
@@ -179,11 +181,25 @@ static bool writesFlags(const ZydisDecodedInstruction& d) {
     return (all & (ZYDIS_CPUFLAG_ZF | ZYDIS_CPUFLAG_CF)) != 0;
 }
 
+static bool fcmovOf(ZydisMnemonic m, CC& cc) {
+    switch (m) {
+        case ZYDIS_MNEMONIC_FCMOVB:   cc = CC::B; return true;
+        case ZYDIS_MNEMONIC_FCMOVNB:  cc = CC::NB; return true;
+        case ZYDIS_MNEMONIC_FCMOVE:   cc = CC::Z; return true;
+        case ZYDIS_MNEMONIC_FCMOVNE:  cc = CC::NZ; return true;
+        case ZYDIS_MNEMONIC_FCMOVBE:  cc = CC::BE; return true;
+        case ZYDIS_MNEMONIC_FCMOVNBE: cc = CC::NBE; return true;
+        case ZYDIS_MNEMONIC_FCMOVU:   cc = CC::P; return true;
+        case ZYDIS_MNEMONIC_FCMOVNU:  cc = CC::NP; return true;
+        default: return false;
+    }
+}
+
 bool Lifter::needsOldFlags(size_t i) const {
     for (size_t k = i + 1; k < insns_.size(); ++k) {
         CC cc;
         const auto m = insns_[k].d.mnemonic;
-        if (ccOf(m, cc) && cc != CC::Z && cc != CC::NZ && cc != CC::S && cc != CC::NS) return true;
+        if ((ccOf(m, cc) || fcmovOf(m, cc)) && cc != CC::Z && cc != CC::NZ && cc != CC::S && cc != CC::NS) return true;
         if (m == ZYDIS_MNEMONIC_ADC || m == ZYDIS_MNEMONIC_SBB || m == ZYDIS_MNEMONIC_RCL ||
             m == ZYDIS_MNEMONIC_RCR || m == ZYDIS_MNEMONIC_CMC) return true;
         if (writesFlags(insns_[k].d) || insns_[k].raw->isCall()) return false;
@@ -304,6 +320,11 @@ void Lifter::one(size_t i) {
         case ZYDIS_MNEMONIC_MOV:
             if (o[0].type == ZYDIS_OPERAND_TYPE_REGISTER && o[1].type == ZYDIS_OPERAND_TYPE_REGISTER &&
                 !isGpr(o[1].reg.value)) break;
+            if (ptr_ == 8 && w == 4 && o[0].type == ZYDIS_OPERAND_TYPE_REGISTER && o[1].type == ZYDIS_OPERAND_TYPE_IMMEDIATE)
+                if (const auto t = analysis::immTarget(*prog_.image(), in.raw->address, in.d, o[1])) {
+                    assign(ZydisRegisterGetId(ZydisRegisterGetLargestEnclosing(mode_, o[0].reg.value)), mkConst(*t, 8, true));
+                    return;
+                }
             write(in, o[0], read(in, o[1], w));
             return;
         case ZYDIS_MNEMONIC_MOVZX: write(in, o[0], mkCast(read(in, o[1]), w, false)); return;
@@ -397,6 +418,16 @@ void Lifter::one(size_t i) {
                 o[0].reg.value == o[1].reg.value) {
                 write(in, o[0], mkUn(UOp::Neg, carry, w));
             } else {
+                if (sbb && w == 4 && ptr_ == 4 && comparesWide(i) && o[0].type == ZYDIS_OPERAND_TYPE_REGISTER) {
+                    const int hi = newTemp_(), by = newTemp_();
+                    assign(hi, read(in, o[0]));
+                    assign(by, read(in, o[1], w));
+                    write(in, o[0], mkBin(Op::Sub, mkBin(Op::Sub, mkVar(hi, w), mkVar(by, w), w), carry, w));
+                    E flags = mkFlags(FK::Borrow, mkVar(hi, w), mkVar(by, w));
+                    flags->a.push_back(cond(CC::B));
+                    setFlags(flags);
+                    return;
+                }
                 E r = mkBin(sbb ? Op::Sub : Op::Add, mkBin(sbb ? Op::Sub : Op::Add, read(in, o[0]), read(in, o[1], w), w), carry, w);
                 write(in, o[0], r);
             }
@@ -526,6 +557,15 @@ void Lifter::one(size_t i) {
             break;
 
         case ZYDIS_MNEMONIC_CALL: {
+            if (ptr_ == 4 && in.raw->hasTarget && prog_.image()->isUnix()) {
+                const E next = mkConst(in.raw->fallthrough(), 4);
+                if (in.raw->target == in.raw->fallthrough()) {
+                    assign(kRsp, mkBin(Op::Add, mkVar(kRsp, 4), mkConst((u32)-4, 4), 4));
+                    store(mkVar(kRsp, 4), next);
+                    return;
+                }
+                if (const int r = prog_.image()->pcThunk(in.raw->target); r >= 0) { assign(r, next); return; }
+            }
             if (const int sh = ptr_ == 4 && in.raw->hasTarget ? shiftHelper(in.raw->target) : 0) {
                 const int t = newTemp_();
                 assign(t, mkBin(sh == 1 ? Op::Shl : sh == 2 ? Op::Shr : Op::Sar, mkIntrin("__PAIR64__", {mkVar(kRdx, 4), mkVar(kRax, 4)}, 8), mkVar(kRcx, 1), 8));
@@ -722,7 +762,13 @@ bool Lifter::sse(const Insn& in, size_t) {
         case ZYDIS_MNEMONIC_MOVSD: case ZYDIS_MNEMONIC_VMOVSD: return move(8, true);
         case ZYDIS_MNEMONIC_MOVLPD: case ZYDIS_MNEMONIC_MOVLPS: case ZYDIS_MNEMONIC_VMOVLPD: case ZYDIS_MNEMONIC_VMOVLPS:
             if (o[0].type == ZYDIS_OPERAND_TYPE_MEMORY) return move(8, false);
-            return false;
+            if (n != 2) return false;
+            write(in, o[0], mkIntrin("_mm_move_sd", {read(in, o[0], 16), read(in, o[1], 8)}, 16));
+            return true;
+        case ZYDIS_MNEMONIC_MOVHPD: case ZYDIS_MNEMONIC_MOVHPS:
+            if (o[0].type == ZYDIS_OPERAND_TYPE_MEMORY) write(in, o[0], resize(mkIntrin("_mm_unpackhi_pd", {read(in, o[1], 16), read(in, o[1], 16)}, 16), 8, false));
+            else write(in, o[0], mkIntrin("_mm_unpacklo_pd", {read(in, o[0], 16), read(in, o[1], 8)}, 16));
+            return true;
         case ZYDIS_MNEMONIC_MOVD: case ZYDIS_MNEMONIC_VMOVD: case ZYDIS_MNEMONIC_MOVQ: case ZYDIS_MNEMONIC_VMOVQ: {
             if (n != 2) return false;
             const int w = in.d.mnemonic == ZYDIS_MNEMONIC_MOVD || in.d.mnemonic == ZYDIS_MNEMONIC_VMOVD
@@ -801,6 +847,9 @@ int Lifter::x87Effect(const Insn& in, int& depth, bool& afterCall) {
         case ZYDIS_MNEMONIC_FDIV: case ZYDIS_MNEMONIC_FDIVR: case ZYDIS_MNEMONIC_FIADD: case ZYDIS_MNEMONIC_FISUB:
         case ZYDIS_MNEMONIC_FISUBR: case ZYDIS_MNEMONIC_FIMUL: case ZYDIS_MNEMONIC_FIDIV: case ZYDIS_MNEMONIC_FIDIVR:
         case ZYDIS_MNEMONIC_FCOM: case ZYDIS_MNEMONIC_FUCOM: case ZYDIS_MNEMONIC_FCOMI: case ZYDIS_MNEMONIC_FUCOMI: case ZYDIS_MNEMONIC_FXCH:
+            need = 1; break;
+        case ZYDIS_MNEMONIC_FCMOVB: case ZYDIS_MNEMONIC_FCMOVNB: case ZYDIS_MNEMONIC_FCMOVE: case ZYDIS_MNEMONIC_FCMOVNE:
+        case ZYDIS_MNEMONIC_FCMOVBE: case ZYDIS_MNEMONIC_FCMOVNBE: case ZYDIS_MNEMONIC_FCMOVU: case ZYDIS_MNEMONIC_FCMOVNU:
             need = 1; break;
         case ZYDIS_MNEMONIC_FSTP: case ZYDIS_MNEMONIC_FISTP: case ZYDIS_MNEMONIC_FISTTP: case ZYDIS_MNEMONIC_FCOMP:
         case ZYDIS_MNEMONIC_FUCOMP: case ZYDIS_MNEMONIC_FCOMIP: case ZYDIS_MNEMONIC_FUCOMIP:
@@ -881,6 +930,25 @@ int Lifter::givesFloat(VA callee) {
     return givesFloat_[callee] = r;
 }
 
+bool Lifter::comparesWide(size_t i) const {
+    for (size_t k = i + 1; k < insns_.size(); ++k) {
+        CC cc;
+        if (ccOf(insns_[k].d.mnemonic, cc)) return cc == CC::L || cc == CC::NL || cc == CC::B || cc == CC::NB;
+        if (writesFlags(insns_[k].d) || insns_[k].raw->isCall()) return false;
+    }
+    return false;
+}
+
+bool Lifter::rounds(const Insn& in, ZydisMnemonic m, int within, bool after) const {
+    const ptrdiff_t at = &in - insns_.data();
+    for (int k = 1; k <= within; ++k) {
+        const ptrdiff_t i = after ? at + k : at - k;
+        if (i < 0 || i >= (ptrdiff_t)insns_.size()) return false;
+        if (insns_[(size_t)i].d.mnemonic == m) return true;
+    }
+    return false;
+}
+
 bool Lifter::x87(const Insn& in) {
     const auto m = in.d.mnemonic;
     const ZydisDecodedOperand* mem = nullptr;
@@ -896,6 +964,12 @@ bool Lifter::x87(const Insn& in) {
         if (cmpA_ >= 0) ahAt_ = now_;
         return true;
     }
+    if (m == ZYDIS_MNEMONIC_FNSTCW) {
+        if (!mem || std::none_of(fn_.insns.begin(), fn_.insns.end(), [](const auto& i) { return i.mnemonic == ZYDIS_MNEMONIC_FISTP; })) return false;
+        store(address(in, *mem), mkIntrin("__fnstcw", {}, 2));
+        return true;
+    }
+    if (m == ZYDIS_MNEMONIC_FLDCW) return rounds(in, ZYDIS_MNEMONIC_FISTP, 6, true) || rounds(in, ZYDIS_MNEMONIC_FISTP, 6, false);
     int after = fpu_, was = fpu_;
     const int need = x87Effect(in, after, afterCall_);
     const bool grew = was < need && need > 0 && (after - was) != 0;
@@ -955,7 +1029,9 @@ bool Lifter::x87(const Insn& in) {
             else if (mem->size > 64) { Stmt& s = push(SK::Call); s.e = mkIntrin("__sttbyte", {address(in, *mem), st(0)}, ptr_); }
             else store(address(in, *mem), mkCast(st(0), mem->size / 8, true, true));
             break;
-        case ZYDIS_MNEMONIC_FIST: case ZYDIS_MNEMONIC_FISTP: store(address(in, *mem), mkIntrin(mem->size == 64 ? "llrint" : "lrint", {st(0)}, mem->size / 8)); break;
+        case ZYDIS_MNEMONIC_FIST: case ZYDIS_MNEMONIC_FISTP:
+            if (rounds(in, ZYDIS_MNEMONIC_FLDCW, 6, true) && rounds(in, ZYDIS_MNEMONIC_FLDCW, 6, false)) { store(address(in, *mem), mkCast(st(0), mem->size / 8, true, false)); break; }
+            store(address(in, *mem), mkIntrin(mem->size == 64 ? "llrint" : "lrint", {st(0)}, mem->size / 8)); break;
         case ZYDIS_MNEMONIC_FISTTP: store(address(in, *mem), mkCast(st(0), mem->size / 8, true, false)); break;
         case ZYDIS_MNEMONIC_FADD: case ZYDIS_MNEMONIC_FADDP: op2(Op::Add, false, false); break;
         case ZYDIS_MNEMONIC_FMUL: case ZYDIS_MNEMONIC_FMULP: op2(Op::Mul, false, false); break;
@@ -991,6 +1067,20 @@ bool Lifter::x87(const Insn& in) {
         case ZYDIS_MNEMONIC_FCOM: case ZYDIS_MNEMONIC_FCOMP: case ZYDIS_MNEMONIC_FUCOM: case ZYDIS_MNEMONIC_FUCOMP:
             keep(st(0), mem ? real() : st(nr > 1 ? std::max(r[0], r[1]) : nr ? r[0] : 1));
             break;
+        case ZYDIS_MNEMONIC_FCMOVB: case ZYDIS_MNEMONIC_FCMOVNB: case ZYDIS_MNEMONIC_FCMOVE: case ZYDIS_MNEMONIC_FCMOVNE:
+        case ZYDIS_MNEMONIC_FCMOVBE: case ZYDIS_MNEMONIC_FCMOVNBE: case ZYDIS_MNEMONIC_FCMOVU: case ZYDIS_MNEMONIC_FCMOVNU: {
+            CC cc = CC::B;
+            fcmovOf(in.d.mnemonic, cc);
+            auto pick = std::make_shared<Expr>();
+            pick->k = EK::Select;
+            pick->w = 8;
+            pick->fp = true;
+            E old = st(0);
+            old->tied = true;
+            pick->a = {cond(cc), st(nr > 1 ? std::max(r[0], r[1]) : nr ? r[0] : 1), old};
+            assign(slot(0), pick);
+            break;
+        }
         case ZYDIS_MNEMONIC_FCOMPP: case ZYDIS_MNEMONIC_FUCOMPP: keep(st(0), st(1)); break;
         default: return false;
     }
@@ -1018,10 +1108,51 @@ void Lifter::generic(const Insn& in) {
         {ZYDIS_MNEMONIC_MOVMSKPS, "_mm_movemask_ps"}, {ZYDIS_MNEMONIC_PUNPCKLQDQ, "_mm_unpacklo_epi64"},
         {ZYDIS_MNEMONIC_PUNPCKLDQ, "_mm_unpacklo_epi32"}, {ZYDIS_MNEMONIC_PSRLDQ, "_mm_srli_si128"},
         {ZYDIS_MNEMONIC_PSLLDQ, "_mm_slli_si128"}, {ZYDIS_MNEMONIC_RCPSS, "_mm_rcp_ss"}, {ZYDIS_MNEMONIC_RSQRTSS, "_mm_rsqrt_ss"},
+        {ZYDIS_MNEMONIC_ADDPD, "_mm_add_pd"}, {ZYDIS_MNEMONIC_SUBPD, "_mm_sub_pd"}, {ZYDIS_MNEMONIC_MULPD, "_mm_mul_pd"}, {ZYDIS_MNEMONIC_DIVPD, "_mm_div_pd"},
+        {ZYDIS_MNEMONIC_MINPD, "_mm_min_pd"}, {ZYDIS_MNEMONIC_MAXPD, "_mm_max_pd"}, {ZYDIS_MNEMONIC_ORPD, "_mm_or_pd"}, {ZYDIS_MNEMONIC_ANDNPD, "_mm_andnot_pd"},
+        {ZYDIS_MNEMONIC_SQRTPS, "_mm_sqrt_ps"}, {ZYDIS_MNEMONIC_SQRTPD, "_mm_sqrt_pd"}, {ZYDIS_MNEMONIC_RCPPS, "_mm_rcp_ps"}, {ZYDIS_MNEMONIC_RSQRTPS, "_mm_rsqrt_ps"},
+        {ZYDIS_MNEMONIC_UNPCKHPD, "_mm_unpackhi_pd"}, {ZYDIS_MNEMONIC_SHUFPD, "_mm_shuffle_pd"}, {ZYDIS_MNEMONIC_HADDPS, "_mm_hadd_ps"}, {ZYDIS_MNEMONIC_HADDPD, "_mm_hadd_pd"},
+        {ZYDIS_MNEMONIC_ADDSUBPS, "_mm_addsub_ps"}, {ZYDIS_MNEMONIC_ADDSUBPD, "_mm_addsub_pd"}, {ZYDIS_MNEMONIC_MOVMSKPD, "_mm_movemask_pd"}, {ZYDIS_MNEMONIC_MOVSHDUP, "_mm_movehdup_ps"},
+        {ZYDIS_MNEMONIC_MOVSLDUP, "_mm_moveldup_ps"}, {ZYDIS_MNEMONIC_MOVDDUP, "_mm_movedup_pd"},
+        {ZYDIS_MNEMONIC_BLENDPS, "_mm_blend_ps"}, {ZYDIS_MNEMONIC_BLENDPD, "_mm_blend_pd"}, {ZYDIS_MNEMONIC_INSERTPS, "_mm_insert_ps"}, {ZYDIS_MNEMONIC_DPPS, "_mm_dp_ps"},
+        {ZYDIS_MNEMONIC_DPPD, "_mm_dp_pd"}, {ZYDIS_MNEMONIC_ROUNDPS, "_mm_round_ps"}, {ZYDIS_MNEMONIC_ROUNDPD, "_mm_round_pd"},
+        {ZYDIS_MNEMONIC_CVTTPS2DQ, "_mm_cvttps_epi32"}, {ZYDIS_MNEMONIC_CVTPS2DQ, "_mm_cvtps_epi32"}, {ZYDIS_MNEMONIC_CVTTPD2DQ, "_mm_cvttpd_epi32"}, {ZYDIS_MNEMONIC_CVTPD2DQ, "_mm_cvtpd_epi32"},
+        {ZYDIS_MNEMONIC_PADDB, "_mm_add_epi8"}, {ZYDIS_MNEMONIC_PADDW, "_mm_add_epi16"}, {ZYDIS_MNEMONIC_PSUBB, "_mm_sub_epi8"}, {ZYDIS_MNEMONIC_PSUBW, "_mm_sub_epi16"},
+        {ZYDIS_MNEMONIC_PSUBQ, "_mm_sub_epi64"}, {ZYDIS_MNEMONIC_PADDSB, "_mm_adds_epi8"}, {ZYDIS_MNEMONIC_PADDSW, "_mm_adds_epi16"}, {ZYDIS_MNEMONIC_PADDUSB, "_mm_adds_epu8"},
+        {ZYDIS_MNEMONIC_PADDUSW, "_mm_adds_epu16"}, {ZYDIS_MNEMONIC_PSUBSB, "_mm_subs_epi8"}, {ZYDIS_MNEMONIC_PSUBSW, "_mm_subs_epi16"}, {ZYDIS_MNEMONIC_PSUBUSB, "_mm_subs_epu8"},
+        {ZYDIS_MNEMONIC_PSUBUSW, "_mm_subs_epu16"},
+        {ZYDIS_MNEMONIC_PMULLW, "_mm_mullo_epi16"}, {ZYDIS_MNEMONIC_PMULHW, "_mm_mulhi_epi16"}, {ZYDIS_MNEMONIC_PMULHUW, "_mm_mulhi_epu16"}, {ZYDIS_MNEMONIC_PMULLD, "_mm_mullo_epi32"},
+        {ZYDIS_MNEMONIC_PMULUDQ, "_mm_mul_epu32"}, {ZYDIS_MNEMONIC_PMULDQ, "_mm_mul_epi32"}, {ZYDIS_MNEMONIC_PMADDWD, "_mm_madd_epi16"}, {ZYDIS_MNEMONIC_PMADDUBSW, "_mm_maddubs_epi16"},
+        {ZYDIS_MNEMONIC_PMULHRSW, "_mm_mulhrs_epi16"},
+        {ZYDIS_MNEMONIC_PCMPEQW, "_mm_cmpeq_epi16"}, {ZYDIS_MNEMONIC_PCMPEQQ, "_mm_cmpeq_epi64"}, {ZYDIS_MNEMONIC_PCMPGTB, "_mm_cmpgt_epi8"}, {ZYDIS_MNEMONIC_PCMPGTW, "_mm_cmpgt_epi16"},
+        {ZYDIS_MNEMONIC_PCMPGTD, "_mm_cmpgt_epi32"}, {ZYDIS_MNEMONIC_PCMPGTQ, "_mm_cmpgt_epi64"},
+        {ZYDIS_MNEMONIC_PUNPCKLBW, "_mm_unpacklo_epi8"}, {ZYDIS_MNEMONIC_PUNPCKLWD, "_mm_unpacklo_epi16"}, {ZYDIS_MNEMONIC_PUNPCKHBW, "_mm_unpackhi_epi8"}, {ZYDIS_MNEMONIC_PUNPCKHWD, "_mm_unpackhi_epi16"},
+        {ZYDIS_MNEMONIC_PUNPCKHDQ, "_mm_unpackhi_epi32"}, {ZYDIS_MNEMONIC_PUNPCKHQDQ, "_mm_unpackhi_epi64"},
+        {ZYDIS_MNEMONIC_PACKSSWB, "_mm_packs_epi16"}, {ZYDIS_MNEMONIC_PACKSSDW, "_mm_packs_epi32"}, {ZYDIS_MNEMONIC_PACKUSWB, "_mm_packus_epi16"}, {ZYDIS_MNEMONIC_PACKUSDW, "_mm_packus_epi32"},
+        {ZYDIS_MNEMONIC_PMINUB, "_mm_min_epu8"}, {ZYDIS_MNEMONIC_PMINSW, "_mm_min_epi16"}, {ZYDIS_MNEMONIC_PMAXUB, "_mm_max_epu8"}, {ZYDIS_MNEMONIC_PMAXSW, "_mm_max_epi16"},
+        {ZYDIS_MNEMONIC_PMINSB, "_mm_min_epi8"}, {ZYDIS_MNEMONIC_PMINUW, "_mm_min_epu16"}, {ZYDIS_MNEMONIC_PMINSD, "_mm_min_epi32"}, {ZYDIS_MNEMONIC_PMINUD, "_mm_min_epu32"},
+        {ZYDIS_MNEMONIC_PMAXSB, "_mm_max_epi8"}, {ZYDIS_MNEMONIC_PMAXUW, "_mm_max_epu16"}, {ZYDIS_MNEMONIC_PMAXSD, "_mm_max_epi32"}, {ZYDIS_MNEMONIC_PMAXUD, "_mm_max_epu32"},
+        {ZYDIS_MNEMONIC_PAVGB, "_mm_avg_epu8"}, {ZYDIS_MNEMONIC_PAVGW, "_mm_avg_epu16"}, {ZYDIS_MNEMONIC_PSADBW, "_mm_sad_epu8"}, {ZYDIS_MNEMONIC_PABSB, "_mm_abs_epi8"},
+        {ZYDIS_MNEMONIC_PABSW, "_mm_abs_epi16"}, {ZYDIS_MNEMONIC_PABSD, "_mm_abs_epi32"}, {ZYDIS_MNEMONIC_PHADDD, "_mm_hadd_epi32"}, {ZYDIS_MNEMONIC_PHADDW, "_mm_hadd_epi16"},
+        {ZYDIS_MNEMONIC_PSHUFLW, "_mm_shufflelo_epi16"}, {ZYDIS_MNEMONIC_PSHUFHW, "_mm_shufflehi_epi16"}, {ZYDIS_MNEMONIC_PALIGNR, "_mm_alignr_epi8"}, {ZYDIS_MNEMONIC_PBLENDW, "_mm_blend_epi16"},
+        {ZYDIS_MNEMONIC_PMOVZXBW, "_mm_cvtepu8_epi16"}, {ZYDIS_MNEMONIC_PMOVZXBD, "_mm_cvtepu8_epi32"}, {ZYDIS_MNEMONIC_PMOVZXBQ, "_mm_cvtepu8_epi64"}, {ZYDIS_MNEMONIC_PMOVZXWD, "_mm_cvtepu16_epi32"},
+        {ZYDIS_MNEMONIC_PMOVZXWQ, "_mm_cvtepu16_epi64"}, {ZYDIS_MNEMONIC_PMOVZXDQ, "_mm_cvtepu32_epi64"},
+        {ZYDIS_MNEMONIC_PMOVSXBW, "_mm_cvtepi8_epi16"}, {ZYDIS_MNEMONIC_PMOVSXBD, "_mm_cvtepi8_epi32"}, {ZYDIS_MNEMONIC_PMOVSXBQ, "_mm_cvtepi8_epi64"}, {ZYDIS_MNEMONIC_PMOVSXWD, "_mm_cvtepi16_epi32"},
+        {ZYDIS_MNEMONIC_PMOVSXWQ, "_mm_cvtepi16_epi64"}, {ZYDIS_MNEMONIC_PMOVSXDQ, "_mm_cvtepi32_epi64"},
+        {ZYDIS_MNEMONIC_PINSRB, "_mm_insert_epi8"}, {ZYDIS_MNEMONIC_PINSRW, "_mm_insert_epi16"}, {ZYDIS_MNEMONIC_PINSRD, "_mm_insert_epi32"}, {ZYDIS_MNEMONIC_PINSRQ, "_mm_insert_epi64"},
+        {ZYDIS_MNEMONIC_PEXTRB, "_mm_extract_epi8"}, {ZYDIS_MNEMONIC_PEXTRW, "_mm_extract_epi16"}, {ZYDIS_MNEMONIC_PEXTRD, "_mm_extract_epi32"}, {ZYDIS_MNEMONIC_PEXTRQ, "_mm_extract_epi64"},
+        {ZYDIS_MNEMONIC_AESENC, "_mm_aesenc_si128"}, {ZYDIS_MNEMONIC_AESENCLAST, "_mm_aesenclast_si128"}, {ZYDIS_MNEMONIC_AESDEC, "_mm_aesdec_si128"}, {ZYDIS_MNEMONIC_AESDECLAST, "_mm_aesdeclast_si128"},
+        {ZYDIS_MNEMONIC_AESIMC, "_mm_aesimc_si128"}, {ZYDIS_MNEMONIC_AESKEYGENASSIST, "_mm_aeskeygenassist_si128"}, {ZYDIS_MNEMONIC_PCLMULQDQ, "_mm_clmulepi64_si128"},
+    };
+    static const struct { ZydisMnemonic m; const char *fixed, *by; } kShifts[] = {
+        {ZYDIS_MNEMONIC_PSLLW, "_mm_slli_epi16", "_mm_sll_epi16"}, {ZYDIS_MNEMONIC_PSLLD, "_mm_slli_epi32", "_mm_sll_epi32"}, {ZYDIS_MNEMONIC_PSLLQ, "_mm_slli_epi64", "_mm_sll_epi64"},
+        {ZYDIS_MNEMONIC_PSRLW, "_mm_srli_epi16", "_mm_srl_epi16"}, {ZYDIS_MNEMONIC_PSRLD, "_mm_srli_epi32", "_mm_srl_epi32"}, {ZYDIS_MNEMONIC_PSRLQ, "_mm_srli_epi64", "_mm_srl_epi64"},
+        {ZYDIS_MNEMONIC_PSRAW, "_mm_srai_epi16", "_mm_sra_epi16"}, {ZYDIS_MNEMONIC_PSRAD, "_mm_srai_epi32", "_mm_sra_epi32"},
     };
     const char* mn = ZydisMnemonicGetString(in.d.mnemonic);
     std::string name = std::string("__") + (mn ? mn : "insn");
     for (const auto& k : kNames) if (k.m == in.d.mnemonic) name = k.name;
+    for (const auto& k : kShifts) if (k.m == in.d.mnemonic) name = in.o[1].type == ZYDIS_OPERAND_TYPE_IMMEDIATE ? k.fixed : k.by;
 
     const ZydisDecodedOperand* dst = nullptr;
     int writes = 0;

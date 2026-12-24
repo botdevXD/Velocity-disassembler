@@ -279,10 +279,16 @@ void Listing::addGap(RVA from, RVA to, u32 section, Part& out) const {
     }
 }
 
-static size_t nopAt(const u8* p, size_t n) {
+static size_t nopAt(const u8* p, size_t n, bool x64) {
     size_t i = 0;
     while (i < n && (p[i] == 0x66 || p[i] == 0x2E)) ++i;
     if (i < n && p[i] == 0x90) return i + 1;
+    if (!x64 && i + 2 < n && p[i] == 0x8D) {
+        const u8 m = p[i + 1], reg = m >> 3 & 7, rm = m & 7, mod = m >> 6;
+        const size_t len = i + 2 + (rm == 4) + (mod == 1 ? 1 : 4);
+        if ((mod == 1 || mod == 2) && len <= n && (reg == 6 || reg == 7) && (rm == reg || (rm == 4 && p[i + 2] == (0x20 | reg))) &&
+            std::all_of(p + i + 2 + (rm == 4), p + len, [](u8 c) { return !c; })) return len;
+    }
     if (i + 2 >= n || p[i] != 0x0F || p[i + 1] != 0x1F) return 0;
     const u8 mod = p[i + 2] >> 6, rm = p[i + 2] & 7;
     const size_t len = i + 3 + (rm == 4 && mod != 3) + (mod == 1 ? 1 : mod == 2 ? 4 : 0);
@@ -395,14 +401,15 @@ RVA Listing::addData(RVA from, RVA to, RVA stop, const Section& sec, std::vector
             std::memcpy(&v, mem + p, ptr);
             if (v && img.absToVA(p, v, ptr)) { put(p, ptr == 8 ? Item::Q : Item::D); p += ptr; continue; }
         }
-        if (sec.executable && p % 16) {
-            const RVA next = (p + 15) & ~(RVA)15;
+        if (sec.executable) {
+            const RVA next = std::min<RVA>((p | 15) + 1, to);
             RVA q = p;
-            while (q < next && next <= edge) { const size_t n = nopAt(mem + q, next - q); if (!n) break; q += n; }
+            while (q < next && next <= edge) { const size_t n = nopAt(mem + q, next - q, img.is64()); if (!n) break; q += n; }
             if (q == next && next <= edge) { put(p, Item::Fill); p = next; continue; }
         }
-        RVA run = p + 1;
-        while (run < edge && mem[run] == mem[p]) ++run;
+        const bool empty = p >= initEnd && !mem[p];
+        RVA run = empty ? std::max<RVA>(edge, p + 1) : p + 1;
+        while (!empty && run < edge && mem[run] == mem[p]) ++run;
         bool pad = mem[p] == 0 || mem[p] == 0xCC || mem[p] == 0x90;
         bool toText = mem[p] == 0 && run < edge && run - p < 8 && strAt(run, 5);
         if (pad && (run - p >= 16 || run == to || (run - p > 1 && run == edge) || toText)) {
@@ -569,14 +576,22 @@ std::string Listing::codeRow(const Function& fn, i64 r) const {
     return s + noteAt(in.address);
 }
 
+static size_t entryBlock(const Function& fn) {
+    const size_t i = fn.blockIndex(fn.entry);
+    return i == Function::kNoBlock ? 0 : i;
+}
+
+static size_t turned(const Function& fn, size_t insn, size_t first) {
+    const size_t from = fn.blocks[first].firstInsn;
+    return insn >= from ? insn - from : insn + fn.insns.size() - from;
+}
+
 std::pair<const BasicBlock*, i64> Listing::insnAt(const Function& fn, i64 r) {
-    auto it = std::upper_bound(fn.blocks.begin(), fn.blocks.end(), r, [&](i64 v, const BasicBlock& b) {
-        i64 i = &b - fn.blocks.data();
-        return v < (i64)b.firstInsn + std::max<i64>(i - 1, 0);
-    });
-    const BasicBlock& b = *std::prev(it);
-    i64 bi = &b - fn.blocks.data();
-    return {&b, r - ((i64)b.firstInsn + std::max<i64>(bi - 1, 0)) - (bi > 0)};
+    const size_t n = fn.blocks.size(), first = entryBlock(fn);
+    const auto at = [&](size_t i) { return (i64)turned(fn, fn.blocks[(first + i) % n].firstInsn, first) + std::max<i64>((i64)i - 1, 0); };
+    size_t lo = 0, hi = n;
+    while (hi - lo > 1) { const size_t mid = (lo + hi) / 2; (at(mid) <= r ? lo : hi) = mid; }
+    return {&fn.blocks[(first + lo) % n], r - at(lo) - (lo > 0)};
 }
 
 const Listing::Block* Listing::blockAt(i64 r) const {
@@ -763,7 +778,8 @@ i64 Listing::findRow(VA va, bool heading) const {
         size_t k = (size_t)(in - fn->insns.begin()) - 1;
         auto bb = std::upper_bound(fn->blocks.begin(), fn->blocks.end(), k,
                                    [](size_t v, const BasicBlock& x) { return v < x.firstInsn; });
-        return b->row + kHeaderRows + (i64)k + (bb - fn->blocks.begin()) - 1;
+        const size_t first = entryBlock(*fn), own = (size_t)(bb - fn->blocks.begin()) - 1, n = fn->blocks.size();
+        return b->row + kHeaderRows + (i64)turned(*fn, k, first) + (i64)((own + n - first) % n);
     }
     u32 rva = (u32)img.vaToRVA(va);
     auto b = std::upper_bound(blocks_.begin(), blocks_.end(), rva,

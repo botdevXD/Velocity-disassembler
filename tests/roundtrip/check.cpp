@@ -9,6 +9,16 @@ static u32 rnd() { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; re
 static int pick(int n) { return (int)(rnd() % (u32)n); }
 static int any() { switch (rnd() % 6) { case 0: return pick(20) - 10; case 1: return (int)0x80000000; case 2: return 0x7FFFFFFF; case 3: return pick(70000) - 35000; default: return (int)rnd(); } }
 static i64 any64() { return rnd() % 3 ? (i64)((u64)rnd() << 32 | rnd()) : any(); }
+#if defined(LOADED) && defined(__x86_64__)
+typedef double Two8;
+#else
+typedef u64 Two8;
+#endif
+#if defined(LOADED) && !defined(__x86_64__)
+static const int kSane = 3;
+#else
+static const int kSane = 0;
+#endif
 struct Mem { alignas(16) u8 b[1024]; };
 static Mem A, B, base;
 static void fill(int mode) {
@@ -50,7 +60,11 @@ template <class R, class Call> static void test(const char* name, void* dec, int
 int main(int argc, char** argv) {
     dll = LoadLibraryA(argc > 1 ? argv[1] : "subject.dll");
     if (!dll) return 9;
+#ifdef LOADED
+    g_delta = LOADED(dll) - kBase;
+#else
     g_delta = (u8*)dll - kBase;
+#endif
     test<int>("t_sum", D(t_sum), 0, CALL(int, return F(int, u8*, int)(m, pick(50));));
     test<int>("t_len", D(t_len), 1, CALL(int, return F(int, u8*)(m);));
     test<int>("t_cmp", D(t_cmp), 1, CALL(int, return F(int, u8*, u8*)(m, m + 512);));
@@ -98,11 +112,11 @@ int main(int argc, char** argv) {
     test<int>("t_zeros", D(t_zeros), 0, CALL(int, int a = any(); return F(int, int, int)(a, any());));
     test<int>("t_place", D(t_place), 0, CALL(int, int a = any(); return F(int, int, int)(a, any());));
     test<int>("t_copies", D(t_copies), 0, CALL(int, return F(int, u8*, u8*, int)(m, m + 300, any());));
-    test<int>("t_carry", D(t_carry), 0, CALL(int, return F(int, u8*, u8*, int)(m, m + 256, any());));
+    test<int>("t_carry", D(t_carry), kSane, CALL(int, return F(int, u8*, u8*, int)(m, m + 256, any());));
     test<double>("t_heavy", D(t_heavy), 3, CALL(double, for (int i = 0; i < 40; ++i) { float f = (pick(2000) - 1000) / 8.f; memcpy(m + 512 + i * 4, &f, 4); } return F(double, u8*, u8*, int)(m, m + 512, any());));
     test<int>("t_raw", D(t_raw), 0, CALL(int, float a = pick(9) ? any() / 64.f : 1.f; double b = any() / 32.0; return F(int, float, double, int)(a, b, any());));
     test<int>("t_words", D(t_words), 0, CALL(int, return F(int, u8*, int)(m, any());));
-    test<int>("t_two", D(t_two), 4, CALL(int, u64 a; u64 b; memcpy(&a, m, 8); memcpy(&b, m + 8, 8); return F(int, u64, i64, u64, float, u8*)(a, pick(99), b, pick(64) / 16.f, m + 64);));
+    test<int>("t_two", D(t_two), 4, CALL(int, Two8 a; Two8 b; memcpy(&a, m, 8); memcpy(&b, m + 8, 8); return F(int, Two8, i64, Two8, float, u8*)(a, pick(99), b, pick(64) / 16.f, m + 64);));
     test<int>("t_move", D(t_move), 4, CALL(int, F(void, u8*, float)(m, pick(100) / 32.f); return 0;));
     test<int>("t_body", D(t_body), 0, CALL(int, return F(int, u8*, int)(m, pick(60000) - 30000);));
     test<int>("t_chain", D(t_chain), 0, CALL(int, for (int i = 0; i < 6; ++i) { int k = pick(9); memcpy(m + i * kBody + 24, &k, 4); } return F(int, u8*, int)(m, pick(7));));

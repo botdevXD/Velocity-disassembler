@@ -263,7 +263,7 @@ struct Finder {
         if (!fits(at, ptr)) return 0;
         const u64 v = x64 ? get<u64>(at) : get<u32>(at);
         if (v < stored || v - stored >= size) return 0;
-        if (!img.relocs().empty() && !std::binary_search(img.relocs().begin(), img.relocs().end(), at)) return 0;
+        if (img.exactPointers() && !std::binary_search(img.relocs().begin(), img.relocs().end(), at)) return 0;
         return (u32)(v - stored);
     }
     u32 ref(u32 at) const {
@@ -653,17 +653,37 @@ struct Finder {
         return (x64 ? get<u64>(at) : (u64)get<u32>(at)) == stored + to && pointer(at) == to;
     }
 
-    u32 slot(u32 at) const { return std::binary_search(img.relocs().begin(), img.relocs().end(), at) ? pointer(at) : 0; }
+    u32 slot(u32 at) const { return img.format() != Format::Elf && !std::binary_search(img.relocs().begin(), img.relocs().end(), at) ? 0 : pointer(at); }
+
+    static int infoKind(const char* n) { return std::strstr(n, "__vmi_class") ? 3 : std::strstr(n, "__si_class") ? 2 : std::strstr(n, "17__class_type_info") ? 1 : 0; }
+
+    std::unordered_map<u32, int> infoTables() {
+        std::unordered_map<u32, int> out;
+        const std::string start = std::string(img.underscored() ? "_" : "") + "_ZTVN10__cxxabiv1";
+        for (size_t i = 0; i < img.symbolCount(); ++i)
+            if (const auto s = img.symbol(i); std::strncmp(s.name, start.c_str(), start.size()) == 0) out[s.rva + 2 * ptr] = infoKind(s.name);
+        if (!out.empty() || img.format() != Format::Elf) return out;
+        std::unordered_map<u32, int> texts, types;
+        static constexpr std::string_view kNames[] = {"N10__cxxabiv117__class_type_infoE", "N10__cxxabiv120__si_class_type_infoE", "N10__cxxabiv121__vmi_class_type_infoE", "N10__cxxabiv119__pointer_type_infoE"};
+        for (const std::string_view n : kNames) {
+            const std::string_view all((const char*)mem, size);
+            const size_t at = all.find(std::string(n) + '\0');
+            if (at != std::string_view::npos) texts[(u32)at] = infoKind(n.data());
+        }
+        if (texts.empty()) return out;
+        for (const u32 at : scan([&](u32 a) { return a % ptr == 0 && texts.count(pointer(a)); })) if (at >= (u32)ptr) types[at - ptr] = texts[pointer(at)];
+        for (const u32 at : scan([&](u32 a) { return a % ptr == 0 && types.count(pointer(a)); }))
+            if (at >= (u32)ptr && (x64 ? get<u64>(at - ptr) : (u64)get<u32>(at - ptr)) == 0 && code(pointer(at + ptr))) out[at + ptr] = types[pointer(at)];
+        return out;
+    }
 
     void itanium() {
         std::map<u32, int> infos;
-        for (u32 at : img.relocs()) {
-            u32 behind = 0;
-            const char* n = img.importAt(img.rvaToVA(at), &behind);
-            if (!n || behind != 2 * ptr || std::strncmp(n, "__ZTVN10__cxxabiv1", 18) != 0) continue;
-            const int kind = std::strstr(n, "__vmi_class") ? 3 : std::strstr(n, "__si_class") ? 2 : std::strstr(n, "17__class_type_info") ? 1 : 0;
-            if (fits(at, 2ull * ptr)) infos[at] = kind;
-        }
+        const std::string z = img.underscored() ? "__Z" : "_Z";
+        const auto known = infoTables();
+        if (known.empty()) return;
+        const std::vector<u32> held = img.format() == Format::MachO || img.exactPointers() ? img.relocs() : scan([&](u32 a) { return a % ptr == 0 && pointer(a) && !code(a); });
+        for (u32 at : held) if (const auto k = known.find(pointer(at)); k != known.end() && fits(at, 2ull * ptr)) infos[at] = k->second;
         std::unordered_map<u32, std::string> named;
         for (const auto& [at, kind] : infos) {
             const u32 text = slot(at + ptr);
@@ -673,10 +693,10 @@ struct Finder {
             std::string name((const char*)mem + text, n);
             if (name[0] == '*') name.erase(0, 1);
             Demangled d;
-            if (!demangle("__ZTI" + name, d)) continue;
+            if (!demangle(z + "TI" + name, d)) continue;
             named[at] = name;
-            out.names.push_back({at, "__ZTI" + name});
-            out.names.push_back({text, "__ZTS" + name});
+            out.names.push_back({at, z + "TI" + name});
+            out.names.push_back({text, z + "TS" + name});
         }
         std::unordered_map<u32, bool> mixed;
         const std::function<bool(u32, int)> hasVirtual = [&](u32 at, int depth) {
@@ -698,7 +718,7 @@ struct Finder {
             return mixed[at] = any;
         };
         std::unordered_map<u32, std::vector<u32>> tables;
-        for (u32 at : img.relocs()) {
+        for (u32 at : held) {
             const u32 to = slot(at);
             if (!to || !named.count(to) || at < ptr || !fits(at, 2ull * ptr)) continue;
             if ((x64 ? get<u64>(at - ptr) : (u64)get<u32>(at - ptr)) != 0 || std::binary_search(img.relocs().begin(), img.relocs().end(), at - ptr)) continue;
@@ -714,13 +734,13 @@ struct Finder {
             tables[to].push_back(at - ptr);
         }
         for (const auto& [type, list] : tables)
-            if (list.size() == 1 && !hasVirtual(type, 0)) { out.names.push_back({list[0], "__ZTV" + named[type]}); ++out.tables; }
+            if (list.size() == 1 && !hasVirtual(type, 0)) { out.names.push_back({list[0], z + "TV" + named[type]}); ++out.tables; }
         out.classes = named.size();
     }
 
     Rtti run() {
         if (size < 64) return {};
-        if (img.format() == Format::MachO) itanium();
+        if (img.isUnix()) itanium();
         else microsoft();
         std::sort(out.fields.begin(), out.fields.end(), [](const RttiField& a, const RttiField& b) { return std::pair(a.rva, !a.start) < std::pair(b.rva, !b.start); });
         std::vector<RttiField> kept;

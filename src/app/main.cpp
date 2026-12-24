@@ -39,10 +39,10 @@ static void printSummary(const Image& img) {
     std::printf("== Image ==\n");
     std::printf("  path        : %s\n", img.path().c_str());
     std::printf("  arch        : %s (%s)\n", bitnessName(img.bitness()),
-                img.format() == Format::MachO ? "Mach-O" : img.is64() ? "PE32+" : "PE32");
+                img.format() == Format::MachO ? "Mach-O" : img.format() == Format::Elf ? "ELF" : img.is64() ? "PE32+" : "PE32");
     std::printf("  image base  : 0x%llX\n", (unsigned long long)img.imageBase());
     std::printf("  entry point : 0x%llX\n", (unsigned long long)img.entryPoint());
-    std::printf("  kind        : %s\n", img.format() == Format::MachO ? (img.isDll() ? "library" : "program") : img.isDll() ? "DLL" : "EXE");
+    std::printf("  kind        : %s\n", img.isUnix() ? (img.isDll() ? "library" : "program") : img.isDll() ? "DLL" : "EXE");
     std::printf("  sections    : %zu, imports: %zu, exports: %zu\n\n",
                 img.sections().size(), img.imports().size(), img.exports().size());
 }
@@ -146,10 +146,12 @@ static void printStrings(const analysis::Program& prog, ThreadPool& pool, const 
     std::printf("\n");
 }
 
+static bool g_unwinds = true;
+
 static decomp::Tweaks tweaksOf(const analysis::Database& db, const analysis::Program& prog, const analysis::Function& fn) {
     const auto it = db.functions.find(prog.image()->vaToRVA(fn.entry));
-    if (it == db.functions.end()) return {};
-    return {{it->second.plain.begin(), it->second.plain.end()}, it->second.variables, it->second.notes};
+    if (it == db.functions.end()) return {{}, {}, {}, g_unwinds};
+    return {{it->second.plain.begin(), it->second.plain.end()}, it->second.variables, it->second.notes, g_unwinds};
 }
 
 static void exportC(analysis::Program& prog, const analysis::Database& db, ThreadPool& pool, const std::string& path) {
@@ -282,7 +284,7 @@ static int sampleDecompile(const analysis::Program& prog, ThreadPool& pool, size
         if (std::chrono::duration<double>(s - t0).count() > limit) return;
         try {
             decomp::Decompiler dec(prog);
-            const std::string c = dec.decompile(*pick[i]);
+            const std::string c = dec.decompile(*pick[i], {{}, {}, {}, g_unwinds});
             for (size_t p = 0; (p = c.find("goto LABEL_", p)) != std::string::npos; ++p) ++outs[i].gotos;
             for (const char* w : {"__undefined", "__operand", "__flags_", "?)", "(?"})
                 for (size_t p = 0; (p = c.find(w, p)) != std::string::npos; ++p) ++outs[i].odd;
@@ -324,6 +326,7 @@ static int run(int argc, char** argv) {
         std::printf("  --decompile 0xVA   emit C pseudocode for the function at VA\n");
         std::printf("  --fields           with --decompile: its arguments and the structure members it reads and writes\n");
         std::printf("  --decompile-exports  the same for every exported function\n");
+        std::printf("  --no-unwinds       leave out the cleanup code that only runs for exceptions: destructors and __finally\n");
         std::printf("  --sample N         decompile N functions across the image, report failures and timing\n");
         std::printf("  --sample-out FILE  write the sampled pseudocode to FILE\n");
         std::printf("  --listing 0xVA N   print N rows of the whole-image listing from VA\n");
@@ -376,6 +379,7 @@ static int run(int argc, char** argv) {
         else if (a == "--disasm" && i + 1 < argc)  dumps.push_back(std::strtoull(argv[++i], nullptr, 0));
         else if (a == "--decompile" && i + 1 < argc) decs.push_back(std::strtoull(argv[++i], nullptr, 0));
         else if (a == "--decompile-exports") decExports = true;
+        else if (a == "--no-unwinds") g_unwinds = false;
         else if (a == "--pdb" && i + 1 < argc)     pdbPath = argv[++i];
         else if (a == "--fields") fields = true;
         else if (a == "--sample" && i + 1 < argc)  sample = std::strtoull(argv[++i], nullptr, 0);

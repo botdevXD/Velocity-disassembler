@@ -20,6 +20,7 @@ struct Node {
     Seq               body, other;
     std::vector<Case> cases;
     int               label = -1;
+    bool              clean = false;
 };
 
 class Structurer {
@@ -39,6 +40,7 @@ private:
     void place(int b, Seq code, Seq& out);
     Seq  arm(int from, int to, int next, const Ctx& c);
     bool tiny(int b) const;
+    void level(Seq& s);
 
     void tidy(Seq& s, bool loopEnd);
     void toFor(Seq& s, std::vector<ir::ExprPtr>& known);

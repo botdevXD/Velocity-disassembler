@@ -9,6 +9,7 @@
 #include <atomic>
 #include <functional>
 #include <map>
+#include <memory>
 #include <set>
 #include <unordered_map>
 #include <vector>
@@ -31,20 +32,26 @@ struct Block {
     std::vector<std::pair<i64, int>> cases;
     int                      other = -1;
     bool                     gone = false;
-    bool                     keep = false, apart = false;
+    bool                     keep = false, apart = false, joint = false, resumes = false, clean = false, closes = false;
     std::vector<int>         tries;
 };
 
 struct Trap {
+    bool                   called = false;
+    std::vector<int>       ends, body;
     const analysis::Guard* guard = nullptr;
     int                    handler = -1;
     int                    parent = -1;
     std::vector<int>       around;
+    std::string            what;
 };
 
 bool isTry(const ir::Stmt& s);
 bool isThrow(const ir::Stmt& s);
 bool isCaught(const ir::Stmt& s);
+ir::StmtPtr stmt(ir::SK k, VA ea);
+ir::StmtPtr resumeStmt();
+std::string thrownType(const std::string& name);
 
 
 enum class DK : u8 { Entry, Stmt, Phi, Undef };
@@ -83,7 +90,7 @@ class Flow {
 public:
     struct Stopped {};
     struct TooBig {};
-    Flow(const analysis::Program& prog, const analysis::Function& fn, const std::atomic<bool>* stop = nullptr);
+    Flow(const analysis::Program& prog, const analysis::Function& fn, const std::atomic<bool>* stop = nullptr, bool unwinds = false);
     void run();
 
     const analysis::Program&  prog;
@@ -97,6 +104,7 @@ public:
     struct Object { Ty type; std::string name; u64 size = 0; bool whole = false; };
     std::map<i64, Object> objects;
     const analysis::Function* callee(const ir::Expr& call) const;
+    int floatTaken(const ir::Stmt& s, int before) const;
 
     std::vector<Block>    B;
     std::vector<Trap>     traps;
@@ -131,26 +139,41 @@ private:
 
     struct RegState { u8 k = 0; i64 v = 0; };
     using State = std::array<RegState, 16>;
-    struct CallInfo { i64 sp = 0; std::vector<Place> args; int stack = 0, fixed = -1; bool known = false, typed = false; std::set<i64> stored; };
+    struct CallInfo { i64 sp = 0; std::vector<Place> args; int stack = 0, fixed = -1; bool known = false, typed = false; std::set<i64> stored; std::map<int, Place> given; };
 
     void build();
     void emit(const analysis::Function& f, Lifter& lifter, const std::vector<char>& live, std::unordered_map<VA, int>& at, const std::function<bool(int, VA)>& leave);
+    const analysis::Guarded* guardsOf(const analysis::Function& f);
+    std::map<VA, std::unique_ptr<analysis::Guarded>> guards_;
+    bool unwinds_ = false;
     void addTraps(std::unordered_map<VA, int>& at, const std::vector<int>& back);
+    bool readPads(const std::unordered_map<VA, int>& at);
+    std::vector<std::unique_ptr<analysis::Guard>> padGuards_;
+    std::vector<std::pair<int, int>> padStops_;
+    std::vector<int> padCloses_;
+    std::vector<std::pair<u32, u32>> covered_;
     std::vector<int> closes_;
     std::vector<char> starts_;
+    void splitCleanups(std::vector<std::vector<int>>& holds, std::vector<char>& calls, std::vector<char>& faults, std::vector<std::vector<int>>& outer);
+    std::unordered_map<int, int> copyBlocks(const std::vector<int>& list);
     void placeGates(std::vector<std::vector<int>>& holds, std::vector<char>& calls, std::vector<char>& faults);
     void dropThrows();
+    void liftSets();
     void shape();
     std::vector<std::vector<int>> ghosts_;
-    struct Carry { int pushes = 0; std::set<i64> stored; std::map<i64, i64> given; };
+    struct Carry { int pushes = 0; std::set<i64> stored; std::map<i64, i64> given; bool done = false; };
     std::vector<Carry> carry_;
     int  newBlock(VA start);
     void link(int from, int to);
+    void floatResults();
     void hoistFlagLoads();
     void stackPass();
     ir::ExprPtr onStack(const ir::ExprPtr& e, const State& s) const;
     void transfer(int b, State& s, bool rewrite);
     void collectSlots();
+    std::set<i64> savedSlots();
+    void takeStores(int b, size_t call, CallInfo& c);
+    bool saved(int loc) const;
     void placeObjects();
     void toSlots();
     void attachArgs();
@@ -230,6 +253,9 @@ private:
     std::unordered_map<const ir::Stmt*, CallInfo> calls_;
     std::map<i64, Ty> hints_;
     std::set<i64> taken_, bare_;
+    std::set<int> asides_;
+    i64           lent_ = INT64_MIN;
+    i64           lift_ = 0;
     const ir::Stmt* at_ = nullptr;
     std::map<i64, bool> loaded_;
     std::vector<std::vector<ir::Stmt*>> uses_;

@@ -40,6 +40,7 @@ int main(int argc, char** argv) {
     for (const auto& e : img->exports()) std::fprintf(f, "E %llX %s%s%s\n", (unsigned long long)e.va, e.name.c_str(), e.isForwarder ? " > " : "", e.forwarder.c_str());
     for (const auto& i : img->imports()) std::fprintf(f, "L %llX %s %s\n", (unsigned long long)i.iatVA, i.dll.c_str(), i.name.c_str());
     for (const auto& [fn, pad] : img->landingPads()) std::fprintf(f, "P %llX %llX\n", (unsigned long long)(base + fn), (unsigned long long)(base + pad));
+    for (const auto& [from, to] : img->pieces()) std::fprintf(f, "C %llX %llX\n", (unsigned long long)(base + from), (unsigned long long)(base + to));
     std::fclose(f);
     return 0;
 }

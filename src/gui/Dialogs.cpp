@@ -433,7 +433,7 @@ static void drawThreads() {
 static void drawAbout() {
     if (g.openAbout) { g.openAbout = false; ImGui::OpenPopup(kAppName); }
     if (!begin(kAppName, 430)) return;
-    dim("Disassembler and decompiler for 32-bit and 64-bit Windows and Intel Mac programs, by CG & Claude.");
+    dim("Disassembler and decompiler for 32-bit and 64-bit Windows, Linux and Intel Mac programs, by CG & Claude.");
     static const char* const kKeys[][2] = {
         {"G", "Go to an address, RVA or name"}, {"Esc, Ctrl+Enter", "Back, forward"}, {"Space", "Graph / linear"},
         {"Tab, F5", "Decompiler and back"},     {"N", "Rename, variables too"}, {"; or /", "Comment"}, {"A", "Turn data into a string"},                     {"X", "References to a name"},

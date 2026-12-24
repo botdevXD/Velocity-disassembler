@@ -117,8 +117,9 @@ def answers(c, app, dirname):
         p = c.tool('list_funcs', queries=[{'offset': at, 'count': 7}])[0]; paged += p['data']; at = p['next_offset']
         if len(paged) > 200: paged += fns['data'][len(paged):]; break
     need(paged == fns['data'], 'pages of functions')
-    one = fns['data'][len(fns['data']) // 2]
-    for q in (one['addr'], one['name'], hex(num(one['addr']) - base), str(num(one['addr'])), one['addr'][2:]):
+    half = fns['data'][len(fns['data']) // 2:]
+    one = next((f for f in half if num(f['size']) > 32), half[0])
+    for q in (one['addr'], one['name'], hex(num(one['addr']) - base), str(num(one['addr'])), one['addr'][2:] if base else one['addr']):
         need(c.tool('lookup_funcs', queries=[q])[0]['fn'] == one, f'lookup {q}')
     need([x['fn'] is None for x in c.tool('lookup_funcs', queries=one['name'].split(',')[0] + ', nothing_at_all')][-1:] == [True], 'lookup of nothing')
     need([f['name'] for f in fns['data'] if f['name'].lower().startswith('sub_')] == [f['name'] for f in c.tool('list_funcs', queries={'filter': 'sub_*', 'count': 0})[0]['data']], 'filter')
@@ -183,7 +184,7 @@ def answers(c, app, dirname):
             r = c.tool('make_signature', addrs=f['addr'], format=fmt)[0]
             if r['signature']: need(c.tool('find_bytes', patterns=r['signature'])[0]['matches'] == [f['addr']], f'signature {r}')
             else: need('somewhere else' in r['error'] or 'no code' in r['error'], f'signature {r}')
-    d = c.tool('disasm', addr=one['addr'])['asm']['lines']
+    d = [x for x in c.tool('disasm', addr=one['addr'])['asm']['lines'] if num(one['addr']) <= num(x['addr']) < num(one['addr']) + num(one['size'])]
     l = d[len(d) // 2]
     word = l['instruction'].split()[0]
     hits, start = [], one['addr']

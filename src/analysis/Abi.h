@@ -26,9 +26,10 @@ struct Abi {
 
 inline const Abi& abiOf(const Image& img) {
     static const Abi x86{2, 0, {1, 2, -1, -1, -1, -1}, false, false, 4, 0x3F0007};
+    static const Abi gcc86{3, 0, {0, 2, 1, -1, -1, -1}, false, false, 4, 0x3F0007};
     static const Abi win64{4, 4, {1, 2, 8, 9, -1, -1}, true, false, 0x28, 0x3F0F07};
     static const Abi sysv{6, 8, {7, 6, 2, 1, 8, 9}, false, true, 8, 0xFFFF0FC7};
-    return !img.is64() ? x86 : img.sysv() ? sysv : win64;
+    return !img.is64() ? img.format() == Format::Elf ? gcc86 : x86 : img.sysv() ? sysv : win64;
 }
 
 }

@@ -170,7 +170,7 @@ static int VD_CALL apiProgram(VdProgram* out) {
         out->size = g.image->imageSize();
         out->entry = g.image->entryPoint();
         out->bits = g.image->is64() ? 64 : 32;
-        out->format = g.image->format() == Format::MachO ? VD_FORMAT_MACHO : VD_FORMAT_PE;
+        out->format = g.image->format() == Format::MachO ? VD_FORMAT_MACHO : g.image->format() == Format::Elf ? VD_FORMAT_ELF : VD_FORMAT_PE;
         out->functions = g.program->functionCount();
         out->sections = g.image->sections().size();
         out->imports = g.image->imports().size();
@@ -247,6 +247,7 @@ static int VD_CALL apiInstruction(uint64_t address, VdInstruction* out) {
         out->second_immediate_at = d.raw.imm[1].size ? d.raw.imm[1].offset : 0;
         out->second_immediate_size = (uint8_t)(d.raw.imm[1].size / 8);
         std::snprintf(out->mnemonic, sizeof out->mnemonic, "%s", ZydisMnemonicGetString(d.mnemonic));
+        if (const Image::Stub* s = in.hasTarget ? nullptr : g.image->stubAt(address); s && s->inner) { in.target = g.image->rvaToVA(s->inner); in.hasTarget = true; }
         if (in.hasTarget) { out->target = in.target; out->target_kind = VD_TARGET_CODE; return 1; }
         analysis::forEachDataRef(*g.image, address, d, ops, [&](VA to, u8 access) {
             if (out->target_kind) return;

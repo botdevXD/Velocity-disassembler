@@ -24,6 +24,8 @@ text = r.stdout[r.stdout.index('// args'):] if '// args' in r.stdout else ''
 open(os.path.join(work, 'raw.txt'), 'w').write(r.stdout + r.stderr)
 funcs = {}
 for f in re.split(r'(?m)^// args[^\n]*\n', text)[1:]:
+    f = re.sub(r'\((__m128[di]?)\)(xmmword_\w+)', r'*(\1 *)&\2', f)
+    f = f.replace('(__m128i)0LL', '_mm_setzero_si128()').replace('(__m128)0LL', '_mm_setzero_ps()').replace('(__m128d)0LL', '_mm_setzero_pd()')
     m = re.search(r'\b(\w+)\(', f)
     if m and m.group(1) not in ('memset', 'memmove', 'memcpy', 'memcmp', 'strlen', 'strcpy', 'wcscpy'): funcs[m.group(1)] = f
 for n, texts in {'t_text': ['strcpy(', '"SignalingOperation"', '"placeId"', 'qmemcpy(', '"}}\\n", 3', '"after a number"', '"no end here at all, it goes on", 30', 'wcscpy(', 'L"wide text"'],

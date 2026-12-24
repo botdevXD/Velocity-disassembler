@@ -13,6 +13,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstring>
+#include <map>
 
 namespace velocity_dism::analysis {
 
@@ -59,11 +60,12 @@ void Analyzer::collectPdataSeeds(std::vector<VA>& seeds,
     VELOCITY_DISM_DBG("pdata seeded %zu function starts", count);
 }
 
-void Analyzer::machoRanges() const {
+void Analyzer::unixRanges() const {
     const Image& img = *prog_.image();
-    if (img.format() != Format::MachO) return;
+    if (!img.isUnix()) return;
+    for (const auto& [from, to] : img.functionRanges()) ranges_.push_back({from, to, from});
     const auto& starts = img.functionStarts();
-    for (size_t i = 0; i < starts.size(); ++i) {
+    for (size_t i = 0; i < starts.size() && img.functionRanges().empty(); ++i) {
         const Section* s = img.sectionForVA(img.rvaToVA(starts[i]));
         if (!s || !s->executable) continue;
         u32 end = static_cast<u32>(s->rva + s->virtualSize);
@@ -75,7 +77,9 @@ void Analyzer::machoRanges() const {
 
 void Analyzer::guardRanges() {
     const Image& img = *prog_.image();
-    prog_.setGuards(findGuards(img, pool_));
+    std::vector<u32> cleanups;
+    prog_.setGuards(findGuards(img, pool_, cleanups));
+    for (const u32 r : cleanups) cleanups_.push_back(img.rvaToVA(r));
     const auto& all = prog_.guards();
     for (u32 i = 0; i < all.size(); ++i) {
         if (all[i].anchor) { anchors_.emplace(all[i].anchor, i); continue; }
@@ -120,7 +124,7 @@ std::vector<VA> Analyzer::collectSeeds() const {
         if (!e.isForwarder && e.va) add(e.va);
     for (const u32 r : img->functionStarts()) add(img->rvaToVA(r));
     collectPdataSeeds(seeds, seen);
-    machoRanges();
+    unixRanges();
     for (const RttiField& f : prog_.rtti().fields)
         if (f.ref && (f.note == RttiField::ThrowDestructor || f.note == RttiField::CatchCopy)) {
             u32 to;
@@ -225,7 +229,7 @@ static Effects effectsOf(const ArgBits& args, const ZydisDecodedInstruction& d, 
 }
 
 static u16 namedArgs(const Image& img, const Abi& abi, const char* symbol) {
-    const auto s = abi.sysv && symbol ? signatureOf(symbol, img.format() == Format::MachO) : std::nullopt;
+    const auto s = abi.sysv && symbol ? signatureOf(symbol, img.format()) : std::nullopt;
     if (!s) return 0;
     int ints = s->method, vecs = 0;
     for (const char k : s->kinds) { ints += k == 'i'; vecs += k == 'f'; }
@@ -381,6 +385,12 @@ static bool writesReg(ZydisMachineMode m, const RawInsn& r, ZydisRegister reg) {
 
 struct Loaded { int reg; VA value; };
 
+static bool passesOn(const Image& img, VA va) {
+    if (!img.vaInImage(va, 8)) return false;
+    const u8* p = img.ptrFromVA(va);
+    return p[0] == 0x51 && p[1] == 0xE8 && p[6] == 0x59 && p[7] == 0xC3;
+}
+
 template <class Copies>
 static bool matchSwitch(const Image& img, const Section& code, const RawInsn& jmp, Copies&& copies,
                         const std::vector<RawInsn>& back, const std::vector<Loaded>& loaded, u32 limit, SwitchTable& out, VA& open) {
@@ -407,7 +417,43 @@ static bool matchSwitch(const Image& img, const Section& code, const RawInsn& jm
     };
 
     VA disp = 0;
-    if (!img.is64() && jmp.ops[0].type == ZYDIS_OPERAND_TYPE_REGISTER) {
+    u32 step = 4;
+    const auto absolute = [&](const RawInsn& r, const ZydisDecodedOperand& op) {
+        const auto& m = op.mem;
+        if (op.type != ZYDIS_OPERAND_TYPE_MEMORY || m.base != ZYDIS_REGISTER_NONE || m.scale != 8 || !img.lowAddresses()) return false;
+        const auto t = memTarget(img, r.va, r.d, op);
+        if (!t) return false;
+        table = *t;
+        idx = m.index;
+        idxAt = r.va;
+        step = 8;
+        return true;
+    };
+    const auto shared = [&] {
+        const RawInsn* load = nullptr;
+        ZydisRegister part = jmp.ops[0].reg.value;
+        bool summed = false;
+        for (size_t k = 0; k < back.size() && k < 12 && !load; ++k) {
+            const RawInsn& r = back[k];
+            if (!writesReg(mode, r, part)) continue;
+            if (r.ops[1].type == ZYDIS_OPERAND_TYPE_MEMORY && r.ops[1].mem.scale == 4 && r.ops[1].mem.disp.has_displacement &&
+                (r.d.mnemonic == ZYDIS_MNEMONIC_ADD || (summed && r.d.mnemonic == ZYDIS_MNEMONIC_MOV))) { load = &r; at = k + 1; }
+            else if (!summed && r.d.mnemonic == ZYDIS_MNEMONIC_ADD && r.ops[1].type == ZYDIS_OPERAND_TYPE_REGISTER) {
+                summed = true;
+                for (size_t j = k + 1; j < back.size() && j < 12 && !writesReg(mode, back[j], part); ++j)
+                    if (writesReg(mode, back[j], r.ops[1].reg.value) && back[j].ops[1].type == ZYDIS_OPERAND_TYPE_MEMORY && back[j].ops[1].mem.scale == 4) { part = r.ops[1].reg.value; break; }
+            } else return false;
+        }
+        if (!load) return false;
+        idx = load->ops[1].mem.index;
+        idxAt = load->va;
+        disp = static_cast<u64>(load->ops[1].mem.disp.value);
+        bases.assign(1, img.imageBase() + img.got());
+        relative = true;
+        return true;
+    };
+    if (!img.is64() && img.got() && jmp.ops[0].type == ZYDIS_OPERAND_TYPE_REGISTER && shared()) {
+    } else if (!img.is64() && jmp.ops[0].type == ZYDIS_OPERAND_TYPE_REGISTER) {
         const RawInsn* load = nullptr;
         for (size_t k = 0; k < back.size() && k < 12 && !load; ++k)
             if (writesReg(mode, back[k], jmp.ops[0].reg.value)) { load = &back[k]; at = k + 1; }
@@ -425,6 +471,7 @@ static bool matchSwitch(const Image& img, const Section& code, const RawInsn& jm
         if (!t) return false;
         table = *t;
         idx = op.mem.index;
+    } else if (absolute(jmp, jmp.ops[0])) {
     } else {
         if (jmp.ops[0].type != ZYDIS_OPERAND_TYPE_REGISTER) return false;
         ZydisRegister target = jmp.ops[0].reg.value;
@@ -434,6 +481,7 @@ static bool matchSwitch(const Image& img, const Section& code, const RawInsn& jm
             const auto& r = back[k];
             if (add == SIZE_MAX) {
                 if (!writesReg(mode, r, target)) continue;
+                if (r.d.mnemonic == ZYDIS_MNEMONIC_MOV && absolute(r, r.ops[1])) { at = k + 1; break; }
                 if (r.d.mnemonic != ZYDIS_MNEMONIC_ADD || r.ops[1].type != ZYDIS_OPERAND_TYPE_REGISTER) return false;
                 add = k;
                 baseReg = r.ops[1].reg.value;
@@ -449,15 +497,17 @@ static bool matchSwitch(const Image& img, const Section& code, const RawInsn& jm
             load = k;
             break;
         }
-        if (load == SIZE_MAX) return false;
-        const auto& m = back[load].ops[1].mem;
-        if (back[load].ops[1].size != 32 || m.scale != 4 || !sameReg(mode, m.base, baseReg)) return false;
-        basesOf(baseReg);
-        disp = (u64)m.disp.value;
-        idx = m.index;
-        idxAt = back[load].va;
-        at = load + 1;
-        relative = true;
+        if (step == 4) {
+            if (load == SIZE_MAX) return false;
+            const auto& m = back[load].ops[1].mem;
+            if (back[load].ops[1].size != 32 || m.scale != 4 || !sameReg(mode, m.base, baseReg)) return false;
+            basesOf(baseReg);
+            disp = (u64)m.disp.value;
+            idx = m.index;
+            idxAt = back[load].va;
+            at = load + 1;
+            relative = true;
+        }
     }
 
     VA   byteTable = 0, byteDisp = 0;
@@ -514,9 +564,16 @@ static bool matchSwitch(const Image& img, const Section& code, const RawInsn& jm
     if (bytes && !bound) return false;
 
     auto entry = [&](u32 i, VA& to) {
-        RVA at4 = img.vaToRVA(table) + 4ull * i;
+        RVA at4 = img.vaToRVA(table) + static_cast<u64>(step) * i;
         const u8* p = img.ptrFromRVA(at4);
-        if (!p || !img.ptrFromRVA(at4 + 3)) return false;
+        if (!p || !img.ptrFromRVA(at4 + step - 1)) return false;
+        if (step == 8) {
+            u64 v;
+            std::memcpy(&v, p, 8);
+            const auto t = img.absToVA(at4, v, 8);
+            if (t) to = *t;
+            return t && img.vaInImage(to) && img.sectionForVA(to) == &code;
+        }
         u32 v;
         std::memcpy(&v, p, 4);
         if (relative) to = base + (u64)(i64)(i32)v;
@@ -604,7 +661,7 @@ struct Analyzer::Worker {
         u32 round_ = 0;
     };
 
-    static constexpr u8 kEnds = 1, kImpossible = 2, kBroken = 4;
+    static constexpr u8 kEnds = 1, kImpossible = 2, kBroken = 4, kFloats = 8;
     struct Tag { ArgFx fx; u16 named = 0; u8 rax = 0, ends = 0; };
     struct Run { u32 rva, first, count; };
     struct Edge { u32 from, to; };
@@ -641,6 +698,7 @@ struct Analyzer::Worker {
     std::vector<Tag>         tags, sorted;
     std::vector<Run>         runs;
     std::vector<VA>          leaders, work, calls;
+    std::vector<u32>         pieces;
     std::vector<RawInsn>     back;
     std::vector<u32>         pos, startOf;
     std::vector<char>        leads;
@@ -656,6 +714,7 @@ struct Analyzer::Worker {
 
     std::vector<XrefRec>  xrefs;
     std::vector<DataItem> data;
+    std::vector<Image::Based> based;
     std::vector<Pass>     passes;
     std::vector<VA>       used, fresh;
     std::vector<RaxWay>   ways;
@@ -666,6 +725,133 @@ Analyzer::Analyzer(Program& prog, ThreadPool& pool) : prog_(prog), pool_(pool) {
 Analyzer::~Analyzer() = default;
 
 void Analyzer::touch(u32 rva) { std::atomic_ref<u64>(touched_[rva >> 6]).fetch_or(1ull << (rva & 63), std::memory_order_relaxed); }
+
+void Analyzer::findBased(const Function& fn, Worker& w) {
+    struct State { u32 v[8] = {}; u8 known = 0; i32 sp = 0; bool seen = false; };
+    using Kept = std::map<std::pair<bool, i32>, std::optional<u32>>;
+    const Image& img = *prog_.image();
+    const u32 count = static_cast<u32>(w.blocks.size());
+    std::vector<State> in(count);
+    Kept kept;
+    ZydisDecodedInstruction d;
+    ZydisDecodedOperand o[ZYDIS_MAX_OPERAND_COUNT];
+    const auto run = [&](u32 b, State s, Kept* stores, const auto& use) {
+        const BasicBlock& block = w.blocks[b];
+        for (u32 k = block.firstInsn; k < block.firstInsn + block.insnCount; ++k) {
+            const Instruction& insn = fn.insns[k];
+            if (!w.dis.reDecode(insn, d, o)) continue;
+            const auto gpr = [&](const ZydisDecodedOperand& op) { const int n = op.type == ZYDIS_OPERAND_TYPE_REGISTER ? numberOf(op.reg.value) : -1; return n < 8 ? n : -1; };
+            const auto set = [&](int r, std::optional<u32> v) { if (v) { s.v[r] = *v; s.known |= 1 << r; } else s.known &= ~(1 << r); };
+            const auto has = [&](int r) { return r >= 0 && r < 8 && (s.known >> r & 1); };
+            const auto key = [&](const ZydisDecodedOperand& op) -> std::optional<std::pair<bool, i32>> {
+                if (op.type != ZYDIS_OPERAND_TYPE_MEMORY || op.mem.index != ZYDIS_REGISTER_NONE || op.size != 32) return std::nullopt;
+                if (op.mem.base == ZYDIS_REGISTER_ESP) return std::pair{false, s.sp + static_cast<i32>(op.mem.disp.value)};
+                if (op.mem.base == ZYDIS_REGISTER_EBP && !has(5)) return std::pair{true, static_cast<i32>(op.mem.disp.value)};
+                return std::nullopt;
+            };
+            use(insn, d, o, s);
+            if (insn.isCall()) {
+                s.known &= ~7;
+                if (!insn.hasTarget) continue;
+                if (insn.target == insn.fallthrough()) { s.sp -= 4; if (stores) (*stores)[{false, s.sp}] = static_cast<u32>(insn.target - img.imageBase()); }
+                else if (const int r = img.pcThunk(insn.target); r >= 0) set(r, static_cast<u32>(insn.fallthrough() - img.imageBase()));
+                continue;
+            }
+            const int to = d.operand_count_visible ? gpr(o[0]) : -1;
+            const bool whole = to >= 0 && o[0].size == 32;
+            const u32 imm = d.operand_count_visible > 1 && o[1].type == ZYDIS_OPERAND_TYPE_IMMEDIATE ? static_cast<u32>(o[1].imm.value.u) : 0;
+            const bool fixed = d.operand_count_visible > 1 && o[1].type == ZYDIS_OPERAND_TYPE_IMMEDIATE;
+            switch (d.mnemonic) {
+                case ZYDIS_MNEMONIC_PUSH: s.sp -= 4; continue;
+                case ZYDIS_MNEMONIC_POP: {
+                    s.sp += 4;
+                    const bool after = k > 0 && fn.insns[k - 1].isCall() && fn.insns[k - 1].hasTarget && fn.insns[k - 1].target == insn.address;
+                    if (to >= 0) set(to, after ? std::optional<u32>(static_cast<u32>(insn.address - img.imageBase())) : std::nullopt);
+                    continue;
+                }
+                case ZYDIS_MNEMONIC_ADD: case ZYDIS_MNEMONIC_SUB:
+                    if (to == 4 && fixed) { s.sp += d.mnemonic == ZYDIS_MNEMONIC_ADD ? static_cast<i32>(imm) : -static_cast<i32>(imm); continue; }
+                    if (whole && has(to) && fixed) { s.v[to] += d.mnemonic == ZYDIS_MNEMONIC_ADD ? imm : 0u - imm; continue; }
+                    break;
+                case ZYDIS_MNEMONIC_LEA:
+                    if (whole && o[1].mem.index == ZYDIS_REGISTER_NONE && has(numberOf(o[1].mem.base))) { set(to, s.v[numberOf(o[1].mem.base)] + static_cast<u32>(o[1].mem.disp.value)); continue; }
+                    break;
+                case ZYDIS_MNEMONIC_MOV:
+                    if (whole && gpr(o[1]) >= 0) { set(to, has(gpr(o[1])) ? std::optional<u32>(s.v[gpr(o[1])]) : std::nullopt); if (to == 4) s.sp = 0; continue; }
+                    if (whole)
+                        if (const auto from = key(o[1])) {
+                            const auto it = kept.find(*from);
+                            set(to, it == kept.end() ? std::nullopt : it->second);
+                            continue;
+                        }
+                    break;
+                default: break;
+            }
+            for (int i = 0; i < d.operand_count; ++i) {
+                if (!(o[i].actions & ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
+                if (const int r = gpr(o[i]); r == 4) s.sp = 0; else if (r >= 0) set(r, std::nullopt);
+                if (const auto at = stores ? key(o[i]) : std::nullopt) {
+                    const int r = d.mnemonic == ZYDIS_MNEMONIC_MOV ? gpr(o[1]) : -1;
+                    const std::optional<u32> v = has(r) ? std::optional<u32>(s.v[r]) : std::nullopt;
+                    if (const auto [it, fresh] = stores->try_emplace(*at, v); !fresh && it->second != v) it->second = std::nullopt;
+                }
+            }
+        }
+        return s;
+    };
+    const auto nothing = [](auto&&...) {};
+    for (int round = 0; round < 4; ++round) {
+        std::fill(in.begin(), in.end(), State{});
+        i32 deep = 0;
+        for (int phase = 0; phase < 2; ++phase) {
+            w.open.clear();
+            for (u32 b = count; b-- > 0;)
+                if (!in[b].seen && (phase || w.blocks[b].start == fn.entry)) {
+                    if (phase && w.predAt[b] != w.predAt[b + 1]) continue;
+                    in[b].seen = true;
+                    in[b].sp = phase ? deep : 0;
+                    w.open.push_back(b);
+                }
+            while (!w.open.empty()) {
+                const u32 b = w.open.back();
+                w.open.pop_back();
+                const State out = run(b, in[b], nullptr, nothing);
+                deep = std::min(deep, out.sp);
+                for (u32 k = w.succAt[b]; k < w.succAt[b + 1]; ++k) {
+                    State& t = in[w.edges[k].to];
+                    const u8 was = t.known;
+                    if (!t.seen) { t = out; t.seen = true; w.open.push_back(w.edges[k].to); continue; }
+                    for (int r = 0; r < 8; ++r) if (!(out.known >> r & 1) || out.v[r] != t.v[r]) t.known &= ~(1 << r);
+                    if (t.known != was) w.open.push_back(w.edges[k].to);
+                }
+            }
+        }
+        Kept now;
+        for (u32 b = 0; b < count; ++b) if (in[b].seen) run(b, in[b], &now, nothing);
+        std::erase_if(now, [](const auto& e) { return !e.second; });
+        if (now == kept) break;
+        kept = std::move(now);
+    }
+    const auto use = [&](const Instruction& insn, const ZydisDecodedInstruction& di, const ZydisDecodedOperand* op, const State& s) {
+        const u32 rva = static_cast<u32>(insn.address - img.imageBase());
+        for (int i = 0; i < di.operand_count_visible; ++i) {
+            const auto& m = op[i].mem;
+            if (op[i].type != ZYDIS_OPERAND_TYPE_MEMORY || m.segment == ZYDIS_REGISTER_FS || m.segment == ZYDIS_REGISTER_GS) continue;
+            const int base = numberOf(m.base), index = numberOf(m.index);
+            const bool byBase = base >= 0 && base < 8 && base != 4 && (s.known >> base & 1);
+            const bool byIndex = !byBase && m.scale == 1 && index >= 0 && index < 8 && (s.known >> index & 1);
+            if (!byBase && !byIndex) continue;
+            const u32 to = s.v[byBase ? base : index] + static_cast<u32>(m.disp.value);
+            if (to >= img.imageSize() || img.stubAt(insn.address)) continue;
+            const bool lea = m.type == ZYDIS_MEMOP_TYPE_AGEN, write = (op[i].actions & ZYDIS_OPERAND_ACTION_MASK_WRITE) != 0;
+            w.based.push_back({rva, to, byIndex});
+            w.data.push_back({to, lea ? static_cast<u8>(kAccAddr) : accessBit(op[i].size)});
+            w.xrefs.push_back({to, rva, lea ? XrefKind::Offset : write ? XrefKind::Write : XrefKind::Read});
+            break;
+        }
+    };
+    for (u32 b = 0; b < count; ++b) if (in[b].seen) run(b, in[b], nullptr, use);
+}
 
 Analyzer::Item Analyzer::analyzeOne(Function& fn, Worker& w) {
     constexpr u32 kNone = Worker::kNone;
@@ -681,7 +867,7 @@ Analyzer::Item Analyzer::analyzeOne(Function& fn, Worker& w) {
 
     const Image& img = *prog_.image();
     const VA     base = img.imageBase();
-    const bool   x64 = img.is64(), macho = img.format() == Format::MachO;
+    const bool   x64 = img.is64(), onUnix = img.isUnix();
     const Disassembler& dis = w.dis;
 
     ZydisDecodedInstruction zi;
@@ -690,7 +876,7 @@ Analyzer::Item Analyzer::analyzeOne(Function& fn, Worker& w) {
     const size_t xrefsFrom = w.xrefs.size(), dataFrom = w.data.size();
     const bool   user = img.format() != Format::PE || img.subsystem() != 1;
     FrameTracker frame(x64, w.abi);
-    bool         wide = false, strict = false, apart = true, guarded = false;
+    bool         wide = false, strict = false, apart = true, guarded = false, pc = false;
 
     const auto start = [&] {
         w.seen.clear();
@@ -702,13 +888,14 @@ Analyzer::Item Analyzer::analyzeOne(Function& fn, Worker& w) {
         w.loaded.clear();
         w.lost.clear();
         w.calls.clear();
+        w.pieces.clear();
         w.xrefs.resize(xrefsFrom);
         w.data.resize(dataFrom);
         w.leaders.assign(1, entry);
         w.nexts.clear();
         w.work.assign(1, entry);
         w.head = 0;
-        w.odd = guarded = false;
+        w.odd = guarded = pc = false;
         fn.switches.clear();
         fn.hasUnresolvedIndirect = fn.cut = false;
         fn.slot = 0;
@@ -722,9 +909,12 @@ Analyzer::Item Analyzer::analyzeOne(Function& fn, Worker& w) {
 
     const auto begins = [&](VA va) {
         const auto& all = img.functionStarts();
-        const auto  it = std::lower_bound(all.begin(), all.end(), static_cast<u32>(img.vaToRVA(va)));
-        if (it == all.end()) return false;
-        const VA    next = img.rvaToVA(*it);
+        const auto& parts = img.pieces();
+        const u32   rva = static_cast<u32>(img.vaToRVA(va));
+        const auto  it = std::lower_bound(all.begin(), all.end(), rva);
+        const auto  part = std::lower_bound(parts.begin(), parts.end(), std::pair<u32, u32>(rva, 0));
+        if (it == all.end() && part == parts.end()) return false;
+        const VA    next = img.rvaToVA(std::min(it == all.end() ? ~0u : *it, part == parts.end() ? ~0u : part->first));
         Instruction pad;
         while (va < next && next - va < 16 && dis.decode(va, img.ptrFromVA(va), next - va, pad, zi, zops) && pad.mnemonic == ZYDIS_MNEMONIC_NOP) va += pad.length;
         return va == next;
@@ -781,6 +971,21 @@ Analyzer::Item Analyzer::analyzeOne(Function& fn, Worker& w) {
         carry = 0;
         const u32 runFirst = static_cast<u32>(w.insns.size());
         const VA  runStart = va;
+        u16 floats = 0;
+        if (!img.pieces().empty()) {
+            const auto& parts = img.pieces();
+            const u32 rva = static_cast<u32>(va - base);
+            const auto it = std::upper_bound(parts.begin(), parts.end(), std::pair<u32, u32>(rva, ~0u));
+            if (it != parts.begin() && rva < std::prev(it)->second)
+                if (const u32 from = std::prev(it)->first; std::find(w.pieces.begin(), w.pieces.end(), from) == w.pieces.end()) {
+                    w.pieces.push_back(from);
+                    const auto& pads = img.landingPads();
+                    for (auto pad = std::lower_bound(pads.begin(), pads.end(), std::pair<u32, u32>(from, 0)); pad != pads.end() && pad->first == from; ++pad) {
+                        w.leaders.push_back(base + pad->second);
+                        w.work.push_back(base + pad->second);
+                    }
+                }
+        }
 
         for (;;) {
             if (indexOf(va) != kNone) break;
@@ -802,10 +1007,12 @@ Analyzer::Item Analyzer::analyzeOne(Function& fn, Worker& w) {
             Worker::Tag& tag = w.tags.emplace_back();
             tag.fx = e.fx;
             if (!x64) {
-                if (insn.mnemonic == ZYDIS_MNEMONIC_PUSH) tag.fx.rd = 0;
+                if (insn.mnemonic == ZYDIS_MNEMONIC_PUSH && !(!x64 && va == entry && passesOn(img, va))) tag.fx.rd = 0;
                 if (insn.isReturn() && zi.operand_count_visible == 1)
                     fn.retPop = static_cast<u16>(zops[0].imm.value.u);
             }
+            if (onUnix && insn.isUncondJump() && !insn.hasTarget)
+                if (const Image::Stub* s = img.stubAt(va); s && s->inner) { insn.target = base + s->inner; insn.hasTarget = true; }
             u8 rax = kKeeps;
             if (insn.isCall() || insn.isUncondJump()) {
                 VA slot = 0;
@@ -823,6 +1030,15 @@ Analyzer::Item Analyzer::analyzeOne(Function& fn, Worker& w) {
             if (e.stores) rax |= kWrites;
             tag.rax = rax;
             if (impossible(zi, zops, x64, user)) { tag.ends |= Worker::kImpossible; w.odd = true; }
+            if (x64 && w.abi.sysv) {
+                if (insn.isCall() || insn.isUncondJump()) {
+                    if (floats) { tag.named |= floats; tag.ends |= Worker::kFloats; }
+                    floats = 0;
+                } else if (e.written & 1) {
+                    const u64 n = insn.mnemonic == ZYDIS_MNEMONIC_MOV && zops[0].type == ZYDIS_OPERAND_TYPE_REGISTER && zops[1].type == ZYDIS_OPERAND_TYPE_IMMEDIATE ? zops[1].imm.value.u : 0;
+                    floats = n && n <= 8 ? static_cast<u16>(((1u << n) - 1) << 8) : 0;
+                }
+            }
             if (!anchors_.empty()) {
                 if (insn.mnemonic == ZYDIS_MNEMONIC_PUSH || (insn.mnemonic == ZYDIS_MNEMONIC_MOV && (insn.bytes[0] == 0xC7 || insn.bytes[0] == 0xB8))) {
                     if (const auto it = anchors_.find(rva); it != anchors_.end()) {
@@ -867,9 +1083,19 @@ Analyzer::Item Analyzer::analyzeOne(Function& fn, Worker& w) {
                     } else if (insn.targetIndirect) {
                         fn.hasUnresolvedIndirect = true;
                     }
-                    if (macho) {
+                    pc |= onUnix && !x64 && insn.hasTarget && (insn.target == insn.fallthrough() || img.pcThunk(insn.target) >= 0);
+                    if (onUnix) {
                         const auto slot = insn.hasTarget ? std::optional<VA>(insn.target) : memTarget(img, va, zi, zops[0]);
                         if ((slot && prog_.namedNoReturn(*slot)) || begins(insn.fallthrough())) { tag.ends |= Worker::kEnds; break; }
+                    }
+                    if (leaver_) {
+                        VA slot = insn.hasTarget ? 0 : memTarget(img, va, zi, zops[0]).value_or(0);
+                        const u8* t = insn.hasTarget && img.vaInImage(insn.target, 6) ? img.ptrFromVA(insn.target) : nullptr;
+                        if (t && t[0] == 0xFF && t[1] == 0x25) { i32 by; std::memcpy(&by, t + 2, 4); slot = insn.target + 6 + static_cast<i64>(by); }
+                        if (slot == leaver_ && !w.loaded.empty() && w.loaded.back().reg == 2 && img.isExecutableVA(w.loaded.back().value) && !other(w.loaded.back().value)) {
+                            w.leaders.push_back(w.loaded.back().value);
+                            w.work.push_back(w.loaded.back().value);
+                        }
                     }
                     w.constants.reset();
                     va = insn.fallthrough();
@@ -1282,8 +1508,10 @@ Analyzer::Item Analyzer::analyzeOne(Function& fn, Worker& w) {
                 fn.argMask |= tags[k].fx.rd & u;
                 u &= ~tags[k].fx.wr;
                 if (in.isCall() || (in.isUncondJump() && (!in.hasTarget || blockAt(in.target) == kNone))) {
+                    const bool floats = tags[k].ends & Worker::kFloats;
+                    if (floats) fn.argMask |= tags[k].named & u;
                     if (in.hasTarget) { if (u) w.passes.push_back({entry, in.target, u}); }
-                    else if (tags[k].named) fn.argMask |= tags[k].named & u;
+                    else if (floats ? tags[k].named & 0xFF : tags[k].named) fn.argMask |= tags[k].named & u;
                     else fn.argPass |= u;
                 }
                 if (in.isCall()) u = 0;
@@ -1375,6 +1603,7 @@ Analyzer::Item Analyzer::analyzeOne(Function& fn, Worker& w) {
         }
     }
     item.waysCount = static_cast<u32>(w.ways.size()) - item.ways;
+    if (pc) findBased(fn, w);
 
     fn.fixedArgs = frame.variadicFrom();
     if (fn.fixedArgs >= 0) { fn.argMask &= (1 << fn.fixedArgs) - 1; fn.argPass = 0; w.passes.resize(passesFrom); }
@@ -1389,7 +1618,7 @@ Analyzer::Item Analyzer::analyzeOne(Function& fn, Worker& w) {
     w.data.resize(kept);
     item.dataCount = static_cast<u32>(kept) - item.data;
 
-    fn.thunk = count == 1 && n == 1 && insns[0].flow == FlowKind::Jump;
+    fn.thunk = count == 1 && insns[n - 1].flow == FlowKind::Jump && (n == 1 || (n == 2 && onUnix && (insns[0].mnemonic == ZYDIS_MNEMONIC_ENDBR64 || insns[0].mnemonic == ZYDIS_MNEMONIC_ENDBR32)));
     if (!fn.thunk) fn.slot = 0;
 
     std::sort(w.calls.begin(), w.calls.end());
@@ -1401,11 +1630,11 @@ Analyzer::Item Analyzer::analyzeOne(Function& fn, Worker& w) {
     return item;
 }
 
-bool Analyzer::looksLikeCode(VA va, const disasm::Disassembler& dis) const {
+bool Analyzer::looksLikeCode(VA va, const disasm::Disassembler& dis, bool after) const {
     const Image& img = *prog_.image();
     RVA rva = img.vaToRVA(va);
     u8 before = rva ? img.imageData()[rva - 1] : 0;
-    if ((va & 0xF) && before != 0xCC && before != 0xC3 && before != 0x90 && !prog_.isCodeByte(va - 1))
+    if (!after && (va & 0xF) && before != 0xCC && before != 0xC3 && before != 0x90 && !prog_.isCodeByte(va - 1))
         return false;
     if (prog_.stringAt(va, 6)) return false;
     for (int i = 0; i < 48; ++i) {
@@ -1429,12 +1658,63 @@ u32 Analyzer::ownerOf(u32 rva) const {
     return rva < it->end && rva != it->owner ? it->owner : 0;
 }
 
+bool Analyzer::covered() const {
+    const Image& img = *prog_.image();
+    if (img.format() == Format::MachO) return true;
+    u64 all = 0, have = 0;
+    for (const auto& s : img.sections()) if (img.isCodeSection(img.rvaToVA(s.rva))) all += s.rawSize;
+    for (const auto& [from, to] : img.functionRanges()) if (img.isCodeSection(img.rvaToVA(from))) have += to - from;
+    return have * 2 > all;
+}
+
+std::vector<VA> Analyzer::sweep(bool first) {
+    const Image& img = *prog_.image();
+    const auto isCode = [&](RVA r) { return prog_.isCodeByte(img.rvaToVA(r)); };
+    if (first) {
+        gaps_.clear();
+        for (const auto& s : img.sections()) {
+            if (!s.executable || s.name.rfind(".plt", 0) == 0 || s.name == ".iplt") continue;
+            const RVA end = std::min<RVA>(s.rva + s.rawSize, img.imageSize());
+            for (RVA r = s.rva; r < end;) {
+                while (r < end && isCode(r)) ++r;
+                const RVA from = r;
+                while (r < end && !isCode(r)) ++r;
+                if (r > from) gaps_.push_back({from, r});
+            }
+        }
+    }
+    const u8* mem = img.imageData();
+    std::vector<VA> found(gaps_.size(), 0);
+    pool_.parallelWork(0, gaps_.size(), 16, [&](size_t i, unsigned w) {
+        auto& [r, end] = gaps_[i];
+        const Disassembler& dis = workers_[w]->dis;
+        ZydisDecodedInstruction d;
+        ZydisDecodedOperand o[ZYDIS_MAX_OPERAND_COUNT];
+        Instruction in;
+        while (r < end) {
+            if (isCode(r) || mem[r] == 0xCC || mem[r] == 0) { ++r; continue; }
+            const VA va = img.rvaToVA(r);
+            if (mem[r] == 0x68 && r >= 6 && r + 10 <= end && mem[r + 5] == 0xE9 && mem[r - 6] == 0xFF) { r += 10; continue; }
+            if (dis.decode(va, mem + r, static_cast<size_t>(std::min<RVA>(15, end - r)), in, d, o) &&
+                (in.mnemonic == ZYDIS_MNEMONIC_NOP || (in.mnemonic == ZYDIS_MNEMONIC_XCHG && o[0].reg.value == o[1].reg.value) ||
+                 (in.mnemonic == ZYDIS_MNEMONIC_LEA && o[1].mem.base == o[0].reg.value && o[1].mem.index == ZYDIS_REGISTER_NONE && !o[1].mem.disp.value))) { r += in.length; continue; }
+            const bool dead = in.isUncondJump() && in.hasTarget && prog_.isCodeByte(in.target) && !known_.has(in.target);
+            if (!dead && !known_.has(va) && looksLikeCode(va, dis, true)) { found[i] = va; return; }
+            r = (r + 16) & ~15ull;
+        }
+    });
+    std::erase(found, 0);
+    std::erase_if(gaps_, [](const auto& g) { return g.first >= g.second; });
+    return found;
+}
+
 std::vector<VA> Analyzer::gapSeeds(bool first) {
     const Image& img = *prog_.image();
     const u8* mem = img.imageData();
     std::vector<u32> marked;
     for (auto& w : workers_) { marked.insert(marked.end(), w->ends.begin(), w->ends.end()); w->ends.clear(); }
-    if (img.format() == Format::MachO && !img.functionStarts().empty()) return {};
+    if (img.format() == Format::Elf) return covered() ? std::vector<VA>{} : sweep(first);
+    if (img.isUnix() && !img.functionStarts().empty() && covered()) return {};
 
     const auto fits = [&](RVA r, const Disassembler& dis) {
         const VA va = img.rvaToVA(r);
@@ -1576,9 +1856,9 @@ void Analyzer::countStackArgs() {
                 auto isReg = [&](int k, ZydisRegister r) { return k < d.operand_count_visible && o[k].type == ZYDIS_OPERAND_TYPE_REGISTER && o[k].reg.value == r; };
                 const bool imm = d.operand_count_visible > 1 && o[1].type == ZYDIS_OPERAND_TYPE_IMMEDIATE;
                 if (raw.isCall()) {
-                    i64 pops = pushes * 4;
+                    i64 pops = prog_.image()->isUnix() ? 0 : pushes * 4;
                     const Function* c = raw.hasTarget ? prog_.function(raw.target) : nullptr;
-                    for (int hop = 0; c && c->thunk && hop < 4; ++hop) c = c->insns[0].hasTarget ? prog_.function(c->insns[0].target) : nullptr;
+                    for (int hop = 0; c && c->thunk && hop < 4; ++hop) c = c->jump().hasTarget ? prog_.function(c->jump().target) : nullptr;
                     if (c) pops = c->retPop;
                     else if (i + 1 < b->insnCount) {
                         const Instruction& nx = f.insns[b->firstInsn + i + 1];
@@ -1720,7 +2000,7 @@ void Analyzer::findNoReturn() {
         const auto leavesForGood = [&](const Instruction& in) {
             if (in.hasTarget) return stuck(in.target);
             const VA slot = slotOf(in, workers_[w]->dis);
-            return deadSlots.count(slot) || (img.format() == Format::MachO && slot && prog_.namedNoReturn(slot));
+            return deadSlots.count(slot) || (img.isUnix() && slot && prog_.namedNoReturn(slot));
         };
         seen.assign(fn.blocks.size(), 0);
         todo.assign(1, (u32)fn.blockIndex(fn.entry));
@@ -1795,8 +2075,8 @@ void Analyzer::findEmptyReturns(const Items& items) {
         for (VA va : w->used) if (const size_t i = fns.indexOf(va); i != FunctionMap::kNone) used[i] = 1;
     std::vector<size_t> behind;
     for (size_t i = 0; i < fns.size(); ++i)
-        if (used[i] && fns.at(i).thunk && fns.at(i).insns[0].hasTarget)
-            if (const size_t t = fns.indexOf(fns.at(i).insns[0].target); t != FunctionMap::kNone) behind.push_back(t);
+        if (used[i] && fns.at(i).thunk && fns.at(i).jump().hasTarget)
+            if (const size_t t = fns.indexOf(fns.at(i).jump().target); t != FunctionMap::kNone) behind.push_back(t);
     for (size_t t : behind) used[t] = 1;
 
     std::vector<std::span<const RaxWay>> ways(fns.size());
@@ -1879,7 +2159,11 @@ void Analyzer::keepRefs() {
     const u64 size = prog_.image()->imageSize();
     std::vector<std::vector<XrefRec>*> xrefs;
     std::vector<std::vector<DataItem>*> data;
-    for (auto& w : workers_) { xrefs.push_back(&w->xrefs); data.push_back(&w->data); }
+    std::vector<Image::Based> based;
+    for (auto& w : workers_) { xrefs.push_back(&w->xrefs); data.push_back(&w->data); based.insert(based.end(), w->based.begin(), w->based.end()); }
+    std::sort(based.begin(), based.end(), [](const Image::Based& a, const Image::Based& b) { return a.at < b.at; });
+    based.erase(std::unique(based.begin(), based.end(), [](const Image::Based& a, const Image::Based& b) { return a.at == b.at; }), based.end());
+    prog_.image()->setBased(std::move(based));
     prog_.setXrefs(collect(xrefs, &XrefRec::to, size, pool_, [](const XrefRec& a, const XrefRec& b) {
         return a.to != b.to ? a.to < b.to : a.from != b.from ? a.from < b.from : a.kind < b.kind;
     }, [](XrefRec& a, const XrefRec& b) { return a.to == b.to && a.from == b.from && a.kind == b.kind; }));
@@ -1909,6 +2193,7 @@ AnalyzerStats Analyzer::run() {
 
     std::vector<VA> batch = collectSeeds();
     guardRanges();
+    if (img.format() == Format::PE && img.is64()) for (const auto& i : img.imports()) if (i.name == "_local_unwind") leaver_ = i.iatVA;
     for (VA va : batch) known_.add(va);
     VELOCITY_DISM_INFO("seeded %zu functions, analyzing on %u threads", batch.size(), stats.threads);
 
@@ -1918,8 +2203,8 @@ AnalyzerStats Analyzer::run() {
     prog_.clearCodeMap();
 
     Items items;
-    bool pointersDone = false, gapsDone = false;
-    size_t gapFound = ~size_t(0);
+    bool pointersDone = false, piecesDone = false, gapsDone = false;
+    size_t gapFound = ~size_t(0), between = 0;
     const auto know = [&](const std::vector<VA>& more) { for (VA va : more) known_.add(va); };
     while (!batch.empty()) {
         ++stats.rounds;
@@ -1935,17 +2220,36 @@ AnalyzerStats Analyzer::run() {
                 if (const VA c = workers_[it.worker]->fresh[it.fresh + k]; known_.add(c)) batch.push_back(c);
         items.emplace_back(made, std::move(list));
 
+        if (batch.empty() && !cleanups_.empty()) {
+            const Disassembler& dis = workers_[0]->dis;
+            for (size_t i = 0, n = cleanups_.size(); i < n; ++i) {
+                Instruction in;
+                VA va = cleanups_[i];
+                for (int k = 0; k < 16 && dis.decode(va, img.ptrFromVA(va), static_cast<size_t>(std::min<u64>(15, img.imageSize() - img.vaToRVA(va))), in); ++k, va = in.fallthrough()) {
+                    if (in.isUncondJump() && in.hasTarget && img.isExecutableVA(in.target) && (in.target < cleanups_[i] || in.target > va)) cleanups_.push_back(in.target);
+                    if (in.isUncondJump() || in.isCondJump() || in.flow == FlowKind::Return || in.flow == FlowKind::Interrupt) break;
+                }
+            }
+            for (VA va : cleanups_) if (!prog_.isCodeByte(va) && known_.add(va)) batch.push_back(va);
+            cleanups_.clear();
+        }
         if (batch.empty() && !pointersDone) {
             pointersDone = true;
             batch = pointerSeeds(items);
             know(batch);
             VELOCITY_DISM_INFO("%zu more functions found through pointers", batch.size());
         }
-        if (batch.empty() && pointersDone && gapFound >= 10) {
+        if (batch.empty() && pointersDone && !std::exchange(piecesDone, true)) {
+            for (const auto& [from, to] : img.pieces()) if (const VA va = img.rvaToVA(from); !prog_.isCodeByte(va) && !known_.has(va)) batch.push_back(va);
+            know(batch);
+            if (!batch.empty()) VELOCITY_DISM_INFO("%zu parts that nothing jumps to", batch.size());
+        }
+        if (batch.empty() && pointersDone && gapFound >= (img.format() == Format::Elf ? 1u : 10u)) {
             batch = gapSeeds(!std::exchange(gapsDone, true));
             know(batch);
             gapFound = batch.size();
-            VELOCITY_DISM_INFO("%zu more functions found between others", batch.size());
+            between += batch.size();
+            if (batch.empty() || img.format() != Format::Elf) VELOCITY_DISM_INFO("%zu more functions found between others", std::exchange(between, 0));
         }
     }
 

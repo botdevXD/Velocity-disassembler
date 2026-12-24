@@ -1193,7 +1193,7 @@ void drawDebugStart() {
     static std::string why;
     if (g_startOpen) { g_startOpen = false; why.clear(); ImGui::OpenPopup("Start a program"); }
     if (!dialog("Start a program", 520)) return;
-    if (g.image && g.image->format() != Format::PE) colored("The open file is for a Mac, only Windows programs can be debugged here.", col::kOrange);
+    if (g.image && g.image->format() != Format::PE) colored(std::string("The open file is for ") + (g.image->format() == Format::Elf ? "Linux" : "a Mac") + ", only Windows programs can be debugged here.", col::kOrange);
     else if (g.image && g.image->isDll()) colored("The open file is a DLL. Choose the program that loads it.", col::kDim);
     const bool first = ImGui::IsWindowAppearing(), known = g_launch.path[0] != 0;
     bool ok = !first && enter();

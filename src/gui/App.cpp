@@ -140,7 +140,8 @@ static void analyzeInto(Job& job, AnalysisResult* r, bool& handed) {
     r->exportNames.resize(exps.size());
     r->pool->parallelFor(0, imps.size(), [&](size_t i) {
         const auto& s = imps[i];
-        r->importNames[i] = s.dll.substr(0, s.dll.find_last_of('.')) + "!" + (s.byOrdinal ? "#" + std::to_string(s.ordinal) : analysis::Program::shown(s.name));
+        const std::string from = s.dll.substr(0, r->image->format() == Format::Elf ? s.dll.find(".so") : s.dll.find_last_of('.'));
+        r->importNames[i] = from + (from.empty() ? "" : "!") + (s.byOrdinal ? "#" + std::to_string(s.ordinal) : analysis::Program::shown(s.name));
     });
     r->pool->parallelFor(0, exps.size(), [&](size_t i) { r->exportNames[i] = exps[i].name.empty() ? "#" + std::to_string(exps[i].ordinal) : analysis::Program::shown(exps[i].name); });
     const bool pack = !r->restore;
@@ -304,7 +305,7 @@ void leave(App::Next what, const std::string& path) {
 }
 
 void askOpen() {
-    const auto path = window::askOpen({"Open", {{"Programs and databases (*.exe;*.dll;*.sys;*.dylib;*.veldb)", "*.exe;*.dll;*.sys;*.dylib;*.veldb"}, {"All Files, Mac programs too (*.*)", "*.*"}}});
+    const auto path = window::askOpen({"Open", {{"Programs and databases (*.exe;*.dll;*.sys;*.so;*.dylib;*.veldb)", "*.exe;*.dll;*.sys;*.so;*.dylib;*.veldb"}, {"All Files, Linux and Mac programs too (*.*)", "*.*"}}});
     if (!path.empty()) leave(App::Next::Open, pathText(path));
 }
 
@@ -376,7 +377,9 @@ static void placeNumbers(App::Edits& e) {
 
 decomp::Tweaks tweaksOf(RVA fn) {
     const auto it = g.edits.find(fn);
-    return it == g.edits.end() ? decomp::Tweaks{} : it->second.tweaks;
+    decomp::Tweaks t = it == g.edits.end() ? decomp::Tweaks{} : it->second.tweaks;
+    t.unwinds = viewSettings.unwinds;
+    return t;
 }
 
 static const char* const kNoMemory = "// There is not enough memory to decompile this function\n";
@@ -915,6 +918,15 @@ void toggleString(VA va) {
 static void variablesChanged(VA fn) {
     g.dirty = true;
     const analysis::Function* shown = g.pseudocode.empty() || fn != g.selectedFuncVA ? nullptr : g.program->function(fn);
+    if (!shown) return;
+    decompileShown(*shown, true);
+    g.pseudoView.refresh((i64)g.pseudoRows.size() - 1);
+}
+
+void showUnwinds(bool on) {
+    if (viewSettings.unwinds.exchange(on) == on) return;
+    ImGui::MarkIniSettingsDirty();
+    const analysis::Function* shown = !g.program || g.pseudocode.empty() ? nullptr : g.program->function(g.selectedFuncVA);
     if (!shown) return;
     decompileShown(*shown, true);
     g.pseudoView.refresh((i64)g.pseudoRows.size() - 1);

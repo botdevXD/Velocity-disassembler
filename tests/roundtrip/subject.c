@@ -3,6 +3,11 @@
 #define _rotl __builtin_rotateleft32
 #define __declspec(x) __attribute__((x))
 #define T __attribute__((visibility("default"), noinline))
+#elif defined(__linux__)
+#define _byteswap_ulong __builtin_bswap32
+#define _rotl(x, n) ((unsigned)(x) << (n) | (unsigned)(x) >> (32 - (n)))
+#define __declspec(x) __attribute__((x))
+#define T __attribute__((visibility("default"), noinline))
 #else
 #include <intrin.h>
 #pragma warning(disable : 4244 4018 4146 4267)

@@ -49,7 +49,12 @@ ZyanStatus AsmPrinter::onMem(const ZydisFormatter* f, ZydisFormatterBuffer* b, Z
         if (prog.dataWidth(*va) * 8 != op.size && !prog.image()->symbolForVA(*va)) s += ptrCast(op.size);
         if (prog.image()->is64()) s += "cs:";
     }
-    s += prog.marked(*va, prog.refName(*va, lea ? 0 : op.size / 8, true));
+    const std::string name = prog.marked(*va, prog.refName(*va, lea ? 0 : op.size / 8, true));
+    if (prog.image()->basedAt(ctx->insnVA)) {
+        char off[24];
+        std::snprintf(off, sizeof off, "%llX", static_cast<unsigned long long>(static_cast<u32>(*va - static_cast<u64>(op.mem.disp.value))));
+        s += "(" + name + " - " + (off[0] > '9' ? "0" : "") + off + (off[1] ? "h" : "") + ")";
+    } else s += name;
     bool rip = op.mem.base == ZYDIS_REGISTER_RIP || op.mem.base == ZYDIS_REGISTER_EIP;
     if (!rip && (op.mem.base != ZYDIS_REGISTER_NONE || op.mem.index != ZYDIS_REGISTER_NONE)) {
         s += "[";
@@ -76,7 +81,8 @@ ZyanStatus AsmPrinter::onAddr(const ZydisFormatter* f, ZydisFormatterBuffer* b, 
     auto* ctx = static_cast<Ctx*>(c->user_data);
     const Program& prog = ctx->self->prog_;
     ZyanU64 va = 0;
-    if (!ZYAN_SUCCESS(ZydisCalcAbsoluteAddress(c->instruction, c->operand, c->runtime_address, &va)) ||
+    const bool local = c->operand->type == ZYDIS_OPERAND_TYPE_MEMORY && (c->operand->mem.segment == ZYDIS_REGISTER_FS || c->operand->mem.segment == ZYDIS_REGISTER_GS);
+    if (local || !ZYAN_SUCCESS(ZydisCalcAbsoluteAddress(c->instruction, c->operand, c->runtime_address, &va)) ||
         !prog.image()->vaInImage(va))
         return ctx->self->oldAddr_(f, b, c);
     return append(b, *ctx, prog.marked(va, prog.fullName(va)));

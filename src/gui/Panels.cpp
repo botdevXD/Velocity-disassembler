@@ -107,6 +107,7 @@ static void drawMenus() {
         ImGui::Separator();
         if (ImGui::MenuItem("Add a view to the side", nullptr, false, g.panes.size() < 3)) addPane();
         ImGui::MenuItem("Show tabs to move panels", nullptr, &g.showTabs);
+        if (ImGui::MenuItem("Show object unwinding", nullptr, viewSettings.unwinds)) showUnwinds(!viewSettings.unwinds);
         if (ImGui::MenuItem("Reset layout")) g.resetLayout = true;
         ImGui::Separator();
         if (ImGui::MenuItem("Symbols", nullptr, g.explorerTab == kSymbols)) g.explorerTab = kSymbols;
@@ -531,7 +532,7 @@ static void drawSymbols() {
     }
 
     ImGui::Dummy(ImVec2(0, gap));
-    const bool mac = g.image && g.image->format() == Format::MachO;
+    const bool mac = g.image && g.image->isUnix();
     groupHead("imports", mac ? "IMPORTS" : "IMPORTS (IAT)", counted(imps.size()), col::kDim, openImps);
     if (openImps) {
         VA first = ~VA(0);
@@ -670,7 +671,7 @@ static void drawNames() {
     const size_t count = g.typeNamesShown.size();
     groupHead("names", "RTTI", g.typeNamesFind[0] ? counted(count) + " of " + counted(g.typeNames.size()) : counted(count), col::kCyan, open);
 
-    const bool  mac = g.image->format() == Format::MachO;
+    const bool  mac = g.image->isUnix();
     const float row = std::floor(px(40));
     const auto  now = cursor();
     const auto  at = [](ImS64 i) -> const analysis::TypeName& { return g.typeNames[g.typeNamesShown[i]]; };
@@ -842,7 +843,7 @@ static std::optional<VA> drawXrefs() {
 
     if (fn) {
         ImGui::Dummy(ImVec2(0, gap));
-        sectionTitle(g.image->is64() ? g.image->format() == Format::MachO ? "System V x64 ABI state" : "Windows x64 ABI state" : "x86 calling convention", "");
+        sectionTitle(g.image->is64() ? g.image->sysv() ? "System V x64 ABI state" : "Windows x64 ABI state" : "x86 calling convention", "");
         const size_t lines = regs;
         const auto   where = [&](size_t i) { return i == g.details.args.size() ? g.details.retWhere : g.details.args[i].where; };
         float col2 = px(63);

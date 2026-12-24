@@ -46,10 +46,11 @@ static bool number(const std::string& s, size_t& at, std::string& out) {
 static std::string classCode(const std::string& symbol, TypeName& t) {
     static constexpr std::pair<const char*, TypeName::Kind> kKinds[] = {
         {"??_7", TypeName::Table}, {"??_R0", TypeName::Type}, {"??_R1", TypeName::Base}, {"??_R2", TypeName::Bases}, {"??_R3", TypeName::Hierarchy}, {"??_R4", TypeName::Locator},
-        {"_TI", TypeName::Thrown}, {"_CTA", TypeName::Catchable}, {"__ZTV", TypeName::Table}, {"__ZTI", TypeName::Type}, {"__ZTS", TypeName::Text}};
+        {"_TI", TypeName::Thrown}, {"_CTA", TypeName::Catchable}, {"__ZTV", TypeName::Table}, {"__ZTI", TypeName::Type}, {"__ZTS", TypeName::Text},
+        {"_ZTV", TypeName::Table}, {"_ZTI", TypeName::Type}, {"_ZTS", TypeName::Text}};
     size_t at = 0;
     for (const auto& [with, kind] : kKinds) if (starts(symbol, with)) { t.kind = kind; at = std::strlen(with); break; }
-    if (!at || symbol[1] == '_') return {};
+    if (!at || symbol[1] == '_' || symbol[1] == 'Z') return {};
     const auto until = [&](const char* tail) {
         const size_t n = std::strlen(tail);
         return symbol.size() > at + n && symbol.compare(symbol.size() - n, n, tail) == 0 ? symbol.substr(at, symbol.size() - n - at) : std::string();
@@ -82,7 +83,7 @@ static std::string described(const std::string& code) {
 static void decode(const std::string& symbol, TypeName& t) {
     Demangled d;
     const std::string n = demangle(symbol, d) ? t.kind == TypeName::Locator ? d.full : d.name : symbol;
-    if (symbol[1] == '_') {
+    if (symbol[1] == '_' || symbol[1] == 'Z') {
         const size_t at = n.find('\'');
         t.type = n[0] == '`' && at != std::string::npos ? n.substr(at + 1) : n;
         return;
@@ -137,7 +138,7 @@ std::vector<u32> filterTypeNames(const Program& prog, const std::vector<TypeName
     for (std::string& w : want) for (char& c : w) c = (char)std::tolower((unsigned char)c);
     std::vector<char> hit(all.size(), 1);
     const Image& img = *prog.image();
-    const bool mac = img.format() == Format::MachO;
+    const bool mac = img.isUnix();
     if (!want.empty())
         pool.parallelFor(0, all.size(), [&](size_t i) {
             const VA va = img.rvaToVA(all[i].rva);

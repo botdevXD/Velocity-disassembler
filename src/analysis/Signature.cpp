@@ -62,6 +62,28 @@ static const CSignature* cSignature(const std::string& name) {
         add("ii", true, {"fprintf", "sprintf", "sscanf", "fscanf", "asprintf", "syslog", "dprintf", "open", "fcntl", "ioctl", "syslog$DARWIN_EXTSN", "sscanf_l", "errx", "warnx", "CFStringCreateWithFormat"});
         add("iii", true, {"snprintf", "swprintf"});
         add("iiii", true, {"__sprintf_chk"});
+        add("", false, {"__errno_location", "__ctype_b_loc", "__ctype_tolower_loc", "__ctype_toupper_loc", "getpgrp", "getegid", "getgid", "gettid", "sync", "tzset", "fgetc_unlocked", "__h_errno_location",
+                        "__stack_chk_fail_local", "getdtablesize", "get_nprocs", "get_nprocs_conf"});
+        add("i", false, {"__cxa_finalize", "getc", "fgetc", "putchar", "secure_getenv", "isspace", "isupper", "islower", "isalnum", "isxdigit", "isprint", "ispunct", "inotify_init1", "epoll_create", "epoll_create1",
+                         "alarm", "fsync", "fdatasync", "dup", "fclose_unlocked", "clearerr", "malloc_usable_size", "wcsdup", "strsignal", "gai_strerror", "freeaddrinfo",
+                         "tcgetpgrp", "isatty", "ttyname", "pthread_rwlock_destroy", "pthread_rwlock_tryrdlock", "pthread_rwlock_trywrlock", "pthread_spin_lock", "pthread_spin_unlock", "sem_destroy", "sem_trywait",
+                         "endmntent", "pclose", "mkstemp", "mkdtemp", "mktime", "localtime", "gmtime", "ctime", "asctime", "htonl", "htons", "ntohl", "ntohs", "inet_addr", "inet_ntoa", "getpwuid", "getpwnam",
+                         "gethostbyname", "pthread_barrier_wait", "pthread_barrier_destroy", "pthread_condattr_init", "pthread_condattr_destroy", "dirfd", "wait", "nice", "setuid", "setgid"});
+        add("ii", false, {"fputc_unlocked", "fputs_unlocked", "dup2", "eventfd", "timerfd_create", "fopen64", "stat64", "lstat64", "fstat64", "statvfs", "fstatvfs", "strverscmp", "stpcpy", "strcasestr", "rawmemchr",
+                          "pthread_condattr_setclock", "pthread_setname_np", "pthread_barrierattr_init", "popen", "fdopen", "gethostname", "sethostname", "getcwd", "inet_aton", "truncate", "ftruncate", "utime", "wcscmp",
+                          "wcscpy", "wcscat", "wcschr", "wcsrchr", "wcsstr", "timerfd_gettime", "fgetpos", "fsetpos", "setlocale", "clock_getres", "sigaddset", "sigdelset", "sigismember", "sigpending", "setmntent",
+                          "pthread_getcpuclockid", "pthread_attr_getdetachstate", "pthread_attr_getstacksize", "getitimer", "flock", "fstatfs", "strtod", "strtof", "mkfifo", "getgroups"});
+        add("iii", false, {"__xstat", "__lxstat", "__fxstat", "__xstat64", "__lxstat64", "__fxstat64", "__isoc23_strtol", "__isoc23_strtoul", "__isoc23_strtoll", "__isoc23_strtoull", "lseek64", "fseeko64",
+                           "mempcpy", "memrchr", "wmemcpy", "wmemset", "wmemmove", "wmemcmp", "wcsncmp", "wcsncpy", "wcstol", "wcstoul", "getrandom", "execve", "execvp", "mbstowcs", "wcstombs", "mbrlen",
+                           "inotify_add_watch", "readv", "writev", "sendmsg", "recvmsg", "getsockname", "strerror_r", "pthread_getname_np", "vfscanf", "vsscanf", "vasprintf", "__vprintf_chk", "bcopy", "stpncpy",
+                           "pthread_getaffinity_np", "pthread_setaffinity_np", "pthread_setschedparam", "sched_setaffinity", "sched_getaffinity"});
+        add("iiii", false, {"epoll_ctl", "epoll_wait", "accept4", "setvbuf", "pread64", "pwrite64", "sendfile", "sendfile64", "timerfd_settime", "mbrtowc", "clock_nanosleep", "__vfprintf_chk", "memmem", "getdelim", "faccessat",
+                            "fwrite_unlocked", "fread_unlocked", "__read_chk", "ppoll"});
+        add("iiiii", false, {"__vsprintf_chk", "epoll_pwait", "prctl", "getpwuid_r", "getpwnam_r", "getgrgid_r", "mount"});
+        add("iiiiii", false, {"__vsnprintf_chk", "mmap64", "pselect"});
+        add("ii", true, {"__printf_chk", "__isoc99_sscanf", "__isoc99_fscanf", "__isoc23_sscanf", "__isoc23_fscanf", "open64", "fcntl64"});
+        add("i", true, {"__isoc99_scanf", "__isoc23_scanf", "syscall"});
+        add("iii", true, {"__fprintf_chk", "__asprintf_chk", "__dprintf_chk", "__syslog_chk", "openat", "openat64", "error", "err"});
         add("iiiii", true, {"__snprintf_chk"});
         return m;
     }();
@@ -69,7 +91,7 @@ static const CSignature* cSignature(const std::string& name) {
     return it == t.end() ? nullptr : &it->second;
 }
 
-std::optional<Signature> signatureOf(const char* symbol, bool macho) {
+std::optional<Signature> signatureOf(const char* symbol, Format format) {
     Signature s;
     Demangled d;
     if (isMangled(symbol) && symbol[0] != '?' && demangle(symbol, d) && d.function) {
@@ -92,13 +114,13 @@ std::optional<Signature> signatureOf(const char* symbol, bool macho) {
         }
         return s;
     }
-    const char* name = macho && symbol[0] == '_' ? symbol + 1 : symbol;
+    const char* name = format == Format::MachO && symbol[0] == '_' ? symbol + 1 : symbol;
     if (const char* bang = std::strrchr(name, '!')) name = bang + 1;
     if (const CSignature* k = cSignature(name)) return Signature{k->kinds, k->variadic};
     return std::nullopt;
 }
 
-char returnOf(const char* symbol, bool macho) {
+char returnOf(const char* symbol, Format format) {
     static const std::unordered_set<std::string> kNothing = {
         "free", "exit", "_exit", "abort", "qsort", "perror", "srand", "rewind", "clearerr", "setbuf", "_free_base", "_aligned_free", "_lock_file", "_unlock_file", "_invalid_parameter_noinfo",
         "__std_exception_copy", "__std_exception_destroy", "EnterCriticalSection", "LeaveCriticalSection", "InitializeCriticalSection", "DeleteCriticalSection",
@@ -110,21 +132,24 @@ char returnOf(const char* symbol, bool macho) {
         "FreeLibraryAndExitThread", "InitializeProcThreadAttributeListEx", "DeleteProcThreadAttributeList", "AcquireSRWLock", "freeaddrinfo", "FreeAddrInfoW", "CertFreeCertificateChain",
         "SubmitThreadpoolWork", "CloseThreadpoolWork", "CloseThreadpoolTimer", "SetThreadpoolTimer", "CloseThreadpoolWait", "SetThreadpoolWait", "WaitForThreadpoolTimerCallbacks",
         "WaitForThreadpoolWorkCallbacks", "FreeEnvironmentStrings", "keybd_event", "mouse_event", "glClear", "glClearColor", "glEnable", "glDisable", "glViewport"};
-    static const std::unordered_set<std::string> kNothingOnMac = {
+    static const std::unordered_set<std::string> kNothingOnUnix = {
         "__cxa_end_catch", "__cxa_free_exception", "__cxa_guard_release", "__cxa_guard_abort", "__cxa_throw", "__cxa_rethrow", "_Unwind_Resume", "__stack_chk_fail",
         "objc_release", "objc_storeStrong", "objc_destroyWeak", "objc_copyWeak", "objc_moveWeak", "objc_autoreleasePoolPop", "objc_enumerationMutation", "objc_setProperty_nonatomic_copy",
         "CFRelease", "CFRunLoopRun", "CFRunLoopStop", "CFDictionarySetValue", "CFDictionaryRemoveValue", "CFArrayAppendValue", "CFShow", "dispatch_async", "dispatch_sync", "dispatch_once",
         "dispatch_async_f", "dispatch_sync_f", "dispatch_once_f", "dispatch_after", "dispatch_release", "dispatch_retain", "dispatch_resume", "dispatch_suspend", "dispatch_group_enter",
         "dispatch_group_leave", "dispatch_group_async", "dispatch_group_notify", "dispatch_source_set_event_handler", "dispatch_source_set_timer", "bzero", "__bzero", "memset_pattern4",
         "memset_pattern8", "memset_pattern16", "_Block_object_dispose", "_Block_object_assign", "_Block_release", "NSLog", "syslog", "openlog", "closelog", "pthread_exit", "sincos", "sincosf",
-        "regfree", "freeifaddrs", "endpwent", "backtrace_symbols_fd", "OSMemoryBarrier", "os_unfair_lock_lock", "os_unfair_lock_unlock", "OSSpinLockLock", "OSSpinLockUnlock"};
+        "regfree", "freeifaddrs", "endpwent", "backtrace_symbols_fd", "OSMemoryBarrier", "os_unfair_lock_lock", "os_unfair_lock_unlock", "OSSpinLockLock", "OSSpinLockUnlock",
+        "__cxa_finalize", "__assert_fail", "error", "vsyslog", "__syslog_chk", "globfree", "wordfree", "obstack_free", "endgrent", "setpwent", "setgrent", "bcopy", "swab", "psignal", "seekdir",
+        "rewinddir", "flockfile", "funlockfile", "__libc_start_main", "__chk_fail", "__stack_chk_fail_local", "sync", "tzset", "cfree", "pthread_testcancel", "__pthread_register_cancel", "__pthread_unregister_cancel",
+        "__pthread_unwind_next", "FD_SET", "warn", "warnx", "err", "errx"};
     static const std::unordered_set<std::string> kWhole = {"lround", "lroundf", "llround", "llroundf", "lrint", "lrintf", "llrint", "llrintf", "__sincos_stret", "__sincosf_stret", "sincos", "sincosf"};
     if (std::strncmp(symbol, "__imp_", 6) == 0) symbol += 6;
     if (symbol[0] == '?') return returnOfMicrosoft(symbol);
     if (isMangled(symbol)) {
         const char* z = symbol + std::strspn(symbol, "_");
         if (!std::strncmp(z, "ZdlPv", 5) || !std::strncmp(z, "ZdaPv", 5)) return 'v';
-        const auto s = signatureOf(symbol, macho);
+        const auto s = signatureOf(symbol, format);
         if (!s || !s->method) return 0;
         Demangled d;
         demangle(symbol, d);
@@ -132,10 +157,14 @@ char returnOf(const char* symbol, bool macho) {
         if (at != std::string::npos && d.name[at + 2] == '~') return 'v';
         return d.full.find(") const") == std::string::npos ? 'v' : 0;
     }
-    std::string name = macho && symbol[0] == '_' ? symbol + 1 : symbol;
+    std::string name = format == Format::MachO && symbol[0] == '_' ? symbol + 1 : symbol;
     if (const size_t bang = name.rfind('!'); bang != std::string::npos) name = name.substr(bang + 1);
-    if (kNothing.count(name) || (macho && kNothingOnMac.count(name))) return 'v';
+    if (kNothing.count(name) || (format != Format::PE && kNothingOnUnix.count(name))) return 'v';
     if (kWhole.count(name)) return 0;
+    if (format != Format::PE) {
+        if (name == "atof" || name == "strtod" || name == "__isoc23_strtod" || name == "drand48" || name == "erand48" || name == "difftime") return 'd';
+        if (name == "strtof" || name == "__isoc23_strtof") return 'f';
+    }
     const CSignature* k = cSignature(name);
     if (!k || k->kinds[0] != 'f') return 0;
     return name.back() == 'f' && name != "erf" ? 'f' : 'd';

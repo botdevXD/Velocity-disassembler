@@ -31,7 +31,7 @@ bool leaves(const Seq& s) {
     switch (n.k) {
         case NK::Goto: case NK::Break: case NK::Continue: return true;
         case NK::Stmt: return n.st->k == SK::Ret || n.st->noret;
-        case NK::If: case NK::Try: return !n.other.empty() && leaves(n.body) && leaves(n.other);
+        case NK::If: case NK::Try: return n.clean ? leaves(n.body) : !n.other.empty() && leaves(n.body) && leaves(n.other);
         case NK::While: return !n.cond && !hasBreak(n.body);
         case NK::Switch: {
             bool other = false;
@@ -45,6 +45,23 @@ bool leaves(const Seq& s) {
     }
 }
 
+void Structurer::level(Seq& s) {
+    for (size_t i = 0; i < s.size(); ++i) {
+        level(s[i]->body);
+        level(s[i]->other);
+        for (auto& c : s[i]->cases) level(c.body);
+        if (s[i]->k != NK::Try || !leaves(s[i]->other)) continue;
+        Seq& in = s[i]->body;
+        size_t at = 0;
+        while (at < in.size() && in[at]->k == NK::Label) ++at;
+        if (at + 1 >= in.size() || in[at]->k != NK::Try) continue;
+        const Trap &out = f_.traps[(size_t)s[i]->st->target], &own = f_.traps[(size_t)in[at]->st->target];
+        if (!out.guard->cpp || !own.guard->cpp || out.guard->cleanup || own.guard->cleanup || out.guard->block != own.guard->block || out.parent != own.parent) continue;
+        s.insert(s.begin() + (ptrdiff_t)i + 1, std::make_move_iterator(in.begin() + (ptrdiff_t)at + 1), std::make_move_iterator(in.end()));
+        in.resize(at + 1);
+    }
+}
+
 Seq Structurer::run() {
     const int n = (int)f_.B.size();
     kids_.assign(n, {});
@@ -53,19 +70,27 @@ Seq Structurer::run() {
     alone_.assign(n, 0);
     for (int b : f_.traps.empty() ? std::vector<int>{} : f_.rpo) {
         if (!f_.B[b].succ.empty()) continue;
-        bool acts = false, mixed = false;
+        bool acts = false, calls = false, mixed = false, soft = true;
         for (const auto& s : f_.B[b].st) {
             acts |= s->k == SK::Call || s->k == SK::Store || s->k == SK::Asm;
-            const auto look = [&](const ExprPtr& e) { acts |= e->k == EK::Call || e->k == EK::Load; };
+            calls |= s->k == SK::Call || s->k == SK::Asm;
+            const auto look = [&](const ExprPtr& e) { acts |= e->k == EK::Call || e->k == EK::Load; calls |= e->k == EK::Call; };
             walk(s->e, look);
             walk(s->addr, look);
         }
-        for (int p : f_.B[b].pred) mixed |= f_.B[p].tries != f_.B[b].tries;
-        alone_[b] = acts && mixed;
+        for (int p : f_.B[b].pred) {
+            const std::vector<int>&one = f_.B[p].tries, &two = f_.B[b].tries;
+            mixed |= one != two;
+            std::vector<int> apart;
+            std::set_symmetric_difference(one.begin(), one.end(), two.begin(), two.end(), std::back_inserter(apart));
+            for (int g : apart) soft &= f_.traps[(size_t)g].guard->cleanup && f_.traps[(size_t)g].guard->cpp;
+        }
+        alone_[b] = (soft ? calls : acts) && mixed;
     }
     refs.assign(n, 0);
     for (int b : f_.rpo) if (b != f_.rpo[0]) kids_[f_.idom[b]].push_back(b);
     Seq out = gen(f_.rpo[0], -1, Ctx{});
+    if (!f_.traps.empty()) level(out);
     tidy(out, false);
     {
         std::vector<ExprPtr> known;
@@ -79,7 +104,7 @@ Seq Structurer::run() {
 
 bool Structurer::tiny(int b) const {
     const Block& x = f_.B[b];
-    if (!x.succ.empty() || alone_[b]) return false;
+    if (!x.succ.empty() || alone_[b] || x.joint) return false;
     if (x.term == Block::T::Ret) return x.st.size() <= 2;
     return x.st.size() == 1;
 }
@@ -131,7 +156,8 @@ void Structurer::body(int b, int next, const Ctx& c, Seq& out) {
         after.push_back(k);
     }
     std::sort(after.begin(), after.end(), [&](int p, int q) { return f_.rpoIdx[p] < f_.rpoIdx[q]; });
-    auto rank = [&](int k) { return !f_.B[k].succ.empty() ? 0 : f_.B[k].term == T::Ret ? 1 : 2; };
+    const bool gate = x.term == T::Branch && !x.st.empty() && isTry(*x.st.back());
+    auto rank = [&](int k) { return gate && f_.B[k].joint ? -1 : !f_.B[k].succ.empty() ? 0 : f_.B[k].term == T::Ret ? 1 : 2; };
     std::stable_sort(after.begin(), after.end(), [&](int p, int q) { return rank(p) < rank(q); });
     for (size_t i = after.size(); i-- > 0;)
         if (tiny(after[i]) && (i > 0 || next >= 0 || next == -2)) after.erase(after.begin() + i);
@@ -150,6 +176,7 @@ void Structurer::body(int b, int next, const Ctx& c, Seq& out) {
         auto n = node(trap ? NK::Try : NK::If);
         n->st = x.st.back().get();
         if (!trap) { n->tests.push_back(n->st); n->cond = x.st.back()->e; }
+        else if (const Trap& t = f_.traps[(size_t)n->st->target]; t.guard->cleanup && !t.called) n->clean = true;
         n->body = arm(b, x.succ[0], nx, c);
         n->other = arm(b, x.succ[1], nx, c);
         out.push_back(std::move(n));
@@ -451,6 +478,14 @@ void Structurer::toFor(Seq& s, std::vector<ExprPtr>& known) {
     known.resize(std::min(known.size(), base));
 }
 
+static void fall(Seq& s, int label) {
+    if (s.empty()) return;
+    Node& n = *s.back();
+    if (n.k == NK::Goto && n.label == label && s.size() > 1) { s.pop_back(); return; }
+    if (n.k == NK::Try && n.clean) fall(n.body, label);
+    if (n.k == NK::If) { fall(n.body, label); fall(n.other, label); }
+}
+
 void Structurer::tidy(Seq& s, bool) {
     std::fill(refs.begin(), refs.end(), 0);
     countRefs(s);
@@ -487,6 +522,14 @@ void Structurer::tidy(Seq& s, bool) {
                 go(n.body);
                 go(n.other);
                 if (n.body.empty()) { q.erase(q.begin() + i); --i; }
+                else if (n.clean && std::none_of(n.other.begin(), n.other.end(), [&](const auto& x) { return x->k != NK::Label || refs[x->label]; })) {
+                    Seq code = std::move(n.body);
+                    const size_t len = code.size();
+                    q.erase(q.begin() + i);
+                    splice(q, i, code);
+                    i += len;
+                    --i;
+                }
                 continue;
             }
             if (n.k == NK::While) {
@@ -524,7 +567,7 @@ void Structurer::tidy(Seq& s, bool) {
             q[i] = std::move(one[0]);
             if (!out) continue;
             size_t e = i + 1;
-            while (e < q.size() && !(q[e]->k == NK::Label)) {
+            while (e < q.size() && (q[e]->k != NK::Label || (q[i]->clean && !refs[q[e]->label]))) {
                 bool inner = false;
                 std::function<void(const Seq&)> look = [&](const Seq& z) {
                     for (auto& m : z) {
@@ -540,6 +583,7 @@ void Structurer::tidy(Seq& s, bool) {
             }
             q.erase(q.begin() + i + 1, q.begin() + e);
         }
+        for (size_t i = 0; i + 1 < q.size(); ++i) if (q[i]->k == NK::Try && q[i]->clean) for (size_t e = i + 1; e < q.size() && q[e]->k == NK::Label; ++e) fall(q[i]->body, q[e]->label);
     };
     go(s);
 }

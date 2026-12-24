@@ -14,6 +14,7 @@
 namespace velocity_dism::gui {
 
 static std::shared_mutex    g_reading;
+static std::mutex           g_turn;
 static std::mutex           g_callsMtx;
 static std::set<mcp::Call*> g_calls;
 static bool                 g_changing = false;
@@ -28,6 +29,7 @@ Change::Change() {
         g_changing = true;
         for (mcp::Call* c : g_calls) c->progress.stop = true;
     }
+    const std::lock_guard turn(g_turn);
     g_reading.lock();
 }
 
@@ -40,7 +42,10 @@ Change::~Change() {
 
 void programOpened() { ++g_programs; }
 u64  programsOpened() { return g_programs; }
-std::shared_lock<std::shared_mutex> holdProgram() { return std::shared_lock(g_reading); }
+std::shared_lock<std::shared_mutex> holdProgram() {
+    const std::lock_guard turn(g_turn);
+    return std::shared_lock(g_reading);
+}
 
 bool readProgram(const std::atomic<bool>& stop, const std::function<void()>& read) {
     while (!stop) {
@@ -108,7 +113,7 @@ public:
     void read(mcp::Call& call, const std::function<void(const mcp::Open&)>& f) override {
         while (!call.late()) {
             {
-                const std::shared_lock hold(g_reading);
+                const std::shared_lock hold = holdProgram();
                 if (!g.program || !g.listing) throw mcp::Error(closedReason());
                 {
                     const std::lock_guard lock(g_callsMtx);
@@ -200,6 +205,7 @@ static WindowHost  g_host;
 static mcp::Server g_server{g_host};
 McpSettings        mcpSettings;
 AnalysisSettings   analysisSettings;
+ViewSettings       viewSettings;
 static char        g_pluginSection;
 
 int threadsHere() { return std::max(2, (int)std::thread::hardware_concurrency()); }
@@ -232,7 +238,7 @@ void addSettings() {
     h.TypeName = "Velocity";
     h.TypeHash = ImHashStr(h.TypeName);
     h.ReadOpenFn = [](ImGuiContext*, ImGuiSettingsHandler*, const char* name) -> void* {
-        return !std::strcmp(name, "MCP") ? (void*)&mcpSettings : !std::strcmp(name, "Analysis") ? (void*)&analysisSettings : !std::strcmp(name, "Plugins") ? (void*)&g_pluginSection : !std::strcmp(name, "Debugger") ? (void*)&debugSettings : nullptr;
+        return !std::strcmp(name, "MCP") ? (void*)&mcpSettings : !std::strcmp(name, "Analysis") ? (void*)&analysisSettings : !std::strcmp(name, "Plugins") ? (void*)&g_pluginSection : !std::strcmp(name, "Debugger") ? (void*)&debugSettings : !std::strcmp(name, "View") ? (void*)&viewSettings : nullptr;
     };
     h.ReadLineFn = [](ImGuiContext*, ImGuiSettingsHandler*, void* of, const char* line) {
         int n = 0;
@@ -240,6 +246,10 @@ void addSettings() {
         if (of == &debugSettings) {
             if (std::sscanf(line, "StopAt=%d", &n) == 1 && n >= 0 && n < 3) debugSettings.stopAt = n;
             if (std::sscanf(line, "Exceptions=%d", &n) == 1) debugSettings.exceptions = n != 0;
+            return;
+        }
+        if (of == &viewSettings) {
+            if (std::sscanf(line, "Unwinds=%d", &n) == 1) viewSettings.unwinds = n != 0;
             return;
         }
         if (of == &analysisSettings) {
@@ -252,6 +262,7 @@ void addSettings() {
     h.WriteAllFn = [](ImGuiContext*, ImGuiSettingsHandler* own, ImGuiTextBuffer* out) {
         out->appendf("[%s][MCP]\nPort=%d\nAutostart=%d\n\n", own->TypeName, mcpSettings.port, mcpSettings.autostart ? 1 : 0);
         out->appendf("[%s][Analysis]\nThreads=%d\n\n", own->TypeName, analysisSettings.threads);
+        out->appendf("[%s][View]\nUnwinds=%d\n\n", own->TypeName, viewSettings.unwinds ? 1 : 0);
         out->appendf("[%s][Debugger]\nStopAt=%d\nExceptions=%d\n\n", own->TypeName, debugSettings.stopAt, debugSettings.exceptions ? 1 : 0);
         writePluginSettings(*out, own->TypeName);
     };

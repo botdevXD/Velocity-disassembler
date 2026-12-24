@@ -1,4 +1,5 @@
 #pragma once
+#include "image/Image.h"
 #include <optional>
 #include <string>
 
@@ -10,8 +11,8 @@ struct Signature {
     bool        member = false;
     bool        method = false;
 };
-std::optional<Signature> signatureOf(const char* symbol, bool macho);
+std::optional<Signature> signatureOf(const char* symbol, Format format);
 
-char returnOf(const char* symbol, bool macho);
+char returnOf(const char* symbol, Format format);
 
 }

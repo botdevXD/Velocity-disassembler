@@ -1,5 +1,7 @@
-import json, os, random, re, subprocess, sys
+import json, os, re, subprocess, sys
 from concurrent.futures import ThreadPoolExecutor
+sys.dont_write_bytecode = True
+from common import flat, invent
 
 here = os.path.dirname(os.path.abspath(__file__))
 tool, arch, work, options = os.path.abspath(sys.argv[1]), sys.argv[2], os.path.abspath(sys.argv[3]), sys.argv[4:]
@@ -14,37 +16,13 @@ else:
     json.dump(env, open(cache, 'w'))
 def run(cmd, **k): return subprocess.run(cmd, cwd=work, env=env, capture_output=True, text=True, errors='replace', timeout=100, **k)
 seed = next((int(o[7:]) for o in options if o.startswith('random=')), 0)
-given = next((o[7:] for o in options if o.startswith('source=')), '')
-options = [o for o in options if not o.startswith(('random=', 'source='))]
+given = next((os.path.abspath(o[7:]) for o in options if o.startswith('source=')), '')
+compile_only = 'compile' in options
+options = [o for o in options if not o.startswith(('random=', 'source=')) and o != 'compile']
 subject = given or os.path.join(here, 'subject.cpp')
 
-def invent(seed, functions):
-    r = random.Random(seed)
-    def value(): return r.choice(['a', 'r', 'a - 1', 'r + a', 'a + 1', '(r & 7)', str(r.randrange(6)), str(r.randrange(100))])
-    def thrower(): return f'x_throw({r.choice(["a", "a - 1", "a - 2", "a + 1", "r & 3", str(r.randrange(5))])})'
-    def body(depth, loop, tries):
-        out = []
-        for _ in range(r.randrange(1, 4)):
-            k = r.randrange(14)
-            if k < 3: out.append(f'r {r.choice(["=", "+=", "-=", "^="])} {value()};')
-            elif k < 5: out.append(f'x_note({value()});')
-            elif k < 7: out.append(f'r += {thrower()};' if r.random() < .5 else f'{thrower()};')
-            elif k < 9 and depth: out.append(f'if ({value()} {r.choice(["<", ">", "==", "!="])} {value()}) {{ {body(depth - 1, loop, tries)} }}' + (f' else {{ {body(depth - 1, loop, tries)} }}' if r.random() < .5 else ''))
-            elif k == 9 and depth and loop < 2:
-                v = 'ij'[loop]; out.append(f'for (int {v} = 0; {v} < {r.randrange(2, 5)}; ++{v}) {{ {body(depth - 1, loop + 1, tries)} }}')
-            elif k == 10 and loop and r.random() < .5: out.append(f'if (r > {r.randrange(60)}) {r.choice(["break", "continue"])};')
-            elif k == 11 and r.random() < .3: out.append(f'if (r == {value()}) return r + {r.randrange(9)};')
-            elif depth and tries < 3:
-                kinds = r.sample([('int v', 'r += v;'), r.choice([('const Error& e', 'r += e.code;'), ('Error e', 'r ^= e.code + e.extra;')]), ('const char* s', 'r += s[0];'), ('const std::exception&', 'r += 5;')], r.randrange(0, 3))
-                kinds = sorted(kinds, key=lambda x: x[0]) + ([('...', '')] if r.random() < .7 or not kinds else [])
-                out.append(f'try {{ {body(depth - 1, loop, tries + 1)} }}' + ''.join(f' catch ({t}) {{ {use} {body(depth - 1, loop, tries + 1)} {"throw;" if r.random() < .08 else ""} }}' for t, use in kinds))
-            else: out.append(f'x_note({value()});')
-        return ' '.join(out)
-    head = open(subject, encoding='utf-8').read().split('T t_flag')[0]
-    return head + ''.join(f'T t_r{i}(int a, int* p) {{ int r = {r.randrange(9)}; {body(4, 0, 0)} try {{ {body(3, 0, 1)} }} catch (...) {{ x_note(r); r += 100; }} x_note(r); return r; }}\n' for i in range(functions))
-
 if seed:
-    text = invent(seed, 24)
+    text = invent(subject, seed, 24, True)
     subject = os.path.join(work, 'subject.cpp')
     open(subject, 'w', encoding='utf-8', newline='\n').write(text)
 clang = 'clang' in options
@@ -52,6 +30,9 @@ compiler = f'"C:\\Program Files\\LLVM\\bin\\clang-cl.exe" {"-m64" if arch == "x6
 flags = ' '.join(o for o in options if o != 'clang') or '/O2'
 r = run(f'{compiler} /nologo {flags} /LD /MD /GS- /EHs "{subject}" /Fe:subject.dll', shell=True)
 if r.returncode: sys.exit(r.stdout + r.stderr)
+if clang and seed:
+    r = run(f'cl /nologo /Od /LD /MD /GS- /EHs "{subject}" /Fe:plain.dll /Fo:plain.obj', shell=True)
+    if r.returncode: sys.exit(r.stdout + r.stderr)
 names = re.findall(r'(?m)^T (t_\w+)\(', open(subject, encoding='utf-8').read())
 r = run([tool, 'subject.dll', '--decompile-exports'])
 open(os.path.join(work, 'raw.txt'), 'w').write(r.stdout + r.stderr)
@@ -72,6 +53,20 @@ def kind(text):
     if re.sub(r'\s', '', plain) == 'char*': return '".PEAD"' if arch == 'x64' else '".PAD"', into, False
     return '"' + KINDS.get(plain, plain) + '"', into, ref
 
+def early(rows):
+    out, i = [], 0
+    while i < len(rows):
+        m = re.match(r'^(\s*)__try$', rows[i])
+        end = next(k for k in range(i + 1, len(rows)) if rows[k] == m[1] + '}') if m else 0
+        if not m or not rows[end + 1].startswith(m[1] + '__finally // '): out.append(rows[i]); i += 1; continue
+        last = next(k for k in range(end + 2, len(rows)) if rows[k] == m[1] + '}')
+        body = [x.replace('AbnormalTermination()', '1') for x in rows[end + 2:last + 1]]
+        out.append(rows[i])
+        for x in early(rows[i + 1:end + 1]): out += body if x.strip() == '_local_unwind();' else [x]
+        out += [rows[end + 1]] + early(rows[end + 2:last + 1])
+        i = last + 1
+    return out
+
 def convert(rows, slots=None):
     out, i = [], 0
     if slots is None:
@@ -80,6 +75,12 @@ def convert(rows, slots=None):
             if m := re.match(r'^  .*?\b(v\d+); // \[\w+([+-][0-9A-F]+)h\]', r): slots[int(m[2], 16)] = m[1]
     second = lambda v: next((slots[at + 4] for at, name in slots.items() if name == v and at + 4 in slots), None)
     while i < len(rows):
+        if m := re.match(r'^(\s*)(__wind|__unwind|__finally // .*)$', rows[i]):
+            if m[2] == '__wind': out.append(m[1] + '__try'); i += 1; continue
+            end = next(k for k in range(i + 1, len(rows)) if rows[k] == m[1] + '}')
+            out.append(f"{m[1]}__except ( anything(GetExceptionInformation(), {int(m[2] == '__unwind')}) )")
+            inner = [x.replace('AbnormalTermination()', '1') for x in convert(rows[i + 1:end], slots)]
+            out += [inner[0], m[1] + '  __int64 kept_[32]; keep(kept_);'] + inner[1:] + [m[1] + '  again(kept_);', m[1] + '}']; i = end + 1; continue
         m = re.match(r'^(\s*)catch \( (.*) \)$', rows[i])
         if not m: out.append(re.sub(r'^(\s*)try$', r'\1__try', rows[i])); i += 1; continue
         pad, clauses = m[1], []
@@ -89,7 +90,7 @@ def convert(rows, slots=None):
         types = ', '.join(c[0][0] for c in clauses); into = ', '.join(f'(void*)&{c[0][1]}' if c[0][1] else '0' for c in clauses)
         sizes = ', '.join('-1' if c[0][2] else f'(int)sizeof({c[0][1]})' if c[0][1] else '0' for c in clauses)
         out.append(f'{pad}__except ( seen(GetExceptionInformation(), {len(clauses)}, (const char*[]){{{types}}}, (void*[]){{{into}}}, (int[]){{{sizes}}}) )')
-        out.append(pad + '{'); out.append(pad + '  int which_ = g_which;')
+        out.append(pad + '{'); out.append(pad + '  int which_ = g_which; __int64 kept_[32]; keep(kept_);')
         for k, (what, body) in enumerate(clauses):
             out.append(f'{pad}  if ( which_ == {k + 1} )')
             if 'Error' in what[0] and not what[2] and (more := second(what[1])): body = [body[0], f'{pad}    {more} = part(1);'] + body[1:]
@@ -98,18 +99,20 @@ def convert(rows, slots=None):
     return out
 
 shared = os.path.join(os.path.dirname(here), 'roundtrip', 'defs.h').replace('\\', '/')
-head = f'#include <windows.h>\n#include "{shared}"\nextern _BYTE* g_delta; extern int g_which; int seen(void*, int, const char**, void**, const int*); void again(void); int part(int);\nextern void *p_note, *p_throw, *p_touch; extern int *p_log, *p_total;\n'
-head += '#define x_note(v) ((int(*)(int))p_note)((int)(v))\n#define x_throw(v) ((int(*)(int))p_throw)((int)(v))\n#define x_touch(v) ((int(*)(int*))p_touch)((int*)(v))\n#define g_log p_log\n#define g_count (*p_total)\n'
+head = f'#include <windows.h>\n#include "{shared}"\nextern _BYTE* g_delta; extern int g_which; int seen(void*, int, const char**, void**, const int*); void keep(void*); void again(const void*); extern char kept_[]; int anything(void*, int); int part(int);\nextern void *p_note, *p_throw, *p_touch, *p_open, *p_close; extern int *p_log, *p_total;\n'
+head += '#define x_note(v) ((int(*)(int))p_note)((int)(v))\n#define x_throw(v) ((int(*)(int))p_throw)((int)(v))\n#define x_touch(v) ((int(*)(int*))p_touch)((int*)(v))\n#define x_open(p, v) ((int(*)(int*, int))p_open)((int*)(p), (int)(v))\n#define x_close(p) ((int(*)(int*))p_close)((int*)(p))\n#define g_log p_log\n#define g_count (*p_total)\n'
 good = []
 for n in names:
     if n not in funcs: continue
-    body = '\n'.join(convert(funcs[n].splitlines()))
+    rows = funcs[n].splitlines()
+    body = '\n'.join(flat(convert(early(rows))))
     body = body.replace('NtCurrentTeb()->NtTib.ExceptionList', '0')
-    body = re.sub(r'\b(\w*_?CxxThrowException|sub_[0-9A-F]+)\(0(LL)?, 0(LL)?\);', 'again();', body)
+    body = re.sub(r'\b(\w*_?CxxThrowException|sub_[0-9A-F]+)\(0(LL)?, 0(LL)?\);', 'again(kept_);', body)
     body = re.sub(r'\b\w+!', '', body)
     text = head
     for k, va in set(re.findall(r'\b(byte|word|dword|qword|unk|off)_([0-9A-F]+)\b', body)): text += f'#define {k}_{va} (*({dict(byte="_BYTE", unk="_BYTE", word="_WORD", dword="_DWORD", qword="__int64", off="__int64")[k]}*)(g_delta + 0x{va}))\n'
     for m in set(re.findall(r'\bsub_([0-9A-F]+)\b(?!\()', body)): text += f'#define sub_{m} ((__int64)(g_delta + 0x{m}))\n'
+    for m in set(re.findall(r'\bsub_([0-9A-F]+)\(', body)): text += f'#define sub_{m}(...) ((__int64(*)())(g_delta + 0x{m}))(__VA_ARGS__)\n'
     filters = re.findall(r'__except \( ((?:sub|loc)_[0-9A-F]+)\(', body)
     for k, m in enumerate(dict.fromkeys(filters)): text += f'#define {m}(x) (((EXCEPTION_POINTERS*)(x))->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && {"(int)a1 > 2" if n == "t_two" and not k else "1"})\n'
     open(os.path.join(work, f'd_{n}.c'), 'w').write(text + body.replace(n + '(', 'D_' + n + '(', 1))
@@ -118,6 +121,7 @@ broken = {}
 for m in re.finditer(r'd_(\w+)\.c\((\d+)\): (?:fatal )?error ([^\n]*)', r.stdout): broken.setdefault(m[1], f'line {m[2]}: {m[3]}')
 for n, why in broken.items(): print(f'  {n}: {why}')
 good = [n for n in names if n in funcs and n not in broken]
+if compile_only: print(f'{arch} {" ".join(sys.argv[4:])}: {len(good)} of {len(names)} compile'); sys.exit(len(good) != len(names))
 with open(os.path.join(work, 'names.inc'), 'w') as f:
     f.write('extern "C" {\n' + ''.join(f'void D_{n}(void);\n' for n in good) + '}\nstruct Entry { const char* name; void* f; };\nstatic const Entry kEntries[] = {' + ', '.join(f'{{"{n}", {"(void*)&D_" + n if n in good else "nullptr"}}}' for n in names) + f'}};\nstatic const unsigned long long kBase = 0x{base:X}ull;\n')
 r = run(f'cl /nologo /O2 /EHa- /MT /std:c++17 /I. "{os.path.join(here, "check.cpp")}" ' + ' '.join(f'd_{n}.obj' for n in good) + ' /Fe:check.exe', shell=True)

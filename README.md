@@ -1,13 +1,15 @@
 # Velocity Dism
 
-A disassembler and decompiler for Windows and Intel Mac programs, written in C++20. It runs on Windows and Linux. It opens 32-bit and 64-bit binaries, finds the functions, and shows them as a graph, as a listing of the whole image, or as C pseudocode.
+A disassembler and decompiler for Windows, Linux and Intel Mac programs, written in C++20. It runs on Windows and Linux. It opens 32-bit and 64-bit binaries, finds the functions, and shows them as a graph, as a listing of the whole image, or as C pseudocode.
 
 You get two programs:
 
 | Program | What it is |
 | --- | --- |
-| `velocity_dism.exe` | The app |
-| `velocity_dism_cli.exe` | The same engine for the command line and scripts |
+| `velocity_dism.exe (if built for Windows Variant)` | The app |
+| `velocity_dism_cli.exe (if built for Windows Variant)` | The same engine for the command line and scripts |
+| `velocity_dism (if built for Linux)` | The app |
+| `velocity_dism_cli (if built for  Linux)` | The same engine for the command line and scripts |
 
 On Linux they have the same names without `.exe`.
 
@@ -16,6 +18,7 @@ On Linux they have the same names without `.exe`.
 **Files**
 
 - Windows PE files (`.exe`, `.dll`), 32-bit and 64-bit
+- Linux ELF files (programs and `.so` libraries, with or without symbols), 32-bit and 64-bit
 - Mac Mach-O files (programs, `.dylib`, universal files) with Intel code
 - PDB files: names, types, parameters and structures from the debug information. The app offers the matching PDB when it finds one
 - Databases (`.veldb`) that keep your names, comments, the base address, the PDB and the program itself in one file
@@ -27,7 +30,8 @@ On Linux they have the same names without `.exe`.
 - Pseudocode with typed variables, strings, global names, structure offsets, loops and `switch`
 - Up to three views side by side, with panels you can dock where you like. The linear view and the pseudocode follow each other's cursor
 - Line numbers in the pseudocode
-- `try`/`catch` and `__try`/`__except` in Windows programs, with the code of the handlers and the type they catch
+- `try`/`catch` in Windows, Mac and Linux programs, and `__try`/`__except`/`__finally` in Windows programs, with the code of the handlers and the type they catch
+- Object unwinding: the destructors that only run when an exception passes, as `__wind { ... } __unwind { ... }` like in IDA. Turn it off with **View > Show object unwinding**, or with `--no-unwinds` on the command line
 - Panels for functions, imports, exports, strings, C++ class names from RTTI, segments, references, raw bytes and the structures a function uses
 
 **Working in it**
@@ -46,7 +50,7 @@ On Linux they have the same names without `.exe`.
 - Fake code in obfuscated programs is found and left out: jumps whose condition always has the same result, jumps over junk bytes, and code that could never run. The junk stays visible as data in the listing
 - Functions with more than 6,000 instructions are decompiled in the background, so the window stays usable
 - C++ names are demangled
-- C++ classes are read from RTTI: vftables, type descriptors, base classes and thrown types get their names without a PDB, and every field is labelled. Mac programs get their type info and vtables named the same way
+- C++ classes are read from RTTI: vftables, type descriptors, base classes and thrown types get their names without a PDB, and every field is labelled. Linux and Mac programs get their type info and vtables named the same way
 - Export all pseudocode to a `.c` file or the whole disassembly to a text file
 
 **Debugger** (Windows only)
@@ -211,6 +215,7 @@ velocity_dism_cli.exe program.exe --decompile 0x140001000
 | `--funcs N` | List the top N functions |
 | `--disasm 0xVA` | Disassembly of a function, by block |
 | `--decompile 0xVA` | Pseudocode of a function |
+| `--no-unwinds` | Leave out the code that only runs for exceptions: destructors and `__finally` |
 | `--xrefs 0xVA` | References to an address |
 | `--rtti` | Names that come from RTTI |
 | `--strings TEXT N` | Strings that contain a text |
@@ -249,13 +254,15 @@ There are 29 tools:
 
 - x86 and x86-64 only. Files with nothing but ARM code are refused with a message
 - 32-bit Mac programs are read, but this is not tested
-- Linux programs (ELF) can't be opened yet
+- Linux kernel modules, object files (`.o`), core dumps and x32 programs can't be opened. Debug information in Linux programs (DWARF) is not read, so names come from the symbols and there are no types
 - The debugger only works on Windows. It runs Windows programs on this PC only, and the 32-bit version of the app can only debug 32-bit programs. It doesn't hide: a program that looks for a debugger finds one
 - No patching of files, no scripting, and types can't be edited by hand
 - Big programs need memory: one of 160 MB takes about 2.3 GB while it loads
 - A function is analyzed up to 300,000 instructions. The pseudocode says so when the rest is missing
 - Pseudocode is a reconstruction. Check it against the disassembly when a detail matters
-- `try`/`catch` is not shown for Mac programs yet, and `__finally` blocks and the destructors that run while an exception passes are not shown anywhere
+- In 64-bit Windows programs the compiler puts a second copy of a `__finally` block on the normal path. The pseudocode shows both, with a note next to the `__finally`
+- `_local_unwind();` marks a `return`, `break` or `goto` that leaves a `__try` early and runs its `__finally` block first
+- With several `try` blocks inside each other, a handler can end up behind a `goto` instead of inside its `catch`
 - Code that a compiler moved out of or into a `try` can end up on the wrong side of its brace when the call there cannot throw
 
 ## Source
@@ -263,7 +270,7 @@ There are 29 tools:
 | Folder | Holds |
 | --- | --- |
 | `src/core` | Threads, JSON, name decoding, compression |
-| `src/pe`, `src/macho`, `src/image` | Reading program files |
+| `src/pe`, `src/elf`, `src/macho`, `src/image` | Reading program files |
 | `src/debug` | Reading PDB files |
 | `src/disasm` | Decoding instructions with Zydis |
 | `src/analysis` | Functions, references, strings, search, databases |
@@ -307,7 +314,7 @@ This one compiles random C code and checks that every block of it shows up in th
 python tests/keeps/run.py build/bin/Release/velocity_dism_cli.exe 2 cl.exe
 ```
 
-This one does the same as the round trip for functions with `try`/`catch` and `__try`/`__except`. The options at the end go to the compiler, `clang` uses clang-cl instead, and `random=5` tests invented functions instead of the fixed ones:
+This one does the same as the round trip for functions with `try`/`catch` and `__try`/`__except`. The options at the end go to the compiler, `clang` uses clang-cl instead, `random=5` tests invented functions instead of the fixed ones, and `source=tests/exceptions/unwind.cpp` tests destructors and `__finally`:
 
 ```powershell
 python tests/exceptions/run.py build/bin/Release/velocity_dism_cli.exe x64 build/exceptions /O2
@@ -351,5 +358,14 @@ build/bin/Release/same_check.exe build/bin/Release/velocity_dism.exe
 ```
 
 On Linux, `gui_check`, `graph_check`, `codeview_check`, `search_check`, `constants_check`, `rebase_check`, `lines_check` and `tests/mcp/run.py` work the same way.
+
+These three are only for Linux. The first compares what is read from Linux programs with `readelf` and `objdump`, and takes files and folders. The second does the round trip from above with GCC. The third does the same for functions with `try`/`catch` and destructors, where `source=subject` and `random=5` test other functions. The options at the end go to the compiler, `-m32 -O2` tests 32-bit code:
+
+```bash
+cmake --build build --target macho_dump velocity_dism_cli
+python3 tests/elf/run.py build/bin/macho_dump build/bin/velocity_dism
+python3 tests/elf/roundtrip.py build/bin/velocity_dism_cli build/roundtrip -O2
+python3 tests/elf/exceptions.py build/bin/velocity_dism_cli build/exceptions -O2
+```
 
 The scripts in `tests/pdb`, `tests/macho` and `tests/rtti` also need LLVM in `C:\Program Files\LLVM`.

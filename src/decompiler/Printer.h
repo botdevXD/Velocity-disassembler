@@ -88,6 +88,8 @@ private:
     Text castExpr(const ir::ExprPtr& e, Hint h, int trunc);
     Text call(const ir::ExprPtr& e, bool wantsResult);
     Text pointed(Text x, char kind) const;
+    std::optional<Text> shortText(const ir::ExprPtr& e) const;
+    std::string textKinds(const ir::ExprPtr& format) const;
     Text cast(Text x, const std::string& type, CType t) const;
     Text into(const ir::ExprPtr& e, const CType& to);
     Text stackRef(i64 off);
