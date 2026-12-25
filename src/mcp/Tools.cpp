@@ -9,6 +9,7 @@
 #include <regex>
 #include <set>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace velocity_dism::mcp {
 
@@ -175,8 +176,10 @@ static std::optional<VA> wordAddress(const Open& o, const std::string& w) {
     if (const auto va = o.program.named(w)) return va;
     const size_t at = w.rfind('_');
     if (at == std::string::npos || w.compare(0, 6, "LABEL_") == 0 || at + 1 == w.size() || w.find_first_not_of("0123456789ABCDEF", at + 1) != std::string::npos) return std::nullopt;
+    static const std::unordered_set<std::string> kKinds = {"sub", "loc", "locret", "byte", "word", "dword", "qword", "tbyte", "xmmword", "ymmword", "zmmword", "unk", "off", "flt", "dbl", "stru", "str", "asc"};
     const VA va = std::strtoull(w.c_str() + at + 1, nullptr, 16);
     if (!o.image.vaInImage(va)) return std::nullopt;
+    if (!kKinds.count(w.substr(0, at)) && unmarked(o.program.nameForVA(va)) != w && nameOf(o, va) != w) return std::nullopt;
     return unmarked(o.program.nameForVA(va)) == w || nameOf(o, va) == w || o.program.isFunctionStart(va) || w.compare(0, 4, "sub_") != 0 ? std::optional<VA>(va) : std::nullopt;
 }
 

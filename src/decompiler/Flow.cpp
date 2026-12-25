@@ -4,6 +4,7 @@
 #include "core/Demangle.h"
 #include "debug/CodeView.h"
 #include <algorithm>
+#include <bit>
 #include <cctype>
 #include <climits>
 #include <cmath>
@@ -53,6 +54,7 @@ static bool isTerm(const Stmt& s) { return s.k == SK::Branch || s.k == SK::Switc
 
 Flow::Flow(const analysis::Program& p, const analysis::Function& f, const std::atomic<bool>* stop, bool unwinds)
     : prog(p), fn(f), abi(analysis::abiOf(*p.image())), ptr(p.image()->is64() ? 8 : 4), x64(p.image()->is64()), proto(protoOf(p, f)), types(p), unwinds_(unwinds), stop_(stop) {
+    if (!proto && !x64) ownXmm_ = xmmTaken(fn);
     if (!proto) { regs_ = placesOf(fn, true); return; }
     for (const Param& q : proto->params) regs_.push_back({q.loc, -1, q.off, q.w, q.fp});
 }
@@ -60,9 +62,9 @@ Flow::Flow(const analysis::Program& p, const analysis::Function& f, const std::a
 void Flow::run() {
     static constexpr void (Flow::*kSteps[])() = {
         &Flow::build, &Flow::computeGraph, &Flow::floatResults, &Flow::hoistFlagLoads, &Flow::stackPass, &Flow::splitReturns,
-        &Flow::buildSsa, &Flow::indexStmts, &Flow::dropKept, &Flow::webs, &Flow::findWideReturn, &Flow::propagate,
+        &Flow::buildSsa, &Flow::indexStmts, &Flow::findReads, &Flow::dropKept, &Flow::webs, &Flow::findWideReturn, &Flow::propagate,
         &Flow::mergePhis, &Flow::trimArgs, &Flow::decideReturn, &Flow::demand, &Flow::propagate,
-        &Flow::recoverDivision, &Flow::demand, &Flow::inlineSingle, &Flow::propagate, &Flow::demand,
+        &Flow::recoverDivision, &Flow::demand, &Flow::inlineSingle, &Flow::lanes, &Flow::propagate, &Flow::demand,
         &Flow::recoverDivision, &Flow::demand, &Flow::inlineSingle, &Flow::joinCopies, &Flow::leaveSsa, &Flow::dropUnused,
         &Flow::simplifyGraph, &Flow::dropUnused, &Flow::dropThrows, &Flow::simplifyGraph, &Flow::findSwitches, &Flow::liftSets, &Flow::shape};
     for (const auto step : kSteps) { check(); (this->*step)(); }
@@ -105,6 +107,7 @@ bool Flow::prepareCall(Stmt& s) const {
         else if (kind) { s.def = -1; s.clob.push_back(kRax); }
     }
     if (!f) return true;
+    if (!x64 && !p && xmmTaken(*f)) real(std::min(laneTaken(*f, kXmm0), 8));
     if (p) {
             if (!p->retW && s.def == kRax) { s.def = -1; s.clob.push_back(kRax); }
             else if (p->retFp && x64 && s.def == kRax) real(p->retW);
@@ -401,7 +404,7 @@ void Flow::emit(const analysis::Function& f, Lifter& lifter, const std::vector<c
         if (x64 && f.entry == fn.entry) for (int r = 0; r < 32; ++r) if (fn.outMask >> r & 1) B[b].st.push_back(giveReg(r, ea));
         auto r = stmt(SK::Ret, ea);
         r->e = proto && proto->retW && !proto->retFp && proto->retW < ptr ? mkVar(kRax, proto->retW) : softVar(kRax, ptr);
-        r->addr = x64 ? proto && proto->retFp ? mkVar(kXmm0, proto->retW, true) : softVar(kXmm0, 8, true) : mkIntrin("", {st0 ? st0 : mkConst(0, 4), mkVar(kRdx, 4)}, 4);
+        r->addr = x64 ? proto && proto->retFp ? mkVar(kXmm0, proto->retW, true) : softVar(kXmm0, 8, true) : mkIntrin("", {ownXmm_ ? mkVar(kXmm0, 8, true) : st0 ? st0 : mkConst(0, 4), mkVar(kRdx, 4)}, 4);
         B[b].st.push_back(std::move(r));
         B[b].term = T::Ret;
     };
@@ -482,7 +485,7 @@ void Flow::emit(const analysis::Function& f, Lifter& lifter, const std::vector<c
                 break;
             }
             if (s->k == SK::Ret && leave && leave(cur, s->ea)) { done = true; break; }
-            if (s->k == SK::Ret) { floatRet_ |= s->addr != nullptr; ret(cur, s->ea, s->addr); done = true; break; }
+            if (s->k == SK::Ret) { floatRet_ |= s->addr != nullptr || ownXmm_; ret(cur, s->ea, s->addr); done = true; break; }
             if (s->k == SK::Call && !prepareCall(*s)) continue;
             if (s->k == SK::Call) {
                 VA t = s->e->target;
@@ -2218,15 +2221,39 @@ int Flow::floatTaken(const Stmt& s, int before) const {
     if (!f || import || f->fixedArgs >= 0) return 0;
     const auto places = placesOf(*f, false);
     if (std::none_of(places.begin(), places.end(), [](const Place& q) { return q.loc == kXmm0; })) return 0;
+    return laneTaken(*f, kXmm0);
+}
+
+int Flow::laneTaken(const analysis::Function& f, int loc) const {
+    const auto [it, fresh] = lanes_.try_emplace({f.entry, loc}, 16);
+    if (!fresh) return it->second;
     disasm::Disassembler dis(prog.image()->bitness());
     ZydisDecodedInstruction d;
     ZydisDecodedOperand o[ZYDIS_MAX_OPERAND_COUNT];
-    for (size_t i = 0; i < f->insns.size() && i < 64; ++i) {
-        if (!dis.reDecode(f->insns[i], d, o)) break;
+    int reg = loc;
+    for (size_t i = 0; i < f.insns.size() && i < 64; ++i) {
+        const auto& in = f.insns[i];
+        if (!dis.reDecode(in, d, o)) break;
+        const ZydisRegister r = static_cast<ZydisRegister>(ZYDIS_REGISTER_XMM0 + (reg - kXmm0));
         for (int k = 0; k < d.operand_count_visible; ++k) {
-            if (o[k].type != ZYDIS_OPERAND_TYPE_REGISTER || o[k].reg.value != ZYDIS_REGISTER_XMM0 || !(o[k].actions & ZYDIS_OPERAND_ACTION_MASK_READ)) continue;
-            return o[k].element_count == 1 || o[k].element_size * 2 > o[k].size ? o[k].element_size / 8 : 16;
+            if (o[k].type != ZYDIS_OPERAND_TYPE_REGISTER || o[k].reg.value != r || !(o[k].actions & ZYDIS_OPERAND_ACTION_MASK_READ)) continue;
+            switch (d.mnemonic) {
+                case ZYDIS_MNEMONIC_CVTPS2PD: case ZYDIS_MNEMONIC_UNPCKLPS: return it->second = 4;
+                case ZYDIS_MNEMONIC_CVTPD2PS: case ZYDIS_MNEMONIC_UNPCKLPD: case ZYDIS_MNEMONIC_MOVDDUP: return it->second = 8;
+                case ZYDIS_MNEMONIC_XORPS: case ZYDIS_MNEMONIC_XORPD: case ZYDIS_MNEMONIC_ANDPS: case ZYDIS_MNEMONIC_ANDPD:
+                    if (o[1].type == ZYDIS_OPERAND_TYPE_MEMORY && o[1].mem.base == ZYDIS_REGISTER_RIP)
+                        if (const int w = prog.image()->signLane(in.address + in.length + (u64)o[1].mem.disp.value, d.mnemonic == ZYDIS_MNEMONIC_XORPS || d.mnemonic == ZYDIS_MNEMONIC_XORPD)) return it->second = w;
+                    return 16;
+                case ZYDIS_MNEMONIC_MOVAPS: case ZYDIS_MNEMONIC_MOVAPD: case ZYDIS_MNEMONIC_MOVDQA: case ZYDIS_MNEMONIC_MOVUPS:
+                    if (o[0].type != ZYDIS_OPERAND_TYPE_REGISTER) return 16;
+                    reg = kXmm0 + (int)(o[0].reg.value - ZYDIS_REGISTER_XMM0);
+                    k = ZYDIS_MAX_OPERAND_COUNT;
+                    continue;
+                default: break;
+            }
+            return it->second = o[k].element_count == 1 || o[k].element_size * 2 > o[k].size ? o[k].element_size / 8 : 16;
         }
+        if (in.isCall() && !(x64 && !abi.sysv && reg >= kXmm0 + 6)) break;
     }
     return 16;
 }
@@ -2264,7 +2291,7 @@ void Flow::floatResults() {
             const auto hits = [&](int loc) { return s.def == loc || std::find(s.clob.begin(), s.clob.end(), loc) != s.clob.end(); };
             if (hits(kXmm0)) {
                 if (call && !s.noret && (s.def == kRax || s.def < 0)) {
-                    const int w = l.rax && s.def == kRax ? 0 : l.vec ? l.vec : given(s);
+                    const int own = l.rax && s.def == kRax ? 0 : given(s), w = l.rax && s.def == kRax ? 0 : own ? own : l.vec;
                     if (w && w < 16) found[&s] = w; else found.erase(&s);
                 }
                 l.vec = 0;
@@ -2402,6 +2429,19 @@ void Flow::transfer(int b, State& s, bool rewrite) {
             }
             if (rewrite && !B[b].apart && x.def == kRsp && n.k == 1 && (x64 || (b == entry_ && lastCall < 0))) minSp = std::min(minSp, n.v);
             if (rewrite && !B[b].apart && x.def == kRbp && n.k == 1 && !hasFrame) { hasFrame = true; frameOff = n.v; }
+            if (x.pops && s[kRsp].k == 1) {
+                pushes = std::max(0, pushes - x.pops);
+                own = std::max(0, own - x.pops);
+                for (int k = 0; k < x.pops; ++k) { const i64 at = s[kRsp].v + 4 * k; stored.erase(at); near.erase(at); given.erase(at); }
+            }
+            if (!x64 && x.def == kRsp && !x.pops && n.k == 1 && s[kRsp].k == 1 && n.v > s[kRsp].v && pushes != INT_MAX) {
+                const int up = static_cast<int>(std::min<i64>((n.v - s[kRsp].v) / 4, INT_MAX));
+                pushes = std::max(0, pushes - up);
+                own = std::max(0, own - up);
+                stored.erase(stored.begin(), stored.lower_bound(n.v));
+                near.erase(near.begin(), near.lower_bound(n.v));
+                given.erase(given.begin(), given.lower_bound(n.v));
+            }
             s[x.def] = n;
             written |= 1u << x.def;
         } else if (x.k == SK::Store && a->k == EK::StackAddr) {
@@ -2461,6 +2501,7 @@ void Flow::transfer(int b, State& s, bool rewrite) {
                 else if (!x64) {
                     if (f->retPop) ci.stack = f->retPop / 4;
                     if (!f->retPop && fix > 0) ci.stack = std::max(ci.stack, std::min<int>((int)fix / 4, pushes));
+                    if (prog.image()->isUnix() && f->stackArgs && s[kRsp].k == 1) while (ci.stack > f->stackArgs && !stored.count(s[kRsp].v + 4 * (ci.stack - 1))) --ci.stack;
                     if (f->noreturn && !ci.stack && s[kRsp].k == 1) while (ci.stack < (own ? own : 16) && near.count(s[kRsp].v + 4 * ci.stack)) ++ci.stack;
                     pops = f->retPop;
                 }
@@ -2758,12 +2799,14 @@ void Flow::collectSlots() {
         if (e->k == EK::Load && e->a[0]->k == EK::StackAddr) {
             note((i64)e->a[0]->imm, e->w);
             loaded_[(i64)e->a[0]->imm] = true;
+            if (e->fp && e->w == 8) realSlots_.insert((i64)e->a[0]->imm);
             return;
         }
         if (e->k == EK::StackAddr && flags) return;
         if (e->k == EK::StackAddr) { taken_.insert((i64)e->imm); bare_.insert((i64)e->imm); return; }
         if (e->k == EK::Bin && e->op == Op::Add && e->a[0]->k == EK::StackAddr && e->a[1]->k != EK::Const) {
             taken_.insert((i64)e->a[0]->imm);
+            indexed_.insert((i64)e->a[0]->imm);
             scan(e->a[1]);
             return;
         }
@@ -2773,8 +2816,10 @@ void Flow::collectSlots() {
     eachStmt([&](Stmt& s, int) {
         if (s.k == SK::Assign && (s.def < 16 || asides_.count(s.def)) && s.e->k == EK::StackAddr) return;
         flags = s.k == SK::Assign && s.def == kFlags;
-        if (s.k == SK::Store && s.addr->k == EK::StackAddr) note((i64)s.addr->imm, s.w);
-        else scan(s.addr);
+        if (s.k == SK::Store && s.addr->k == EK::StackAddr) {
+            note((i64)s.addr->imm, s.w);
+            if (s.e->fp && s.w == 8) realSlots_.insert((i64)s.addr->imm);
+        } else scan(s.addr);
         scan(s.e);
     });
     for (const auto& [call, c] : calls_) {
@@ -2793,9 +2838,55 @@ void Flow::collectSlots() {
         if (c.typed) { for (const Place& q : c.args) if (q.loc < 0) for (int i = 0; i < q.w; i += ptr) pass(c.sp + q.off + i); }
         else for (int k = 0; k < c.stack; ++k) pass(c.sp + abi.firstStack + ptr * k);
     }
+    std::map<i64, i64> filled;
+    std::set<i64> wiped;
+    for (int b : rpo) {
+        const auto& st = B[b].st;
+        for (size_t i = 0; i < st.size(); ++i) {
+            const Stmt& s = *st[i];
+            if (!s.dead && s.k == SK::Store && s.w == 16 && s.addr->k == EK::StackAddr && isZeroAt(st, i, s.e)) wiped.insert((i64)s.addr->imm);
+            if (s.dead || s.k != SK::Call || s.e->k != EK::Intrin || s.e->a.size() != 3 || s.e->a[0]->k != EK::StackAddr) continue;
+            const std::string& n = s.e->name;
+            const int each = n == "memset32" ? 4 : n == "memset64" ? 8 : n == "memset16" ? 2 : n == "memset" ? 1 : 0;
+            if (!each) continue;
+            ExprPtr count = s.e->a[2];
+            for (size_t k = i; count->k == EK::Var && k-- > 0;) {
+                if (std::find(st[k]->clob.begin(), st[k]->clob.end(), count->var) != st[k]->clob.end()) break;
+                if (st[k]->dead || st[k]->def != count->var) continue;
+                if (st[k]->k == SK::Assign) count = simplify(clone(st[k]->e));
+                break;
+            }
+            if (count->k == EK::Const && count->imm && count->imm < 0x100000) { i64& size = filled[(i64)s.e->a[0]->imm]; size = std::max(size, (i64)count->imm * each); }
+        }
+    }
+    std::vector<i64> parts;
+    for (const auto& [off, s] : slots) {
+        if (off < abi.firstStack || !((off - abi.firstStack) % ptr) || s.w >= ptr) continue;
+        const i64 whole = off - (off - abi.firstStack) % ptr;
+        const auto own = slots.find(whole);
+        if (off + s.w > whole + ptr || (own != slots.end() && whole + own->second.w > off) || argIndexOfSlot(whole) < 0) continue;
+        const auto before = slots.lower_bound(whole);
+        if (before == slots.begin() || std::prev(before)->first + std::prev(before)->second.w <= whole) parts.push_back(whole);
+    }
+    for (const i64 off : parts) note(off, ptr);
     if (x64 && hasFrame && taken_.count(frameOff) && std::any_of(traps.begin(), traps.end(), [](const Trap& t) { return t.handler >= 0 && t.guard->cleanup && !t.guard->cpp; })) lent_ = frameOff;
     const std::set<i64> kept = savedSlots();
     for (i64 t : taken_) { Slot& s = slots[t]; s.off = t; s.taken = true; }
+    for (auto it = slots.begin(); it != slots.end(); ++it) {
+        if (it->first >= 0 || !indexed_.count(it->first)) continue;
+        i64 end = it->first + std::max(it->second.w, 1);
+        if (const auto f = filled.find(it->first); f != filled.end()) end = std::max(end, it->first + f->second);
+        bool grown = false;
+        for (auto nx = std::next(it); nx != slots.end() && nx->first < 0;) {
+            const bool inside = nx->first < end, only = !nx->second.taken && nx->second.w && !loaded_.count(nx->first);
+            const bool twin = nx->first == end && !nx->second.taken && nx->second.w == 16 && wiped.count(nx->first) && wiped.count(nx->first - 16);
+            if (!inside && !twin && (nx->first != end || !only)) break;
+            end = std::max(end, nx->first + std::max(nx->second.w, 1));
+            grown = true;
+            nx = slots.erase(nx);
+        }
+        if (grown) it->second.w = 0;
+    }
     for (auto it = slots.begin(); it != slots.end(); ++it) {
         Slot& s = it->second;
         s.local = s.w > 0 && s.w <= 16 && !(s.w & (s.w - 1)) && (!escaped(s.off) || kept.count(s.off));
@@ -2826,7 +2917,7 @@ void Flow::collectSlots() {
         for (int k = 0, no = 0; k < 40; ++k, ++no) {
             stackArgNo_.push_back(no);
             auto it = slots.find(4 + 4 * k);
-            if (it != slots.end() && it->second.w == 8) { stackArgNo_.push_back(no); ++k; }
+            if (it != slots.end() && it->second.w == 8) { stackArgNo_.push_back(no); wideArgs_[no] = realSlots_.count(it->first) != 0; ++k; }
         }
     for (auto it = slots.begin(); it != slots.end();) {
         auto nx = std::next(it);
@@ -3001,7 +3092,13 @@ void Flow::attachArgs() {
             return;
         }
         if (!c.known && !x64) { if (abi.ints == 2) a.push_back(softVar(kRcx, 4)); }
-        else for (const Place& q : c.args) a.push_back(q.fp ? softVar(q.loc, 16, true) : softVar(q.loc, ptr));
+        else {
+            const analysis::Function* to = c.known ? callee(*s.e) : nullptr;
+            for (const Place& q : c.args) {
+                const int w = q.fp && to ? std::min(laneTaken(*to, q.loc), x64 ? 16 : 8) : 16;
+                a.push_back(!q.fp ? softVar(q.loc, ptr) : w < 16 ? mkVar(q.loc, w, true) : softVar(q.loc, 16, true));
+            }
+        }
         if (!c.known && x64) {
             std::vector<ExprPtr> vec;
             for (int i = 0; i < abi.vecs; ++i) vec.push_back(softVar(kXmm0 + i, 16, true));
@@ -3017,7 +3114,13 @@ void Flow::attachArgs() {
             const i64 off = entrySp + abi.firstStack + ptr * k;
             if (c.known || !x64 ? k >= c.stack : !c.stored.count(off) || loaded_.count(off) || taken_.count(off)) break;
             auto it = slots.find(off);
-            if (it == slots.end() || !it->second.w) break;
+            if (it == slots.end() || !it->second.w) {
+                bool later = false;
+                for (int n = k + 1; c.known && x64 && n < c.stack && !later; ++n) { const auto next = slots.find(entrySp + abi.firstStack + ptr * n); later = next != slots.end() && next->second.w; }
+                if (!later) break;
+                a.push_back(mkVar(nLocs_++, 4));
+                continue;
+            }
             a.push_back(it->second.local ? softVar(it->second.loc, it->second.w) : mkLoad(mkStack(off, ptr), it->second.w));
             if (!x64) k += std::max(it->second.w / ptr, 1) - 1;
         }
@@ -3076,6 +3179,7 @@ std::vector<Place> Flow::placesOf(const analysis::Function& f, bool all) const {
     for (int i = 0; i < abi.vecs; ++i) if (f.argMask >> (8 + i) & 1) vecs = i + 1;
     if (!x64) {
         for (int i = 0; i < abi.ints; ++i) if (f.argMask >> i & 1) out.push_back({abi.intReg[i]});
+        for (int i = 0, n = xmmTaken(f); i < n; ++i) out.push_back({kXmm0 + i, -1, 0, 0, true});
     } else if (abi.shared) {
         const int n = all || f.stackArgs ? abi.ints : std::max(ints, vecs);
         for (int i = 0; i < n; ++i) {
@@ -3084,6 +3188,7 @@ std::vector<Place> Flow::placesOf(const analysis::Function& f, bool all) const {
             else out.push_back({fp ? kXmm0 + i : abi.intReg[i], -1, 0, 0, fp});
         }
     } else {
+        if (f.stackArgs && vecs < abi.vecs) ints = abi.ints;
         for (int i = 0; i < ints; ++i) out.push_back({abi.intReg[i]});
         for (int i = 0; i < vecs; ++i) out.push_back({kXmm0 + i, -1, 0, 0, true});
     }
@@ -3105,7 +3210,14 @@ int Flow::argIndexOfSlot(i64 off) const {
 int Flow::argIndex(int v) const {
     if (V[v].k != DK::Entry) return -1;
     const int loc = V[v].loc;
-    for (size_t i = 0; i < regs_.size(); ++i) if (loc == regs_[i].loc || loc == regs_[i].alt) return (int)i;
+    for (size_t i = 0; i < regs_.size(); ++i) {
+        if (loc != regs_[i].loc && loc != regs_[i].alt) continue;
+        if (!proto && regs_[i].alt >= 0) {
+            const bool whole = fn.argMask & abi.bit(regs_[i].loc), real = fn.argMask & abi.bit(regs_[i].alt);
+            if (whole != real && (loc == regs_[i].loc) != whole) return -1;
+        }
+        return (int)i;
+    }
     auto it = slotArg_.find(loc);
     return it == slotArg_.end() ? -1 : it->second;
 }
@@ -3200,6 +3312,7 @@ void Flow::buildSsa() {
             V[v].blk = 0;
             cur[loc].push_back(v);
         }
+        if (cur[loc].back() < 0) { const int v = freshVar(loc); cur[loc].back() = v; }
         return cur[loc].back();
     };
     std::function<ExprPtr(const ExprPtr&)> ren = [&](const ExprPtr& e) -> ExprPtr {
@@ -3230,17 +3343,14 @@ void Flow::buildSsa() {
             s->addr = ren(s->addr);
             std::vector<int> clob;
             for (int c : s->clob) {
-                int v;
+                int v = -1;
                 if (s->k == SK::Call && (x64 ? c == kXmm0 : (c >= kSt0 && c < kSt0 + 8) || c == kRdx)) {
                     v = freshVar(c);
                     V[v].st = s.get();
                     V[v].blk = b;
                     clob.push_back(v);
-                } else {
-                    if (undef[c] < 0) undef[c] = freshVar(c);
-                    v = undef[c];
                 }
-                top(c);
+                if (cur[c].empty()) top(c);
                 cur[c].push_back(v);
                 f.pushed.push_back(c);
             }
@@ -3259,7 +3369,13 @@ void Flow::buildSsa() {
         for (int t : B[b].succ)
             for (size_t j = 0; j < B[t].pred.size(); ++j)
                 if (B[t].pred[j] == b)
-                    for (size_t i = 0; i < B[t].phis.size(); ++i) B[t].phis[i].args[j] = top(phiLoc[t][i]);
+                    for (size_t i = 0; i < B[t].phis.size(); ++i) {
+                        const int loc = phiLoc[t][i];
+                        if (!cur[loc].empty() && cur[loc].back() < 0) {
+                            if (undef[loc] < 0) undef[loc] = freshVar(loc);
+                            B[t].phis[i].args[j] = undef[loc];
+                        } else B[t].phis[i].args[j] = top(loc);
+                    }
         stack.push_back(std::move(f));
     };
     enter(0);
@@ -3551,7 +3667,7 @@ static bool isCanary(const ExprPtr& e) {
 void Flow::findUndef() {
     undef_ = reaching([&](int v) {
         const SsaVar& x = V[v];
-        if (x.k == DK::Undef) return 0;
+        if (x.k == DK::Undef) return !x64 && x.loc >= kSt0 && x.loc < kFlags ? 1 : 0;
         if (x.k == DK::Entry) { const int i = argIndex(v); return i < 0 || i >= ownArgs() ? 0 : 1; }
         if (x.k == DK::Phi && !traps.empty() && (x.loc >= 32 || !(abi.scratch >> x.loc & 1))) {
             const Block& in = B[x.blk];
@@ -3621,6 +3737,16 @@ std::optional<std::string> Flow::formatKinds(const ExprPtr& fmt) const {
     return out;
 }
 
+ExprPtr Flow::scalar(const ExprPtr& e, int w) {
+    if (w > 8 || e->k != EK::Var || e->w <= w) return e;
+    return mkVar(e->var, w, true);
+}
+
+bool Flow::returnsSingle(const Expr& c) const {
+    const VA at = c.target ? c.target : c.tgt && c.tgt->k == EK::Load && c.tgt->a[0]->k == EK::Const ? c.tgt->a[0]->imm : 0;
+    return at && prog.returnKind(at) == 'f';
+}
+
 void Flow::sysvArgs(Stmt& s, const CallInfo& c, int b, const char* symbol) {
     auto& a = s.e->a;
     const std::vector<ExprPtr> vec = s.addr ? s.addr->a : std::vector<ExprPtr>{};
@@ -3647,10 +3773,11 @@ void Flow::sysvArgs(Stmt& s, const CallInfo& c, int b, const char* symbol) {
         kinds = std::string((size_t)c.fixed, 'i');
         more = true;
     }
+    const int lane = kinds && symbol ? returnsSingle(*s.e) ? 4 : 8 : 16;
     size_t i = 0, f = 0, k = 0;
     auto next = [&](char kind) -> ExprPtr {
         if (kind == 'i' && i < ints.size()) return ints[i++];
-        if (kind == 'f' && f < vec.size()) return vec[f++];
+        if (kind == 'f' && f < vec.size()) return scalar(vec[f++], lane);
         if (kind == 'x' || k >= stack.size()) return nullptr;
         return stack[k++];
     };
@@ -3719,13 +3846,14 @@ void Flow::trimArgs() {
             if (abi.sysv) sysvArgs(s, ci->second, b, import);
             else if (x64) {
                 size_t n = std::min<size_t>(4, a.size());
+                const VA at = s.e->target ? s.e->target : t && t->k == EK::Load && t->a[0]->k == EK::Const ? t->a[0]->imm : 0;
                 for (size_t i = 0; i < n; ++i) {
                     bool bad = undef(a[i]);
                     if ((import || (fixed >= 0 && (int)i >= fixed)) && a[i]->k == EK::Var && V[a[i]->var].k == DK::Entry &&
                         V[a[i]->var].loc == abi.intReg[i] && want < 0 && !s.w) bad = true;
                     const ExprPtr& x = s.addr->a[i];
                     const bool fp = x->k == EK::Var && V[x->var].k == DK::Stmt && !undef(x);
-                    if (bad && fp) { a[i] = x; continue; }
+                    if (bad && fp) { a[i] = scalar(x, import && prog.returnKind(at) == 'f' ? 4 : import && prog.returnKind(at) == 'd' ? 8 : 16); continue; }
                     if (bad) { a.resize(i); break; }
                 }
                 if (want >= 0 && (int)a.size() > want) a.resize(want);
@@ -3790,6 +3918,55 @@ void Flow::findWideReturn() {
     wideRet_ = all && some;
 }
 
+void Flow::findReads() {
+    given_.clear();
+    if (!x64) return;
+    std::vector<int> todo;
+    const auto mark = [&](const ExprPtr& x) { if (x->k == EK::Var && !std::exchange(V[x->var].read, true)) todo.push_back(x->var); };
+    for (int b : rpo)
+        for (const auto& s : B[b].st) {
+            if (s->k == SK::Ret) {
+                const auto at = [](const ExprPtr& x) { return x && x->k == EK::Var ? x->var : -1; };
+                given_[s.get()] = {at(s->e), at(s->addr)};
+                continue;
+            }
+            if (s->k == SK::Assign && s->def >= 0 && V[s->def].loc == kFlags) continue;
+            walk(s->e, mark);
+            walk(s->addr, mark);
+        }
+    while (!todo.empty()) {
+        const SsaVar& x = V[todo.back()];
+        todo.pop_back();
+        if (x.k == DK::Phi) { for (const int a : B[x.blk].phis[x.phi].args) if (!std::exchange(V[a].read, true)) todo.push_back(a); }
+        else if (x.k == DK::Stmt && x.loc == kFlags) walk(x.st->e, mark);
+    }
+}
+
+int Flow::lastSet(const Stmt& ret) const {
+    std::vector<char> seen(B.size(), 0);
+    std::vector<std::pair<int, size_t>> todo{{ret.blk, B[ret.blk].st.size()}};
+    int way = 0;
+    while (!todo.empty()) {
+        const auto [b, end] = todo.back();
+        todo.pop_back();
+        int found = 0;
+        for (size_t i = end; i-- > 0 && !found;) {
+            const Stmt& s = *B[b].st[i];
+            if (s.k == SK::Ret || s.def < 0) { if (s.k == SK::Call) return 0; continue; }
+            const int loc = V[s.def].loc;
+            if (s.k == SK::Call && loc != kRax && loc != kXmm0) return 0;
+            if (loc != kRax && loc != kXmm0) continue;
+            if (s.k == SK::Assign && (s.popped || (s.e->k == EK::Var && isUndef(s.e->var)))) continue;
+            found = loc == kXmm0 ? 1 : -1;
+        }
+        if (found && way && found != way) return 0;
+        if (found) { way = found; continue; }
+        if (B[b].pred.empty()) return 0;
+        for (const int p : B[b].pred) if (!std::exchange(seen[p], 1)) todo.push_back({p, B[p].st.size()});
+    }
+    return way;
+}
+
 std::vector<char> Flow::neededFor(int loc) const {
     std::vector<char> need(V.size(), 0);
     std::vector<int> todo;
@@ -3809,28 +3986,49 @@ std::vector<char> Flow::neededFor(int loc) const {
     return need;
 }
 
-static int floatLane(const ExprPtr& e, const Image& img, const std::function<const Expr*(int)>& def, int depth = 0) {
+std::optional<u64> Flow::laneBits(const ExprPtr& e, int w, int depth) const {
+    if (depth > 6) return std::nullopt;
+    if (e->k == EK::Const) return e->isAddr ? std::nullopt : std::optional<u64>(e->imm & maskOf(w));
+    if (e->k == EK::Load && e->w >= w && e->a[0]->k == EK::Const) {
+        const Section* sec = prog.image()->sectionForVA(e->a[0]->imm);
+        u64 v = 0;
+        return sec && !sec->writable && prog.image()->readBytes(e->a[0]->imm, &v, w) ? std::optional<u64>(v) : std::nullopt;
+    }
+    if (e->k == EK::Var) return V[e->var].k == DK::Stmt && V[e->var].st->k == SK::Assign ? laneBits(V[e->var].st->e, w, depth + 1) : std::nullopt;
+    if (e->k == EK::Cast && !e->fp && !e->a[0]->fp && e->a[0]->w >= w) return laneBits(e->a[0], w, depth + 1);
+    if (e->k == EK::Insert && !e->imm && e->a[1]->w >= w) return laneBits(e->a[1], w, depth + 1);
+    if (e->k == EK::Intrin && e->a.size() == 1 && (e->name == "_mm_set_ss" || e->name == "_mm_set_sd") && e->a[0]->w >= w) return laneBits(e->a[0], w, depth + 1);
+    if (e->k == EK::Intrin && e->a.size() == 2 && ((e->name == "_mm_move_ss" && w == 4) || e->name == "_mm_move_sd")) return laneBits(e->a[1], w, depth + 1);
+    return std::nullopt;
+}
+
+int Flow::floatLane(const ExprPtr& e, int depth) const {
     if (depth > 6) return 0;
-    if (e->k == EK::Var) { const Expr* d = def(e->var); return d ? floatLane(std::make_shared<Expr>(*d), img, def, depth + 1) : e->fp && e->w <= 8 ? e->w : 0; }
-    if (e->k == EK::Insert && e->imm == 0) return floatLane(e->a[1], img, def, depth + 1);
+    if (e->k == EK::Var) return V[e->var].k == DK::Stmt && V[e->var].st->k == SK::Assign ? floatLane(V[e->var].st->e, depth + 1) : e->fp && e->w <= 8 ? e->w : 0;
+    if (e->k == EK::Insert && e->imm == 0) return floatLane(e->a[1], depth + 1);
     if (e->fp && e->w <= 8) return e->w;
     if (e->k != EK::Intrin) return 0;
-    if (e->name == "_mm_cvtepi32_ps" || e->name == "_mm_cvtpd_ps") return 4;
-    if (e->name == "_mm_cvtepi32_pd" || e->name == "_mm_cvtps_pd") return 8;
-    int w = 0;
-    if (e->name.rfind("_mm_and", 0) == 0 || e->name.rfind("_mm_or_", 0) == 0 || e->name.rfind("_mm_xor_", 0) == 0) for (const auto& a : e->a) w = std::max(w, floatLane(a, img, def, depth + 1));
-    const bool flips = e->name.rfind("_mm_xor_", 0) == 0;
-    if (!w && (flips || e->name.rfind("_mm_and_", 0) == 0) && e->a.size() == 2 && e->a[1]->k == EK::Load && e->a[1]->a[0]->k == EK::Const) w = img.signLane(e->a[1]->a[0]->imm, flips);
-    return w;
+    const auto ends = [&](const char* s) { return e->name.size() > 3 && e->name.compare(e->name.size() - 3, 3, s) == 0; };
+    if (e->name.rfind("_mm_cvt", 0) == 0) return ends("_ps") || ends("_ss") ? 4 : ends("_pd") || ends("_sd") ? 8 : 0;
+    const bool flips = e->name.rfind("_mm_xor_", 0) == 0, keeps = e->name.rfind("_mm_and_", 0) == 0, sets = e->name.rfind("_mm_or_", 0) == 0;
+    if ((flips || keeps || sets) && e->a.size() == 2) {
+        int w = 0;
+        for (const auto& a : e->a) if (a->k != EK::Load && !laneBits(a, 4)) w = std::max(w, floatLane(a, depth + 1));
+        if (w) return w;
+        for (const auto& a : e->a) {
+            if (const auto m = laneBits(a, 8); m && *m == (keeps ? ~0ull >> 1 : 1ull << 63)) return 8;
+            if (const auto m = laneBits(a, 4); m && *m == (keeps ? 0x7FFFFFFFull : 0x80000000ull)) return 4;
+        }
+    }
+    return ends("_ps") || ends("_ss") ? 4 : ends("_pd") || ends("_sd") ? 8 : 0;
 }
 
 void Flow::decideReturn() {
     findUndef();
     int lane = 0;
-    bool forFloat = false, forInt = false, copied = false, moved = false;
+    bool forFloat = false, forInt = false, copied = false, moved = false, onlyFloat = false, onlyInt = false;
     if (x64 && !proto) {
         const auto needInt = neededFor(kRax), needFloat = neededFor(kXmm0);
-        const auto def = [&](int v) -> const Expr* { return V[v].k == DK::Stmt && V[v].st->k == SK::Assign ? V[v].st->e.get() : nullptr; };
         std::vector<char> seen(V.size(), 0);
         std::vector<int> todo;
         const auto add = [&](int v) { if (!seen[v]) { seen[v] = 1; todo.push_back(v); } };
@@ -3848,11 +4046,28 @@ void Flow::decideReturn() {
         };
         each(true, [&](int v, Stmt& s) {
             if (needInt[v]) return;
-            int w = s.k == SK::Call ? s.e->k == EK::Call && s.e->fp && s.e->w <= 8 ? s.e->w : 0 : floatLane(s.e, *prog.image(), def);
+            int w = s.k == SK::Call ? s.e->k == EK::Call && s.e->fp && s.e->w <= 8 ? s.e->w : 0 : floatLane(s.e);
             if (!w && s.k == SK::Assign && s.e->k != EK::Const && (s.e->w == 4 || s.e->w == 8)) w = s.e->w;
             if (w) { forFloat = true; lane = std::max(lane, w); }
         });
-        each(false, [&](int v, Stmt& s) { forInt |= s.k == SK::Assign && !needFloat[v] && !isCanary(s.e); });
+        each(false, [&](int v, Stmt& s) { forInt |= s.k == SK::Assign && !s.popped && !needFloat[v] && !isCanary(s.e); });
+        for (const bool real : {true, false}) {
+            std::fill(seen.begin(), seen.end(), 0);
+            for (const auto& [s, v] : given_) if (const int at = real ? v.second : v.first; at >= 0) add(at);
+            while (!todo.empty()) {
+                const int v = todo.back();
+                todo.pop_back();
+                if (V[v].k == DK::Phi) { if (V[v].read) continue; for (const int a : B[V[v].blk].phis[V[v].phi].args) add(a); continue; }
+                if (V[v].k != DK::Stmt || V[v].read || V[v].loc != (real ? kXmm0 : kRax)) continue;
+                const Stmt& s = *V[v].st;
+                if (s.k == SK::Call) { onlyFloat |= real && s.e->k == EK::Call && s.e->fp && s.e->w <= 8; continue; }
+                if (s.k != SK::Assign || s.popped || (s.e->k == EK::Var && isUndef(s.e->var)) || isCanary(s.e)) continue;
+                if (!real) { onlyInt = true; continue; }
+                const int w = s.e->k == EK::Const ? 0 : floatLane(s.e);
+                lane = std::max(lane, w ? w : s.e->k != EK::Const && s.e->w <= 8 ? s.e->w : 0);
+                onlyFloat |= w || s.e->w <= 8 || s.e->k == EK::Const;
+            }
+        }
     }
     const auto floats = floatGrades();
     const auto grade = reaching([&](int v) {
@@ -3901,6 +4116,15 @@ void Flow::decideReturn() {
     returnsFp = any && fpOk && (!intOk || !strong || fpLater);
     if (any && x64 && !returnsFp && fpOther && fpSet && !intOk) returnsFp = true;
     if (any && x64 && !proto && !(forFloat && forInt)) returnsFp = forFloat || (moved && !forInt && !copied);
+    if (any && x64 && !proto) {
+        if (onlyFloat != onlyInt) returnsFp = onlyFloat;
+        else if (onlyFloat || ((forFloat || moved) && forInt)) {
+            int way = 0;
+            bool one = true;
+            eachStmt([&](Stmt& s, int b) { if (s.k == SK::Ret) { s.blk = b; const int w = lastSet(s); one &= !w || !way || w == way; if (w) way = w; } });
+            if (one && way) returnsFp = way > 0;
+        }
+    }
     if (!x64) returnsFp = floatRet_;
     returnsValue = any && (returnsFp || (some && !fn.emptyRax));
     if (proto && proto->retW <= 8) {
@@ -3921,6 +4145,7 @@ void Flow::decideReturn() {
         if (returnsFp && s.addr) {
             s.e = s.addr;
             if (lane && s.e->k == EK::Var) s.e = mkVar(s.e->var, lane, true);
+            else if (s.e->k == EK::Const) s.e = resize(s.e, lane ? lane : 8, true);
         }
         else if (!returnsValue) s.e = nullptr;
         else if (s.e->k == EK::Var && s.e->soft && V[s.e->var].loc >= kXmm0 && V[s.e->var].loc < kFlags) { s.e = clone(s.e); s.e->soft = false; }
@@ -3928,7 +4153,17 @@ void Flow::decideReturn() {
     });
 }
 
+static bool partOf(const ExprPtr& e, int var) {
+    if (e->w != 1 || e->k != EK::Bin || e->a[1]->k != EK::Const) return false;
+    const Expr* x = e->a[0].get();
+    while (x->k == EK::Cast && !x->fp) x = x->a[0].get();
+    if (x->k != EK::Var || x->var != var) return false;
+    const u8 c = static_cast<u8>(e->a[1]->imm);
+    return e->op == Op::And ? c < 0x80 && std::popcount(c) >= 6 : (e->op == Op::Or || e->op == Op::Xor) && c >= 0x80;
+}
+
 void Flow::naturalWidths() {
+    collectUses();
     for (auto& v : V) v.natural = 0;
     auto real = [&](int v) { return V[v].loc >= kXmm0 && V[v].loc < kFlags; };
     std::vector<u8> taken(V.size(), 0);
@@ -3970,7 +4205,12 @@ void Flow::naturalWidths() {
                 if (s->dead || s->def < 0) continue;
                 const ExprPtr& e = s->e;
                 if (e->k == EK::Const && real(s->def)) continue;
-                if (e->k == EK::Insert && e->imm == 0) up(s->def, e->a[1]->w);
+                if (e->k == EK::Insert && e->imm == 0) {
+                    up(s->def, e->a[1]->w);
+                    if (const ExprPtr& in = e->a[0]; in->k == EK::Var && partOf(e->a[1], in->var) && (V[in->var].k == DK::Entry ? argIndex(in->var) >= 0 : V[in->var].k == DK::Stmt && V[in->var].st->k == SK::Assign && V[in->var].st->e->k != EK::Const && !(V[in->var].st->e->k == EK::Insert && V[in->var].st->e->imm)) &&
+                        !phiUses_[in->var] && std::all_of(uses_[in->var].begin(), uses_[in->var].end(), [&](const Stmt* u) { return u == s.get() || (u->k == SK::Assign && u->def >= 0 && uses_[u->def].empty() && !phiUses_[u->def] && !u->side); })) up(s->def, V[in->var].natural);
+                }
+                else if (e->k == EK::Insert && e->imm == 1 && e->a[1]->w == 1 && e->a[0]->k == EK::Var) up(s->def, std::max<int>(1, V[e->a[0]->var].natural));
                 else if (e->k == EK::Var && s->k == SK::Assign && e->w >= ptr) up(s->def, std::max<int>(1, std::min<int>(V[e->var].natural, e->w)));
                 else up(s->def, e->w);
             }
@@ -3985,11 +4225,13 @@ ExprPtr Flow::fix(const ExprPtr& e, int d) {
     if (e->k == EK::Var) {
         if (!e->soft) return e;
         auto r = std::make_shared<Expr>(*e);
+        if (e->w <= 8 && V[e->var].natural > 8 && V[e->var].loc >= kXmm0 && V[e->var].loc != kFlags) { r->soft = false; return r; }
         r->w = V[e->var].natural;
         return r;
     }
     if (e->k == EK::Insert && e->imm == 0 && d <= e->a[1]->w)
         return mkCast(fix(e->a[1], d), e->w, false);
+    if (e->k == EK::Insert && e->imm && d <= (int)e->imm) return fix(e->a[0], d);
     auto r = std::make_shared<Expr>(*e);
     r->tgt = fix(r->tgt, ptr);
     const bool low = (e->k == EK::Bin && !e->fp && (e->op == Op::Add || e->op == Op::Sub || e->op == Op::Mul || e->op == Op::And ||
@@ -4012,7 +4254,7 @@ void Flow::demand() {
         if (!e) return;
         switch (e->k) {
             case EK::Const: case EK::StackAddr: return;
-            case EK::Var: need(e->var, e->soft ? V[e->var].natural : std::min<int>(e->w, d)); return;
+            case EK::Var: need(e->var, e->soft && !(e->w <= 8 && V[e->var].natural > 8) ? V[e->var].natural : std::min<int>(e->w, d)); return;
             case EK::Cast:
                 visit(e->a[0], !e->fp && !e->a[0]->fp ? std::min<int>(e->a[0]->w, d) : e->a[0]->w);
                 return;
@@ -4078,9 +4320,10 @@ void Flow::demand() {
                 if (!d && !hasKind(s->e, EK::Call)) { s->dead = true; continue; }
                 ExprPtr e = s->e;
                 const int loc = V[s->def].loc;
+                at_ = s.get();
                 if ((d == 4 || d == 8) && loc >= kXmm0 && loc < kFlags && e->w > d) e = narrowLane(e, d, real[s->def]);
                 if (d && d <= 8) {
-                    while (e->k == EK::Insert && e->imm == 0 && d <= e->a[1]->w) e = e->a[1];
+                    while (e->k == EK::Insert && (e->imm == 0 ? d <= e->a[1]->w : d <= (int)e->imm)) e = e->a[e->imm == 0];
                     while (e->k == EK::Cast && !e->fp && !e->a[0]->fp && e->w > e->a[0]->w && d <= e->a[0]->w) e = e->a[0];
                 }
                 s->e = simplify(fix(e, d ? std::min<int>(d, e->w) : e->w));
@@ -4092,6 +4335,17 @@ void Flow::demand() {
                 V[s->def].k = DK::Stmt;
                 s->e->fp = true;
                 s->e->w = V[s->def].demand > 8 ? 8 : V[s->def].demand;
+            }
+            if (s->k == SK::Call && !x64 && s->e->k == EK::Call && (s->def < 0 || !V[s->def].demand)) {
+                const auto xmm = std::find_if(s->clob.begin(), s->clob.end(), [&](int c) { return V[c].loc == kXmm0 && V[c].k == DK::Undef && V[c].demand; });
+                if (xmm != s->clob.end()) {
+                    s->def = *xmm;
+                    s->clob.clear();
+                    V[s->def].k = DK::Stmt;
+                    V[s->def].st = s.get();
+                    s->e->fp = true;
+                    s->e->w = V[s->def].demand > 8 ? 8 : V[s->def].demand;
+                }
             }
             if (s->k == SK::Call && !x64 && s->clob.size() > 1 && s->def >= 0 && V[s->clob[1]].demand && V[s->clob[1]].k == DK::Undef) {
                 s->e->w = 8;
@@ -4122,20 +4376,129 @@ void Flow::demand() {
     if (!wide.empty()) indexStmts();
 }
 
-ExprPtr Flow::narrowLane(const ExprPtr& e, int w, bool fp) const {
-    if (fp && e->k == EK::Intrin && e->a.size() == 2 && e->a[1]->k == EK::Load && e->a[1]->a[0]->k == EK::Const) {
-        u64 m = 0;
-        const bool ok = prog.image()->readBytes(e->a[1]->a[0]->imm, &m, w);
-        const u64 top = 1ull << (w * 8 - 1);
-        if (ok && m == top && (e->name == "_mm_xor_ps" || e->name == "_mm_xor_pd" || e->name == "_mm_xor_si128")) {
-            ExprPtr r = mkUn(UOp::Neg, narrowLane(e->a[0], w, true), w);
-            r->fp = true;
-            return r;
+int Flow::xmmTaken(const analysis::Function& f) const {
+    if (x64 || f.thunk || f.blocks.empty()) return 0;
+    const auto [it, fresh] = takes_.try_emplace(f.entry, 0);
+    if (!fresh) return it->second;
+    disasm::Disassembler dis(prog.image()->bitness());
+    ZydisDecodedInstruction d;
+    ZydisDecodedOperand o[ZYDIS_MAX_OPERAND_COUNT];
+    std::vector<std::pair<size_t, u32>> todo{{f.blockIndex(f.entry), 0}};
+    std::vector<char> seen(f.blocks.size(), 0);
+    int most = 0;
+    for (size_t n = 0; n < todo.size() && n < 12; ++n) {
+        auto [b, written] = todo[n];
+        if (b == analysis::Function::kNoBlock || std::exchange(seen[b], 1)) continue;
+        const auto& x = f.blocks[b];
+        bool over = false;
+        for (u32 i = 0; i < x.insnCount && !over; ++i) {
+            const auto& in = f.insns[x.firstInsn + i];
+            if (in.isCall() || !dis.reDecode(in, d, o)) { over = true; break; }
+            const auto vec = [&](int k) { return k < d.operand_count_visible && o[k].type == ZYDIS_OPERAND_TYPE_REGISTER && o[k].reg.value >= ZYDIS_REGISTER_XMM0 && o[k].reg.value <= ZYDIS_REGISTER_XMM7 ? (int)(o[k].reg.value - ZYDIS_REGISTER_XMM0) : -1; };
+            const bool same = vec(0) >= 0 && vec(0) == vec(1);
+            bool fills = same && (d.mnemonic == ZYDIS_MNEMONIC_XORPS || d.mnemonic == ZYDIS_MNEMONIC_XORPD || d.mnemonic == ZYDIS_MNEMONIC_PXOR || d.mnemonic == ZYDIS_MNEMONIC_PCMPEQD || d.mnemonic == ZYDIS_MNEMONIC_PCMPEQB || d.mnemonic == ZYDIS_MNEMONIC_PCMPEQW);
+            switch (d.mnemonic) {
+                case ZYDIS_MNEMONIC_MOVSS: case ZYDIS_MNEMONIC_MOVSD: case ZYDIS_MNEMONIC_CVTSI2SD: case ZYDIS_MNEMONIC_CVTSI2SS: case ZYDIS_MNEMONIC_CVTSS2SD: case ZYDIS_MNEMONIC_CVTSD2SS:
+                case ZYDIS_MNEMONIC_SQRTSD: case ZYDIS_MNEMONIC_SQRTSS: case ZYDIS_MNEMONIC_ROUNDSD: case ZYDIS_MNEMONIC_ROUNDSS: case ZYDIS_MNEMONIC_MOVLPD: case ZYDIS_MNEMONIC_MOVLPS: case ZYDIS_MNEMONIC_MOVHPD: case ZYDIS_MNEMONIC_MOVHPS:
+                case ZYDIS_MNEMONIC_PINSRW: case ZYDIS_MNEMONIC_PINSRD:
+                    if (vec(0) >= 0) { if (!same && vec(1) >= 0 && !(written >> vec(1) & 1)) most = std::max(most, vec(1) + 1); fills = true; }
+                    break;
+                default: break;
+            }
+            for (int k = 0; k < d.operand_count_visible && !fills; ++k)
+                if (const int r = vec(k); r >= 0 && (o[k].actions & ZYDIS_OPERAND_ACTION_MASK_READ) && !(written >> r & 1)) most = std::max(most, r + 1);
+            for (int k = 0; k < d.operand_count_visible; ++k) if (const int r = vec(k); r >= 0 && (o[k].actions & ZYDIS_OPERAND_ACTION_MASK_WRITE)) written |= 1u << r;
         }
-        if (ok && m == top - 1 && (e->name == "_mm_and_ps" || e->name == "_mm_and_pd" || e->name == "_mm_and_si128"))
-            return mkIntrin(w == 4 ? "fabsf" : "fabs", {narrowLane(e->a[0], w, true)}, w, true);
+        if (!over) for (const VA s : x.succs) todo.push_back({f.blockIndex(s), written});
+    }
+    return it->second = most > 4 ? 0 : most;
+}
+
+ExprPtr Flow::whenSet(const ExprPtr& m, int w) const {
+    const Stmt* made = m->k == EK::Var && V[m->var].k == DK::Stmt && V[m->var].st->k == SK::Assign ? V[m->var].st : nullptr;
+    const ExprPtr& c = made ? made->e : m;
+    if (c->k != EK::Intrin || c->a.size() != 2 || c->name.rfind("_mm_cmp", 0) != 0 || (made && (!at_ || !const_cast<Flow*>(this)->canMove(made, at_, c)))) return nullptr;
+    const std::string how = c->name.substr(7, c->name.size() - 10), kind = c->name.substr(c->name.size() - 2);
+    if (w == 4 ? kind != "ss" && kind != "ps" : kind != "sd" && kind != "pd") return nullptr;
+    const ExprPtr x = narrowLane(c->a[0], w, true), y = narrowLane(c->a[1], w, true);
+    const auto cmp = [&](Op op) { return mkBin(op, x, y, 1); };
+    const auto no = [](ExprPtr q) { return mkUn(UOp::LNot, std::move(q), 1); };
+    const ExprPtr mixed = how != "unord" && how != "ord" ? nullptr : equal(x, y) ? cmp(Op::Ne) : mkIntrin("isunordered", {x, y}, 1);
+    return how == "eq" ? cmp(Op::Eq) : how == "lt" ? cmp(Op::Slt) : how == "le" ? cmp(Op::Sle) : how == "neq" ? cmp(Op::Ne) : how == "nlt" ? no(cmp(Op::Slt)) : how == "nle" ? no(cmp(Op::Sle))
+         : how == "unord" ? mixed : how == "ord" ? equal(x, y) ? cmp(Op::Eq) : no(mixed) : nullptr;
+}
+
+ExprPtr Flow::selectOf(const ExprPtr& e, int w) const {
+    if (e->name != "_mm_or_ps" && e->name != "_mm_or_pd" && e->name != "_mm_or_si128") return nullptr;
+    const auto starts = [](const ExprPtr& x, const char* s) { return x->k == EK::Intrin && x->a.size() == 2 && x->name.rfind(s, 0) == 0; };
+    for (int i = 0; i < 2; ++i) {
+        const ExprPtr &n = e->a[i], &a = e->a[1 - i];
+        if (!starts(n, "_mm_andnot_") || !starts(a, "_mm_and_")) continue;
+        const ExprPtr& m = n->a[0];
+        const int side = equal(m, a->a[0]) ? 0 : equal(m, a->a[1]) ? 1 : -1;
+        if (side < 0) continue;
+        ExprPtr when = whenSet(m, w);
+        if (!when) continue;
+        auto r = std::make_shared<Expr>();
+        r->k = EK::Select;
+        r->w = (u8)w;
+        r->fp = true;
+        r->a = {std::move(when), narrowLane(a->a[1 - side], w, true), narrowLane(n->a[1], w, true)};
+        return r;
+    }
+    return nullptr;
+}
+
+ExprPtr Flow::narrowLane(const ExprPtr& e, int w, bool fp) const {
+    if (fp && e->k == EK::Intrin && e->a.size() == 2) {
+        if (ExprPtr s = selectOf(e, w)) return s;
+        const bool out = e->name.rfind("_mm_andnot_", 0) == 0, in = e->name.rfind("_mm_and_", 0) == 0;
+        for (int i = 0; i < (out ? 1 : in ? 2 : 0); ++i)
+            if (const ExprPtr when = whenSet(e->a[i], w)) {
+                auto r = std::make_shared<Expr>();
+                const ExprPtr zero = resize(mkConst(0, w), w, true), x = narrowLane(e->a[1 - i], w, true);
+                r->k = EK::Select;
+                r->w = (u8)w;
+                r->fp = true;
+                r->a = {when, out ? zero : x, out ? x : zero};
+                return r;
+            }
+        const bool flips = e->name == "_mm_xor_ps" || e->name == "_mm_xor_pd" || e->name == "_mm_xor_si128", keeps = e->name == "_mm_and_ps" || e->name == "_mm_and_pd" || e->name == "_mm_and_si128",
+                   sets = e->name == "_mm_or_ps" || e->name == "_mm_or_pd" || e->name == "_mm_or_si128";
+        const u64 top = 1ull << (w * 8 - 1);
+        const auto minus = [&](ExprPtr x) { ExprPtr r = mkUn(UOp::Neg, std::move(x), w); r->fp = true; return r; };
+        const auto size = [&](ExprPtr x) { return mkIntrin(w == 4 ? "fabsf" : "fabs", {std::move(x)}, w, true); };
+        if (flips || keeps || sets)
+            for (int i = 1; i >= 0; --i) {
+                const auto m = laneBits(e->a[i], w);
+                if (!m || *m != (keeps ? top - 1 : top)) continue;
+                const ExprPtr x = narrowLane(e->a[1 - i], w, true);
+                return flips ? minus(x) : keeps ? size(x) : minus(size(x));
+            }
     }
     return resize(e, w, fp);
+}
+
+void Flow::lanes() {
+    const std::function<ExprPtr(const ExprPtr&)> go = [&](const ExprPtr& e) -> ExprPtr {
+        if (!e || (e->a.empty() && !e->tgt)) return e;
+        const int w = e->k != EK::Intrin || e->a.size() != 1 || e->a[0]->k != EK::Intrin || e->a[0]->a.size() != 2 ? 0 : e->name == "_mm_cvtss_f32" ? 4 : e->name == "_mm_cvtsd_f64" ? 8 : 0;
+        const bool logic = w && (e->a[0]->name.rfind("_mm_or_", 0) == 0 || e->a[0]->name.rfind("_mm_and_", 0) == 0 || e->a[0]->name.rfind("_mm_xor_", 0) == 0);
+        ExprPtr x = logic ? narrowLane(e->a[0], w, true) : e;
+        if (logic && x->k == EK::Intrin && x->name == e->name) x = e;
+        auto r = std::make_shared<Expr>(*x);
+        r->tgt = go(r->tgt);
+        for (auto& a : r->a) a = go(a);
+        return r;
+    };
+    indexStmts();
+    webs();
+    eachStmt([&](Stmt& s, int) {
+        if (s.dead) return;
+        at_ = &s;
+        s.e = simplify(go(s.e));
+        s.addr = simplify(go(s.addr));
+    });
 }
 
 ExprPtr Flow::look(const ExprPtr& e) const {
@@ -4600,6 +4963,8 @@ void Flow::replaceVar(Stmt* s, int v, const ExprPtr& by) {
         if (!e) return e;
         if (e->k == EK::Var) {
             if (e->var != v) return e;
+            if (e->fp && e->w <= 8 && by->w > 8) { at_ = s; return narrowLane(clone(by), e->w, true); }
+            if (e->soft && e->w <= 8 && by->w > 8) return resize(clone(by), e->w, false);
             if (e->soft) { ExprPtr r = clone(by); if (r->k == EK::Var) r->soft = true; return r; }
             return resize(clone(by), e->w, e->fp);
         }
@@ -4652,7 +5017,8 @@ void Flow::inlineSingle() {
             bool ok = true;
             for (Stmt* s : us) {
                 if (insertBase(s) || (!cheap && !inLoop(b, loopOf[s->blk])) || !canMove(&d, s, e)) { ok = false; break; }
-                if (us.size() == 1 && nodeCount(s->e) > 160) { ok = false; break; }
+                const int nodes = nodeCount(s->e) + (s->addr ? nodeCount(s->addr) : 0);
+                if (nodes > (us.size() == 1 ? 160 : 600)) { ok = false; break; }
             }
             if (!ok) continue;
             std::vector<Stmt*> to = us;
@@ -4923,7 +5289,7 @@ void Flow::leaveSsa() {
     std::unordered_map<int, int> level;
     struct Copy { int pred, to, from; };
     std::vector<Copy> copies;
-    const int home = returnsFp ? x64 ? kXmm0 : kSt0 : kRax;
+    const int home = returnsFp ? returnsXmm() ? kXmm0 : kSt0 : kRax;
     std::vector<int> handed;
     if (returnsValue)
         eachStmt([&](Stmt& s, int) {

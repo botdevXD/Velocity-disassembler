@@ -199,7 +199,7 @@ static bool partial(const D& d) {
     switch (d.mnemonic) {
         case ZYDIS_MNEMONIC_SQRTSS: case ZYDIS_MNEMONIC_SQRTSD: case ZYDIS_MNEMONIC_ROUNDSS: case ZYDIS_MNEMONIC_ROUNDSD:
         case ZYDIS_MNEMONIC_RCPSS: case ZYDIS_MNEMONIC_RSQRTSS: case ZYDIS_MNEMONIC_MOVSS: case ZYDIS_MNEMONIC_MOVSD:
-        case ZYDIS_MNEMONIC_MOVLPS: case ZYDIS_MNEMONIC_MOVLPD: return true;
+        case ZYDIS_MNEMONIC_MOVLPS: case ZYDIS_MNEMONIC_MOVLPD: case ZYDIS_MNEMONIC_MOVHLPS: return true;
         default: return d.meta.category == ZYDIS_CATEGORY_CONVERT;
     }
 }
@@ -213,13 +213,13 @@ struct Effects {
 template <class D, class O>
 static Effects effectsOf(const ArgBits& args, const D& d, const O* ops) {
     Effects e;
-    const bool zero = zeroes(d, ops), part = partial(d);
+    const bool zero = zeroes(d, ops), part = partial(d), maybe = d.mnemonic >= ZYDIS_MNEMONIC_CMOVB && d.mnemonic <= ZYDIS_MNEMONIC_CMOVZ;
     for (int i = 0; i < d.operand_count; ++i) {
         const O& op = ops[i];
         if (op.type == ZYDIS_OPERAND_TYPE_REGISTER) {
             const u16 b = args.bit[op.reg.value];
             const int n = numberOf(op.reg.value);
-            if (op.actions & ZYDIS_OPERAND_ACTION_MASK_READ) {
+            if ((op.actions & ZYDIS_OPERAND_ACTION_MASK_READ) || (maybe && i == 0)) {
                 if (n >= 0 && !zero && !(part && n >= 16)) e.read |= 1u << n;
                 if (!zero && d.mnemonic != ZYDIS_MNEMONIC_CPUID && !(part && b >= 0x100 && (i == 0 || (i == 1 && d.operand_count_visible == 3 && d.encoding != ZYDIS_INSTRUCTION_ENCODING_LEGACY)))) e.fx.rd |= b;
                 e.raxRead |= n == 0 && !(zero && d.mnemonic != ZYDIS_MNEMONIC_XOR && d.mnemonic != ZYDIS_MNEMONIC_SUB);
@@ -659,7 +659,7 @@ static bool matchSwitch(const Image& img, const Section& code, const RawInsn& jm
         }
     }
     const bool counted = bytes && !bound;
-    if (counted && !relative) return false;
+    if (counted && !relative && img.is64()) return false;
 
     bool nowhere = false;
     auto entry = [&](u32 i, VA& to) {
@@ -686,10 +686,20 @@ static bool matchSwitch(const Image& img, const Section& code, const RawInsn& jm
         from = table;
         open = bound || counted ? 0 : table;
         if (bytes && !img.vaInImage(byteTable)) return false;
-        const u64 slots = counted && byteTable > table && !(byteTable - table & 3) ? (byteTable - table) / 4 : 0;
+        u64 slots = counted && byteTable > table && !(byteTable - table & 3) ? (byteTable - table) / 4 : 0;
+        u32 first = 0;
+        if (bytes && !relative && !img.is64()) {
+            VA to;
+            for (slots = 0; slots <= 128 && entry(static_cast<u32>(slots), to) && to + 0x20000 >= jmp.va && to <= jmp.va + 0x20000;) ++slots;
+            const VA end = table + slots * 4;
+            const bool near = byteTable <= end + 16 && byteTable + 1024 >= end;
+            if (counted && !near) return false;
+            first = near && byteTable < end ? static_cast<u32>(end - byteTable) : 0;
+            if (bound && first >= bound) first = 0;
+        }
         if (counted && (slots < 2 || slots > 128)) return false;
         const u32 n = std::min(bound ? bound : 512, limit);
-        for (u32 i = 0; i < n; ++i) {
+        for (u32 i = first; i < (bound ? n : first + n); ++i) {
             u32 slot = i;
             if (bytes) {
                 const u8* p = img.ptrFromVA(byteTable + i);
@@ -1295,6 +1305,14 @@ Analyzer::Item Analyzer::analyzeOne(Function& fn, Worker& w) {
                 w.tags[self - 1].ends |= Worker::kProbe;
                 rax = kKeeps;
             }
+            if ((rax & kWhat) == kClears && insn.mnemonic == ZYDIS_MNEMONIC_POP)
+                for (u32 k = self, deep = 0; k-- > runFirst && self - k < 12;) {
+                    const auto m = w.insns[k].mnemonic;
+                    if (m == ZYDIS_MNEMONIC_POP) { ++deep; continue; }
+                    if (m == ZYDIS_MNEMONIC_PUSH && deep) { --deep; continue; }
+                    if (m == ZYDIS_MNEMONIC_PUSH && (k + 1 == self || w.insns[k].bytes[0] == 0x6A || w.insns[k].bytes[0] == 0x68)) rax = static_cast<u8>((rax & ~kWhat) | kSets);
+                    if (m == ZYDIS_MNEMONIC_PUSH || w.insns[k].isCall() || m == ZYDIS_MNEMONIC_LEAVE) break;
+                }
             tag.rax = rax;
             const bool stray = (insn.isCondJump() || insn.isUncondJump()) && strays(rva, insn, zi);
             if (stray || known.flags & Worker::Known::kImpossible) { tag.ends |= Worker::kImpossible; w.odd = true; }
@@ -2350,6 +2368,7 @@ void Analyzer::countStackArgs() {
             for (VA v : b->succs)
                 if (const size_t t = f.blockIndex(v); !queued[t]) { queued[t] = 1; in[t] = s; todo.push_back(t); }
         }
+        if (!f.thunk && !(f.retPop % 4)) args = std::max<i64>(args, f.retPop / 4);
         f.stackArgs = static_cast<u8>(std::min<i64>(args, 60));
     });
     Tails all;
@@ -3055,7 +3074,7 @@ static bool leavesNothing(std::span<const RaxWay> ways, F&& empty) {
     return (nothing && (used || !strong)) || (tested && !strong && !read);
 }
 
-static u8 floatReturn(const Image& img, const Function& f, const disasm::Disassembler& dis, std::vector<VA>& through) {
+static u8 floatReturn(const Image& img, const Function& f, const disasm::Disassembler& dis, std::vector<VA>& through, bool& given) {
     if (f.cut || f.thunk) return 0;
     struct At { size_t block; bool vec, rax; };
     std::vector<At> todo;
@@ -3066,6 +3085,7 @@ static u8 floatReturn(const Image& img, const Function& f, const disasm::Disasse
         if (!s) { s = 1; todo.push_back({b, vec, rax}); }
     };
     u8 w = 0;
+    bool cleared = false;
     for (size_t b = 0; b < f.blocks.size(); ++b) {
         const BasicBlock& x = f.blocks[b];
         if (x.term == FlowKind::Return) add(b, false, false);
@@ -3137,15 +3157,17 @@ static u8 floatReturn(const Image& img, const Function& f, const disasm::Disasse
                     const bool keeps = d.mnemonic == ZYDIS_MNEMONIC_ANDPS || d.mnemonic == ZYDIS_MNEMONIC_ANDPD || d.mnemonic == ZYDIS_MNEMONIC_PAND;
                     if ((flips || keeps) && o[1].type == ZYDIS_OPERAND_TYPE_MEMORY && o[1].mem.base == ZYDIS_REGISTER_RIP) got = img.signLane(in.address + in.length + (u64)o[1].mem.disp.value, flips);
                     if (got > w && !readLater(at.block, i + 1)) w = got;
+                    if (zero && !cleared) cleared = !readLater(at.block, i + 1);
                 }
                 done = true;
             }
             at.vec |= readVec;
             at.rax |= readRax;
         }
+        if (!done && !at.vec && x.start == f.entry) given = true;
         if (!done) for (const VA p : x.preds) add(f.blockIndex(p), at.vec, at.rax);
     }
-    return w;
+    return w ? w : cleared ? 8 : 0;
 }
 
 void Analyzer::findEmptyReturns(const std::vector<const Item*>& home) {
@@ -3202,7 +3224,9 @@ void Analyzer::findEmptyReturns(const std::vector<const Item*>& home) {
     pool_.parallelWork(0, fns.size(), 1024, [&](size_t i, unsigned w) {
         Function& f = fns.at(i);
         std::vector<VA> through;
-        f.floatRet = floatReturn(*prog_.image(), f, workers_[w]->dis, through);
+        bool given = false;
+        f.floatRet = floatReturn(*prog_.image(), f, workers_[w]->dis, through, given);
+        if (given && f.floatRet && (prog_.image()->isUnix() || !(f.argMask & 1))) f.argMask |= 0x100;
         const char kind = f.slot ? prog_.importReturn(f.slot) : 0;
         if (kind == 'f' || kind == 'd') f.floatRet = kind == 'f' ? 4 : 8;
         if (f.thunk && f.jump().hasTarget) through.push_back(f.jump().target);

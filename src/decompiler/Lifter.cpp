@@ -273,6 +273,18 @@ bool Lifter::needsOldFlags(size_t i) const {
     return false;
 }
 
+bool Lifter::carryUsed(size_t i) const {
+    for (size_t k = i + 1; k < insns_.size(); ++k) {
+        CC cc;
+        const auto m = insns_[k].d.mnemonic;
+        if (m == ZYDIS_MNEMONIC_ADC || m == ZYDIS_MNEMONIC_SBB || m == ZYDIS_MNEMONIC_RCL || m == ZYDIS_MNEMONIC_RCR || m == ZYDIS_MNEMONIC_CMC) return true;
+        if ((ccOf(m, cc) || fcmovOf(m, cc)) && (cc == CC::B || cc == CC::NB || cc == CC::BE || cc == CC::NBE)) return true;
+        if (m == ZYDIS_MNEMONIC_INC || m == ZYDIS_MNEMONIC_DEC) continue;
+        if (writesFlags(insns_[k].d) || insns_[k].raw->isCall()) return false;
+    }
+    return false;
+}
+
 bool Lifter::flagsUsed(size_t i) const {
     for (size_t k = i + 1; k < insns_.size(); ++k) {
         const auto& d = insns_[k].d;
@@ -403,6 +415,7 @@ void Lifter::one(size_t i) {
         case ZYDIS_MNEMONIC_MOVZX: write(in, o[0], mkCast(read(in, o[1]), w, false)); return;
         case ZYDIS_MNEMONIC_MOVSX: case ZYDIS_MNEMONIC_MOVSXD: write(in, o[0], mkCast(read(in, o[1]), w, true)); return;
         case ZYDIS_MNEMONIC_CBW:  assign(kRax, mkCast(mkVar(kRax, 1), 2, true)); return;
+        case ZYDIS_MNEMONIC_CWD:  setReg(ZYDIS_REGISTER_DX, mkBin(Op::Sar, mkVar(kRax, 2), mkConst(15, 1), 2)); return;
         case ZYDIS_MNEMONIC_CWDE: assign(kRax, mkCast(mkVar(kRax, 2), 4, true)); return;
         case ZYDIS_MNEMONIC_CDQE: assign(kRax, mkCast(mkVar(kRax, 4), 8, true)); return;
         case ZYDIS_MNEMONIC_CDQ:  assign(kRdx, mkBin(Op::Sar, mkVar(kRax, 4), mkConst(31, 1), 4)); return;
@@ -432,6 +445,7 @@ void Lifter::one(size_t i) {
                 return;
             }
             write(in, o[0], mkLoad(mkVar(kRsp, ptr_), ptr_));
+            if (!out_.empty() && out_.back()->k == SK::Assign) out_.back()->popped = !i || insns_[i - 1].d.mnemonic != ZYDIS_MNEMONIC_PUSH;
             if (!(o[0].type == ZYDIS_OPERAND_TYPE_REGISTER && isGpr(o[0].reg.value) &&
                   ZydisRegisterGetId(o[0].reg.value) == kRsp))
                 assign(kRsp, mkBin(Op::Add, mkVar(kRsp, ptr_), mkConst(ptr_, ptr_), ptr_));
@@ -505,15 +519,43 @@ void Lifter::one(size_t i) {
             E carry = mkCast(cond(CC::B), w, false);
             if (sbb && o[0].type == ZYDIS_OPERAND_TYPE_REGISTER && o[1].type == ZYDIS_OPERAND_TYPE_REGISTER &&
                 o[0].reg.value == o[1].reg.value) {
+                if (carryUsed(i)) {
+                    const int was = newTemp_();
+                    assign(was, carry);
+                    write(in, o[0], mkUn(UOp::Neg, mkVar(was, w), w));
+                    setFlags(mkFlags(FK::Cmp, mkConst(0, w), mkVar(was, w)));
+                    return;
+                }
                 write(in, o[0], mkUn(UOp::Neg, carry, w));
             } else {
-                if (sbb && w == 4 && ptr_ == 4 && comparesWide(i) && o[0].type == ZYDIS_OPERAND_TYPE_REGISTER) {
+                if (!sbb && carryUsed(i)) {
+                    const int was = newTemp_(), by = newTemp_(), now = newTemp_();
+                    assign(was, read(in, o[0]));
+                    assign(by, carry);
+                    assign(now, mkBin(Op::Add, mkBin(Op::Add, mkVar(was, w), read(in, o[1], w), w), mkVar(by, w), w));
+                    write(in, o[0], mkVar(now, w));
+                    E flags = mkFlags(FK::Carry, mkVar(now, w), mkVar(was, w));
+                    flags->a.push_back(mkBin(Op::Ne, mkVar(by, w), mkConst(0, w), 1));
+                    setFlags(flags);
+                    return;
+                }
+                if (sbb && ((w == 4 && ptr_ == 4 && comparesWide(i) && o[0].type == ZYDIS_OPERAND_TYPE_REGISTER) || carryUsed(i))) {
+                    bool nested = false;
+                    for (size_t k = i; k-- > 0;)
+                        if (writesFlags(insns_[k].d)) { nested = insns_[k].d.mnemonic == ZYDIS_MNEMONIC_SBB; break; }
+                    E less = cond(CC::B);
+                    if (nested) {
+                        const int was = newTemp_();
+                        assign(was, carry);
+                        carry = mkVar(was, w);
+                        less = mkBin(Op::Ne, mkVar(was, w), mkConst(0, w), 1);
+                    }
                     const int hi = newTemp_(), by = newTemp_();
                     assign(hi, read(in, o[0]));
                     assign(by, read(in, o[1], w));
                     write(in, o[0], mkBin(Op::Sub, mkBin(Op::Sub, mkVar(hi, w), mkVar(by, w), w), carry, w));
                     E flags = mkFlags(FK::Borrow, mkVar(hi, w), mkVar(by, w));
-                    flags->a.push_back(cond(CC::B));
+                    flags->a.push_back(less);
                     setFlags(flags);
                     return;
                 }
@@ -609,21 +651,33 @@ void Lifter::one(size_t i) {
                 assign(kRax, mkBin(Op::Mul, mkCast(mkVar(kRax, 1), 2, s), mkCast(read(in, o[0]), 2, s), 2));
                 return;
             }
-            if (w == 2) break;
             int a = newTemp_(), b = newTemp_();
             assign(a, mkVar(kRax, w));
             assign(b, read(in, o[0]));
+            if (w == 2) {
+                setReg(ZYDIS_REGISTER_AX, mkBin(Op::Mul, mkVar(a, 2), mkVar(b, 2), 2));
+                setReg(ZYDIS_REGISTER_DX, mkCast(mkBin(Op::Shr, mkBin(Op::Mul, mkCast(mkVar(a, 2), 4, s), mkCast(mkVar(b, 2), 4, s), 4), mkConst(16, 1), 4), 2, false));
+                out_.back()->side = true;
+                return;
+            }
             assign(kRax, mkBin(Op::Mul, mkVar(a, w), mkVar(b, w), w));
             if (w == 8) assign(kRdx, mkIntrin(s ? "__mulh" : "__umulh", {mkVar(a, 8), mkVar(b, 8)}, 8));
             else assign(kRdx, mkCast(mkBin(Op::Shr, mkBin(Op::Mul, mkCast(mkVar(a, 4), 8, s), mkCast(mkVar(b, 4), 8, s), 8),
                                            mkConst(32, 1), 8), 4, false));
-            out_.back()->side = true;
+            out_.back()->side = ptr_ == 8;
             return;
         }
         case ZYDIS_MNEMONIC_DIV: case ZYDIS_MNEMONIC_IDIV: {
-            if (w < 4) break;
             const bool s = m == ZYDIS_MNEMONIC_IDIV;
             int a = newTemp_(), b = newTemp_();
+            if (w < 4) {
+                assign(a, mkVar(kRax, 2));
+                assign(b, w == 1 ? mkCast(read(in, o[0]), 2, s) : read(in, o[0]));
+                setReg(w == 1 ? ZYDIS_REGISTER_AL : ZYDIS_REGISTER_AX, mkBin(s ? Op::SDiv : Op::UDiv, mkVar(a, 2), mkVar(b, 2), 2));
+                setReg(w == 1 ? ZYDIS_REGISTER_AH : ZYDIS_REGISTER_DX, mkBin(s ? Op::SMod : Op::UMod, mkVar(a, 2), mkVar(b, 2), 2));
+                out_.back()->side = true;
+                return;
+            }
             assign(a, mkVar(kRax, w));
             assign(b, read(in, o[0]));
             assign(kRax, mkBin(s ? Op::SDiv : Op::UDiv, mkVar(a, w), mkVar(b, w), w));
@@ -647,7 +701,7 @@ void Lifter::one(size_t i) {
 
         case ZYDIS_MNEMONIC_CALL: {
             if (ptr_ == 4 && in.raw->hasTarget && prog_.image()->isUnix()) {
-                const E next = mkConst(in.raw->fallthrough(), 4);
+                const E next = mkConst(in.raw->fallthrough(), 4, true);
                 if (in.raw->target == in.raw->fallthrough()) {
                     assign(kRsp, mkBin(Op::Add, mkVar(kRsp, 4), mkConst((u32)-4, 4), 4));
                     store(mkVar(kRsp, 4), next);
@@ -655,6 +709,7 @@ void Lifter::one(size_t i) {
                 }
                 if (const int r = prog_.image()->pcThunk(in.raw->target); r >= 0) { assign(r, next); return; }
             }
+            if (const auto h = wideHelper(in); h != analysis::Helper::None) { wideOp(h, in, false); return; }
             if (const int sh = ptr_ == 4 && in.raw->hasTarget ? shiftHelper(in.raw->target) : 0) {
                 const int t = newTemp_();
                 assign(t, mkBin(sh == 1 ? Op::Shl : sh == 2 ? Op::Shr : Op::Sar, mkIntrin("__PAIR64__", {mkVar(kRdx, 4), mkVar(kRax, 4)}, 8), mkVar(kRcx, 1), 8));
@@ -703,6 +758,11 @@ void Lifter::one(size_t i) {
                 Stmt& s = push(SK::Switch);
                 s.e = sw->idxAt == sw->jmp ? reg(sw->idxReg) : mkVar(kFirstFree + (int)(sw - fn_.switches.data()), 4);
                 s.target = ea_;
+                return;
+            }
+            if (const auto h = wideHelper(in); h != analysis::Helper::None) {
+                wideOp(h, in, true);
+                push(SK::Ret);
                 return;
             }
             Stmt& s = push(SK::Jump);
@@ -906,6 +966,20 @@ bool Lifter::sse(const Insn& in, size_t) {
             return compare(4);
         case ZYDIS_MNEMONIC_UCOMISD: case ZYDIS_MNEMONIC_COMISD: case ZYDIS_MNEMONIC_VUCOMISD: case ZYDIS_MNEMONIC_VCOMISD:
             return compare(8);
+        case ZYDIS_MNEMONIC_PCMPEQB: case ZYDIS_MNEMONIC_PCMPEQW: case ZYDIS_MNEMONIC_PCMPEQD:
+            if (n != 2 || o[0].type != ZYDIS_OPERAND_TYPE_REGISTER || !isVec(o[0].reg.value) || ZydisRegisterGetClass(o[0].reg.value) != ZYDIS_REGCLASS_XMM || o[1].type != ZYDIS_OPERAND_TYPE_REGISTER || o[0].reg.value != o[1].reg.value) return false;
+            write(in, o[0], mkIntrin("_mm_set1_epi32", {mkConst(0xFFFFFFFF, 4)}, 16));
+            return true;
+        case ZYDIS_MNEMONIC_CMPSS: case ZYDIS_MNEMONIC_CMPSD: case ZYDIS_MNEMONIC_CMPPS: case ZYDIS_MNEMONIC_CMPPD: {
+            static const char* const kHow[] = {"eq", "lt", "le", "unord", "neq", "nlt", "nle", "ord"};
+            const auto m = in.d.mnemonic;
+            if (n != 3 || o[0].type != ZYDIS_OPERAND_TYPE_REGISTER || !isVec(o[0].reg.value) || ZydisRegisterGetClass(o[0].reg.value) != ZYDIS_REGCLASS_XMM || o[2].type != ZYDIS_OPERAND_TYPE_IMMEDIATE || o[2].imm.value.u > 7) return false;
+            const bool one = m == ZYDIS_MNEMONIC_CMPSS || m == ZYDIS_MNEMONIC_CMPSD, single = m == ZYDIS_MNEMONIC_CMPSS || m == ZYDIS_MNEMONIC_CMPPS;
+            const bool load = one && o[1].type == ZYDIS_OPERAND_TYPE_MEMORY;
+            write(in, o[0], mkIntrin(std::string("_mm_cmp") + kHow[o[2].imm.value.u] + (one ? single ? "_ss" : "_sd" : single ? "_ps" : "_pd"),
+                                     {read(in, o[0], 16), load ? read(in, o[1], single ? 4 : 8, true) : read(in, o[1], 16)}, 16));
+            return true;
+        }
         case ZYDIS_MNEMONIC_XORPS: case ZYDIS_MNEMONIC_XORPD: case ZYDIS_MNEMONIC_PXOR:
         case ZYDIS_MNEMONIC_VXORPS: case ZYDIS_MNEMONIC_VXORPD: case ZYDIS_MNEMONIC_VPXOR:
             if (o[n - 1].type == ZYDIS_OPERAND_TYPE_REGISTER && o[n - 2].type == ZYDIS_OPERAND_TYPE_REGISTER &&
@@ -948,14 +1022,15 @@ int Lifter::x87Effect(const Insn& in, int& depth, bool& afterCall) {
             need = 2; move = -1; break;
         case ZYDIS_MNEMONIC_FCOMPP: case ZYDIS_MNEMONIC_FUCOMPP: need = 2; move = -2; break;
         case ZYDIS_MNEMONIC_CALL: {
-            const int f = in.raw->hasTarget ? givesFloat(in.raw->target) : -1;
+            if (const auto h = wideHelper(in); h == analysis::Helper::FromReal || h == analysis::Helper::NarrowFromReal) { depth = std::max(depth, 1) - 1; afterCall = false; return 1; }
+            const int f = callGives(in);
             afterCall = f < 0;
             if (f > 0) depth = std::min(7, depth + 1);
             return 0;
         }
         default: return 0;
     }
-    if (depth < need && afterCall) { ++depth; afterCall = false; }
+    if (depth < need) { depth = need; afterCall = false; }
     depth = std::max(0, std::min(7, depth + move));
     return need;
 }
@@ -967,6 +1042,28 @@ int Lifter::x87Depths(const analysis::Function& fn, std::unordered_map<VA, int>&
         size_t p = 0;
         while (p + 1 < i.length && (i.bytes[p] == 0x9B || i.bytes[p] == 0x66 || i.bytes[p] == 0x67 || i.bytes[p] == 0x2E || i.bytes[p] == 0x3E || i.bytes[p] == 0x36)) ++p;
         if (i.bytes[p] >= 0xD8 && i.bytes[p] <= 0xDF) { any = true; break; }
+    }
+    const auto leaves = [&](const analysis::BasicBlock& b) {
+        const auto& last = fn.insns[b.firstInsn + b.insnCount - 1];
+        return last.isUncondJump() && b.succs.empty() && last.hasTarget && last.target != fn.entry ? givesFloat(last.target) > 0 : false;
+    };
+    for (const auto& b : fn.blocks) {
+        if (any || !b.insnCount) break;
+        if (leaves(b)) { any = true; break; }
+        if (!nest_)
+            for (size_t i = 0; i < b.insnCount && !any; ++i) {
+                const auto& x = fn.insns[b.firstInsn + i];
+                if (!x.isCall()) continue;
+                Insn in;
+                in.raw = &x;
+                any = dis_.reDecode(x, in.d, in.o) && callGives(in) > 0;
+            }
+        if (!fn.insns[b.firstInsn + b.insnCount - 1].isReturn()) continue;
+        for (size_t i = b.insnCount - 1; i-- > 0;) {
+            const auto& x = fn.insns[b.firstInsn + i];
+            if (x.isCall()) { Insn in; in.raw = &x; any = dis_.reDecode(x, in.d, in.o) && callGives(in) > 0; break; }
+            if (x.mnemonic != ZYDIS_MNEMONIC_ADD && x.mnemonic != ZYDIS_MNEMONIC_POP && x.mnemonic != ZYDIS_MNEMONIC_LEAVE && x.mnemonic != ZYDIS_MNEMONIC_MOV && x.mnemonic != ZYDIS_MNEMONIC_LEA) break;
+        }
     }
     if (!any) return 0;
     std::vector<VA> todo{fn.entry};
@@ -985,6 +1082,7 @@ int Lifter::x87Depths(const analysis::Function& fn, std::unordered_map<VA, int>&
             x87Effect(in, depth, call);
             if (in.d.mnemonic == ZYDIS_MNEMONIC_RET) atRet = std::max(atRet, depth);
         }
+        if (b.insnCount && leaves(b)) atRet = std::max(atRet, 1);
         for (VA s : b.succs) if (depthAt.try_emplace(s, depth).second) todo.push_back(s);
     }
     return atRet;
@@ -1004,6 +1102,60 @@ int Lifter::shiftHelper(VA callee) const {
     }
     if (left + right != 1) return 0;
     return left ? 1 : sar ? 3 : 2;
+}
+
+analysis::Helper Lifter::wideHelper(const Insn& in) const {
+    if (ptr_ != 4 || !in.raw->hasTarget) return analysis::Helper::None;
+    if (const auto h = analysis::helperAt(*prog_.image(), in.raw->target); h.kind != analysis::Helper::None) return h.kind;
+    return prog_.image()->isUnix() ? analysis::helperNamed(prog_.image()->symbolForVA(in.raw->target)) : analysis::Helper::None;
+}
+
+void Lifter::wideOp(analysis::Helper h, const Insn& in, bool tail) {
+    using H = analysis::Helper;
+    const auto pair = [](E hi, E lo) { return mkIntrin("__PAIR64__", {std::move(hi), std::move(lo)}, 8); };
+    const auto give = [&](E v, int lo, int hi) {
+        const int t = newTemp_();
+        assign(t, std::move(v));
+        assign(lo, mkVar(t, 4));
+        assign(hi, mkCast(mkBin(Op::Shr, mkVar(t, 8), mkConst(32, 1), 8), 4, false));
+    };
+    const auto real = [&](int w) { return mkVar(kXmm0, w, true); };
+    if (h >= H::Mul && h <= H::UDivMod) {
+        const auto arg = [&](int k) { return mkLoad(mkBin(Op::Add, mkVar(kRsp, 4), mkConst((u32)(k * 4 + (tail ? 4 : 0)), 4), 4), 4); };
+        const bool both = h == H::SDivMod || h == H::UDivMod;
+        const Op op = h == H::Mul ? Op::Mul : h == H::SDiv || h == H::SDivMod ? Op::SDiv : h == H::UDiv || h == H::UDivMod ? Op::UDiv : h == H::SMod ? Op::SMod : Op::UMod;
+        const int a = newTemp_(), b = newTemp_();
+        assign(a, pair(arg(1), arg(0)));
+        assign(b, pair(arg(3), arg(2)));
+        give(mkBin(op, mkVar(a, 8), mkVar(b, 8), 8), kRax, kRdx);
+        if (both) give(mkBin(h == H::SDivMod ? Op::SMod : Op::UMod, mkVar(a, 8), mkVar(b, 8), 8), kRcx, kRbx);
+        if (tail || prog_.image()->isUnix()) return;
+        assign(kRsp, mkBin(Op::Add, mkVar(kRsp, 4), mkConst(16, 4), 4));
+        out_.back()->pops = 4;
+        return;
+    }
+    if (h == H::Shl || h == H::Sar || h == H::Shr)
+        return give(mkBin(h == H::Shl ? Op::Shl : h == H::Shr ? Op::Shr : Op::Sar, pair(mkVar(kRdx, 4), mkVar(kRax, 4)), mkVar(kRcx, 1), 8), kRax, kRdx);
+    if (h >= H::ToDouble && h <= H::UToFloat)
+        return assign(kXmm0, mkCast(pair(mkVar(kRdx, 4), mkVar(kRcx, 4)), h == H::ToDouble || h == H::UToDouble ? 8 : 4, h == H::ToDouble || h == H::ToFloat, true));
+    if (h == H::NarrowFromDouble || h == H::NarrowFromFloat) return assign(kRax, mkCast(real(h == H::NarrowFromDouble ? 8 : 4), 4, false, false));
+    if (h == H::FromReal || h == H::NarrowFromReal) {
+        const int top = std::max(fpu_, 1);
+        const E value = mkVar(kSt0 + top - 1, 8, true);
+        if (h == H::NarrowFromReal) assign(kRax, mkCast(value, 4, true, false));
+        else give(mkCast(value, 8, true, false), kRax, kRdx);
+        x87Effect(in, fpu_, afterCall_);
+        return;
+    }
+    give(mkCast(real(h == H::FromDouble || h == H::UFromDouble ? 8 : 4), 8, h == H::FromDouble || h == H::FromFloat, false), kRax, kRdx);
+}
+
+int Lifter::callGives(const Insn& in) {
+    VA at = in.raw->hasTarget ? in.raw->target : 0;
+    if (!at && in.o[0].type == ZYDIS_OPERAND_TYPE_MEMORY && in.o[0].mem.base == ZYDIS_REGISTER_NONE && in.o[0].mem.index == ZYDIS_REGISTER_NONE) at = static_cast<u32>(in.o[0].mem.disp.value);
+    if (!at) return -1;
+    if (const char kind = prog_.returnKind(at); kind && kind != 'v') return kind == 'f' || kind == 'd';
+    return in.raw->hasTarget ? givesFloat(at) : -1;
 }
 
 int Lifter::givesFloat(VA callee) {
@@ -1243,6 +1395,7 @@ void Lifter::generic(const Insn& in) {
     for (const auto& k : kNames) if (k.m == in.d.mnemonic) name = k.name;
     for (const auto& k : kShifts) if (k.m == in.d.mnemonic) name = in.o[1].type == ZYDIS_OPERAND_TYPE_IMMEDIATE ? k.fixed : k.by;
 
+    const bool upper = name.rfind("_mm_unpackhi_", 0) == 0 || name == "_mm_movehl_ps";
     const ZydisDecodedOperand* dst = nullptr;
     int writes = 0;
     std::vector<E> args;
@@ -1252,7 +1405,7 @@ void Lifter::generic(const Insn& in) {
         const bool flagReg = op.type == ZYDIS_OPERAND_TYPE_REGISTER && !isGpr(op.reg.value) && !isVec(op.reg.value);
         if (flagReg && op.visibility == ZYDIS_OPERAND_VISIBILITY_HIDDEN) continue;
         if (wr) { ++writes; if (!dst && !flagReg) dst = &op; }
-        if (rd && op.visibility != ZYDIS_OPERAND_VISIBILITY_HIDDEN && !flagReg) args.push_back(read(in, op));
+        if (rd && op.visibility != ZYDIS_OPERAND_VISIBILITY_HIDDEN && !flagReg) args.push_back(read(in, op, upper && op.type == ZYDIS_OPERAND_TYPE_REGISTER && ZydisRegisterGetClass(op.reg.value) == ZYDIS_REGCLASS_XMM ? 16 : 0));
         else if (op.type == ZYDIS_OPERAND_TYPE_MEMORY && op.mem.type == ZYDIS_MEMOP_TYPE_AGEN) args.push_back(address(in, op));
     }
     if (writes == 1 && dst) {

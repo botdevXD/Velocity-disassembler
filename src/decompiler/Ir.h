@@ -28,7 +28,7 @@ enum class EK : u8 {
     Cond
 };
 
-enum class FK : u8 { Cmp, Test, Res, Add, Fp, Bit, Ah, Borrow };
+enum class FK : u8 { Cmp, Test, Res, Add, Fp, Bit, Ah, Borrow, Carry };
 
 enum class CC : u8 { O, NO, B, NB, Z, NZ, BE, NBE, S, NS, P, NP, L, NL, LE, NLE };
 
@@ -109,6 +109,8 @@ struct Stmt {
     bool    dead  = false;
     bool    noret = false;
     bool    side  = false;
+    u8      pops  = 0;
+    bool    popped = false;
     int     blk = -1, idx = -1;
     std::vector<VA> from;
 };

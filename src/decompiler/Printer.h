@@ -41,7 +41,7 @@ public:
     std::string           returnWhere() const;
 
 private:
-    struct Text { std::string s; int prec = 16; CType t; bool lit = false; CType first; };
+    struct Text { std::string s; int prec = 16; CType t; bool lit = false; CType first; bool small = false; };
     enum Hint { kAny, kSigned, kUnsigned, kWiden };
 
     struct Facts {
@@ -79,6 +79,8 @@ private:
     Text var(const ir::ExprPtr& e, Hint h, int trunc);
     Text constant(const ir::ExprPtr& e, Hint h, bool bits = false);
     Text address(const ir::ExprPtr& e);
+    Text single(const ir::ExprPtr& e, Text x) const;
+    CType wholeType(ir::ExprPtr e) const;
     Text load(const ir::ExprPtr& addr, int w, bool fp, Hint h);
     Text binary(const ir::ExprPtr& e, Hint h, int trunc);
     Text compare(const ir::ExprPtr& e, bool asCond);

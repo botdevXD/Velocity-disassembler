@@ -64,6 +64,7 @@ struct SsaVar {
     ir::Stmt* st  = nullptr;
     int       phi = -1;
     u8        demand = 0, natural = 0;
+    bool      read = false;
 };
 
 struct Slot {
@@ -107,6 +108,23 @@ public:
     const analysis::Function* callee(const ir::Expr& call) const;
     int floatTaken(const ir::Stmt& s, int before) const;
     std::vector<char> neededFor(int loc) const;
+    std::map<const ir::Stmt*, std::pair<int, int>> given_;
+    mutable std::map<std::pair<VA, int>, int> lanes_;
+    void findReads();
+    int  laneTaken(const analysis::Function& f, int loc) const;
+    int  xmmTaken(const analysis::Function& f) const;
+    mutable std::map<VA, int> takes_;
+    std::set<i64> realSlots_, indexed_;
+    std::map<int, bool> wideArgs_;
+    int  ownXmm_ = 0;
+    ir::ExprPtr selectOf(const ir::ExprPtr& e, int w) const;
+    ir::ExprPtr whenSet(const ir::ExprPtr& m, int w) const;
+    static ir::ExprPtr scalar(const ir::ExprPtr& e, int w);
+    bool returnsSingle(const ir::Expr& call) const;
+    void lanes();
+    int  lastSet(const ir::Stmt& ret) const;
+    std::optional<u64> laneBits(const ir::ExprPtr& e, int w, int depth = 0) const;
+    int  floatLane(const ir::ExprPtr& e, int depth = 0) const;
 
     std::vector<Block>    B;
     std::vector<Trap>     traps;
@@ -126,6 +144,8 @@ public:
     std::map<i64, i64> rebased;
     int  ownArgs() const;
     int  regArgs() const { return (int)regs_.size(); }
+    bool returnsXmm() const { return x64 || ownXmm_; }
+    const std::map<int, bool>& wideArgs() const { return wideArgs_; }
     const std::vector<Place>& places() const { return regs_; }
     const Slot* slotAt(i64 off) const;
 

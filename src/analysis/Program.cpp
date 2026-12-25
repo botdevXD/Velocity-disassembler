@@ -259,6 +259,7 @@ int Program::dataWidth(VA va) const {
             const bool scalar = t.kind == Kind::Int || t.kind == Kind::Float || t.kind == Kind::Bool || t.kind == Kind::Char || t.kind == Kind::Pointer || t.kind == Kind::Enum;
             if (scalar && (t.size == 1 || t.size == 2 || t.size == 4 || t.size == 8)) return static_cast<int>(t.size);
         }
+    if (const u32 n = image_->sizeAt(va); n == 1 || n == 2 || n == 4 || n == 8) return static_cast<int>(n);
     u8 a = accessAt(va);
     return a & kAcc8 ? 8 : a & kAcc4 ? 4 : a & kAcc2 ? 2 : a & kAcc1 ? 1 : a & kAcc16 ? 16 : 0;
 }

@@ -1,4 +1,5 @@
 #include "analysis/Runtime.h"
+#include "analysis/Helpers.h"
 #include <algorithm>
 #include <cstring>
 #include <map>
@@ -199,11 +200,16 @@ std::vector<std::pair<u32, std::string>> runtimeNames(const Program& prog, Threa
     const auto bitOf = [](u64 head) { return head * 0x9E3779B97F4A7C15ull >> 48; };
     for (const Known& k : kKnown) if (k.x64 == img.is64()) { tables[k.at].emplace(k.head, &k); maybe[bitOf(k.head) >> 6] |= 1ull << (bitOf(k.head) & 63); }
     const FunctionMap& fns = prog.functions();
-    std::vector<std::pair<u32, const Known*>> found;
+    std::vector<std::pair<u32, const char*>> found;
     std::mutex lock;
     pool.parallelWork(0, fns.size(), 4096, [&](size_t i, unsigned) {
         const VA va = fns.at(i).entry;
         const u64 rva = img.vaToRVA(va);
+        if (const char* name = helperAt(img, va).name) {
+            std::lock_guard<std::mutex> hold(lock);
+            found.push_back({(u32)rva, name});
+            return;
+        }
         for (const auto& [at, by] : tables) {
             u64 head = 0;
             if (!img.vaInImage(va, at + 8u)) return;
@@ -212,16 +218,16 @@ std::vector<std::pair<u32, std::string>> runtimeNames(const Program& prog, Threa
             for (auto [it, end] = by.equal_range(head); it != end; ++it) {
                 if (!img.vaInImage(va, it->second->size) || !matches(*it->second, img.imageData() + rva)) continue;
                 std::lock_guard<std::mutex> hold(lock);
-                found.push_back({(u32)rva, it->second});
+                found.push_back({(u32)rva, it->second->name});
                 return;
             }
         }
     });
     std::sort(found.begin(), found.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
     std::map<std::string, int> count;
-    for (const auto& [rva, k] : found) {
-        const int n = count[k->name]++;
-        out.push_back({rva, n ? std::string(k->name) + "_" + std::to_string(n - 1) : k->name});
+    for (const auto& [rva, name] : found) {
+        const int n = count[name]++;
+        out.push_back({rva, n ? std::string(name) + "_" + std::to_string(n - 1) : name});
     }
     return out;
 }

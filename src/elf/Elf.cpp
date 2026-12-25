@@ -533,6 +533,7 @@ struct ElfReader {
                 if (name[0] == '$' || name.substr(0, 2) == ".L") continue;
                 if (s.bind()) loners.push_back(rva);
             }
+            if (kind == kData && s.size) img.setSize(rva, (u32)std::min<u64>(s.size, 0xFFFFFFFF));
             named.push_back({rva, (u32)name.size(), name.data(), rankOf(s, name)});
             if (shared && s.bind()) {
                 ExportedSymbol e;

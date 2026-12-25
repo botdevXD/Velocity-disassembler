@@ -1,5 +1,6 @@
 #pragma once
 #include "analysis/Program.h"
+#include "analysis/Helpers.h"
 #include "decompiler/Ir.h"
 #include "disasm/Disassembler.h"
 #include <functional>
@@ -40,10 +41,14 @@ private:
     size_t probes(size_t i) const;
     void grow(size_t i, size_t after);
     int  givesFloat(VA callee);
+    int  callGives(const Insn& in);
+    analysis::Helper wideHelper(const Insn& in) const;
+    void wideOp(analysis::Helper h, const Insn& in, bool tail);
     int  x87Effect(const Insn& in, int& depth, bool& afterCall);
 
     bool needsOldFlags(size_t i) const;
     bool comparesWide(size_t i) const;
+    bool carryUsed(size_t i) const;
     bool rounds(const Insn& in, ZydisMnemonic m, int within, bool after) const;
     bool flagsUsed(size_t i) const;
 

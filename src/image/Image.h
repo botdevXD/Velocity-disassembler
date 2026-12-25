@@ -8,6 +8,7 @@
 #include <span>
 #include <string>
 #include <utility>
+#include <unordered_map>
 #include <vector>
 
 namespace velocity_dism {
@@ -113,6 +114,8 @@ public:
     VA  rvaToVA(RVA rva) const { return imageBase_ + rva; }
 
     const char* symbolForVA(VA va) const;
+    void setSize(u32 rva, u32 size) { sizes_[rva] = size; }
+    u32  sizeAt(VA va) const { const auto it = sizes_.find(static_cast<u32>(va - imageBase_)); return it == sizes_.end() ? 0 : it->second; }
     struct Symbol { u32 rva = 0; const char* name = nullptr; };
     size_t symbolCount() const { return syms_.size(); }
     size_t symbolFrom(u32 rva) const;
@@ -182,6 +185,7 @@ private:
 
     struct Sym { u32 rva, name; };
     std::vector<Sym>  syms_;
+    std::unordered_map<u32, u32> sizes_;
     std::vector<char> pool_;
     u64               symbolsId_ = 0;
     std::vector<u32>  starts_;

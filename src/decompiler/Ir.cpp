@@ -192,6 +192,18 @@ static ExprPtr simpCast(ExprPtr e) {
                     default: return e;
                 }
             case EK::Intrin: return x->w == 16 && w <= 8 ? resize(x, w, false) : e;
+            case EK::Insert:
+                if (x->imm ? w <= (int)x->imm : x->a[1]->w >= w) {
+                    const ExprPtr& in = x->a[x->imm == 0];
+                    return in->fp ? resize(in, w, false) : simpCast(mkCast(in, w, false));
+                }
+                if (!x->imm && !x->a[0]->fp && !x->a[1]->fp && x->a[1]->w < w) {
+                    auto r = std::make_shared<Expr>(*x);
+                    r->w = (u8)w;
+                    r->a[0] = simpCast(mkCast(x->a[0], w, false));
+                    return r;
+                }
+                return e;
             case EK::Un:
                 if (x->uop == UOp::LNot) return e;
                 return mkUn(x->uop, simpCast(mkCast(x->a[0], w, false)), w);
@@ -204,6 +216,13 @@ static ExprPtr simpCast(ExprPtr e) {
     }
     if (isBool(x)) e->sgn = false;
     return e;
+}
+
+static bool within(const ExprPtr& e, int w) {
+    if (e->k == EK::Const) return !e->isAddr && !(e->imm & maskOf(e->w) & ~maskOf(w));
+    if (isBool(e)) return true;
+    if (e->k == EK::Cast) return !e->fp && !e->a[0]->fp && !e->sgn && (e->a[0]->w <= w || within(e->a[0], w));
+    return e->k == EK::Bin && e->op == Op::And && !e->fp && (within(e->a[0], w) || within(e->a[1], w));
 }
 
 static Op mirror(Op op) {
@@ -336,6 +355,14 @@ static ExprPtr simpBin(ExprPtr e) {
             case Op::Shl: r = x << sh; break;
             case Op::Shr: r = (x & maskOf(w)) >> sh; break;
             case Op::Sar: r = (u64)(signedOf(x, w) >> sh); break;
+            case Op::Rol: case Op::Ror:
+            {
+                const unsigned bits = w * 8u, by = (unsigned)(sh % bits), left = e->op == Op::Rol ? by : (bits - by) % bits;
+                ok = w <= 8 && !a->isAddr;
+                x &= maskOf(w);
+                r = left ? x << left | x >> (bits - left) : x;
+                break;
+            }
             case Op::UDiv: ok = y != 0; if (ok) r = x / y; break;
             case Op::UMod: ok = y != 0; if (ok) r = x % y; break;
             default: ok = false;
@@ -388,6 +415,12 @@ static ExprPtr simpBin(ExprPtr e) {
         if (isC(b) && a->k == EK::Bin && a->op == Op::Mul && isC(a->a[1]))
             return simpBin(mkBin(Op::Mul, a->a[0], mkConst(a->a[1]->imm * b->imm, w), w));
     }
+    if (e->op == Op::Shr && isC(b, 32) && w == 8 && a->k == EK::Insert && a->imm == 4 && a->a[1]->w == 4) return simpCast(mkCast(resize(a->a[1], 4, false), 8, false));
+    if (e->op == Op::Shr && isC(b, 8) && w == 2) {
+        const Expr* x = a.get();
+        while (x->k == EK::Cast && !x->fp && !x->a[0]->fp && x->w >= 2 && x->a[0]->w >= 2) x = x->a[0].get();
+        if (x->k == EK::Insert && x->imm == 1 && x->a[1]->w == 1) return simpCast(mkCast(x->a[1], 2, false));
+    }
     if (e->op == Op::Shl || e->op == Op::Shr || e->op == Op::Sar || e->op == Op::Rol || e->op == Op::Ror) {
         if (isC(b, 0)) return a;
         if (e->op == Op::Shl && isC(b) && a->k == EK::Bin && a->op == Op::Mul && isC(a->a[1]))
@@ -412,6 +445,13 @@ static ExprPtr simpBin(ExprPtr e) {
             a->a[1]->a[1]->imm < 64 && b->imm < 1ull << a->a[1]->a[1]->imm) return simpBin(mkBin(Op::And, a->a[0], b, w));
         if (isC(b, 0)) return b;
         if (isC(b, ~0ull) || equal(a, b)) return a;
+        for (int side = 0; side < 2; ++side) {
+            const ExprPtr &from = side ? b : a, &mask = side ? a : b;
+            const Expr* x = from.get();
+            int least = w;
+            while (x->k == EK::Cast && !x->fp && !x->a[0]->fp && (x->w <= x->a[0]->w || !x->sgn)) { x = x->a[0].get(); least = std::min<int>(least, x->w); }
+            if (x->k == EK::Insert && !x->imm && !x->a[1]->fp && least >= x->a[1]->w && within(mask, x->a[1]->w)) return simpBin(mkBin(Op::And, simpCast(mkCast(x->a[1], w, false)), mask, w));
+        }
         if (isC(b) && a->k == EK::Bin && a->op == Op::And && isC(a->a[1]))
             return simpBin(mkBin(Op::And, a->a[0], mkConst(a->a[1]->imm & b->imm, w), w));
         if (isC(b) && a->k == EK::Cast && !a->sgn && !a->a[0]->fp && a->w > a->a[0]->w &&
@@ -503,6 +543,8 @@ ExprPtr resize(const ExprPtr& e, int w, bool fp) {
         c->fp = fp;
         return c;
     }
+    if (e->k == EK::Intrin && w <= e->w && e->a.size() == 1 && e->a[0]->w == 16 &&
+        (e->name == "_mm_cvtsd_f64" || e->name == "_mm_cvtss_f32" || e->name == "_mm_cvtsi128_si64" || e->name == "_mm_cvtsi128_si32")) return resize(e->a[0], w, fp);
     if (e->k == EK::Var && w <= e->w) {
         auto r = std::make_shared<Expr>(*e);
         r->w = (u8)w; r->fp = fp; r->soft = false; r->plain &= fp;
@@ -516,6 +558,7 @@ ExprPtr resize(const ExprPtr& e, int w, bool fp) {
         if (e->name == "_mm_cvtps_pd" && w == 8)    return mkCast(resize(e->a[0], 4, true), 8, true, true);
         if (e->name == "_mm_cvtpd_ps" && w == 4)    return mkCast(resize(e->a[0], 8, true), 4, true, true);
     }
+    if (e->k == EK::Intrin && !fp && w == 8 && e->a.size() == 2 && e->name == "_mm_unpacklo_epi32") return simplify(mkIntrin("__PAIR64__", {resize(e->a[1], 4, false), resize(e->a[0], 4, false)}, 8));
     if (e->k == EK::Intrin && ((e->name == "_mm_move_ss" && w <= 4) || (e->name == "_mm_move_sd" && w <= 8))) return resize(e->a[1], w, fp);
     if (e->k == EK::Intrin && (e->name == "_mm_set_ss" || e->name == "_mm_set_sd") && w <= e->a[0]->w) return resize(e->a[0], w, fp);
     if (e->w == 16 && w <= 8 && (w >= 4 || !fp)) {
@@ -525,11 +568,17 @@ ExprPtr resize(const ExprPtr& e, int w, bool fp) {
         ExprPtr r = mkIntrin(n, {e}, std::max(w, 4), fp);
         return w < 4 ? mkCast(r, w, false) : r;
     }
+    if (fp && !e->fp && e->w == w && e->k == EK::Bin && e->a[1]->k == EK::Const) {
+        const u64 top = 1ull << (w * 8 - 1);
+        if (e->op == Op::Xor && e->a[1]->imm == top) { ExprPtr r = mkUn(UOp::Neg, resize(e->a[0], w, true), w); r->fp = true; return r; }
+        if (e->op == Op::And && e->a[1]->imm == top - 1) return mkIntrin(w == 4 ? "fabsf" : "fabs", {resize(e->a[0], w, true)}, w, true);
+    }
+    if (e->k == EK::Call && e->fp && fp && w < e->w) { auto r = std::make_shared<Expr>(*e); r->w = (u8)w; return r; }
     if (e->fp && w > e->w) return mkIntrin(e->w == 8 ? "_mm_set_sd" : "_mm_set_ss", {e}, w);
     if (fp && !e->fp && w == 4 && e->w == 8) return resize(simplify(mkCast(e, 4, false)), 4, true);
     if (e->w == w) return mkIntrin(fp ? (w == 8 ? "COERCE_DOUBLE" : "COERCE_FLOAT")
                                       : (w == 8 ? "COERCE_UNSIGNED_INT64" : "COERCE_UNSIGNED_INT"), {e}, w, fp);
-    return mkIntrin(w == 4 ? "LODWORD" : "LOBYTE", {e}, w, fp);
+    return mkIntrin(w == 8 ? "LOQWORD" : w == 4 ? "LODWORD" : w == 2 ? "LOWORD" : "LOBYTE", {e}, w, fp);
 }
 
 ExprPtr condOf(CC cc, const Expr& f, bool alsoEqual) {
@@ -585,20 +634,32 @@ ExprPtr condOf(CC cc, const Expr& f, bool alsoEqual) {
         if (cc == CC::NB) return mkUn(UOp::LNot, mkIntrin("__CFADD__", {a, b}, 1), 1);
         if (cc == CC::O)  return mkIntrin("__OFADD__", {a, b}, 1);
         if (cc == CC::NO) return mkUn(UOp::LNot, mkIntrin("__OFADD__", {a, b}, 1), 1);
+        const bool below = cc == CC::L || cc == CC::NL, upTo = cc == CC::LE || cc == CC::NLE;
+        if ((below || upTo) && b->k == EK::Const && !b->isAddr && (b->imm & maskOf(a->w)) && (b->imm & maskOf(a->w)) != 1ull << (a->w * 8 - 1))
+            return simplify(cmp(cc == CC::L ? Op::Slt : cc == CC::NL ? Op::Sge : cc == CC::LE ? Op::Sle : Op::Sgt, a, mkConst(0 - b->imm, a->w)));
         a = mkBin(Op::Add, a, b, a->w);
+    }
+    if (k == FK::Carry && (cc == CC::B || cc == CC::NB)) {
+        r = mkBin(Op::LOr, cmp(Op::Ult, a, b), mkBin(Op::LAnd, cmp(Op::Eq, clone(a), clone(b)), clone(f.a[2]), 1), 1);
+        return simplify(cc == CC::B ? r : mkUn(UOp::LNot, r, 1));
     }
     if (k == FK::Borrow) {
         const ExprPtr& less = f.a[2];
         const bool wide = cc == CC::L || cc == CC::NL || cc == CC::B || cc == CC::NB || cc == CC::S || cc == CC::NS;
-        const bool none = less->k == EK::Const && !less->imm;
-        if (wide && (none || (less->k == EK::Bin && less->op == Op::Ult && less->a[0]->w == 4))) {
+        const bool none = less->k == EK::Const && !less->imm, turned = less->k == EK::Bin && less->op == Op::Ugt;
+        if (wide && (none || (less->k == EK::Bin && (less->op == Op::Ult || turned) && less->a[0]->w == 4))) {
             const auto pair = [](const ExprPtr& hi, const ExprPtr& lo) {
                 if (hi->k == EK::Const && lo->k == EK::Const) return mkConst(hi->imm << 32 | (lo->imm & 0xFFFFFFFF), 8);
                 return mkIntrin("__PAIR64__", {clone(hi), clone(lo)}, 8);
             };
-            const ExprPtr x = none ? a : pair(a, less->a[0]), y = none ? b : pair(b, less->a[1]);
+            const ExprPtr x = none ? a : pair(a, less->a[turned]), y = none ? b : pair(b, less->a[!turned]);
             if (cc == CC::S || cc == CC::NS) return simplify(cmp(cc == CC::S ? Op::Slt : Op::Sge, mkBin(Op::Sub, x, y, x->w), mkConst(0, x->w)));
             return simplify(cmp(cc == CC::L ? Op::Slt : cc == CC::NL ? Op::Sge : cc == CC::B ? Op::Ult : Op::Uge, x, y));
+        }
+        if (wide && cc != CC::S && cc != CC::NS) {
+            const Op op = cc == CC::B || cc == CC::NB ? Op::Ult : Op::Slt;
+            r = mkBin(Op::LOr, cmp(op, a, b), mkBin(Op::LAnd, cmp(Op::Eq, clone(a), clone(b)), clone(less), 1), 1);
+            return simplify(cc == CC::B || cc == CC::L ? r : mkUn(UOp::LNot, r, 1));
         }
         a = mkBin(Op::Sub, mkBin(Op::Sub, a, b, a->w), mkCast(clone(less), a->w, false), a->w);
     }
