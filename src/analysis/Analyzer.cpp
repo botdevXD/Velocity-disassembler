@@ -465,6 +465,11 @@ static bool passesOn(const Image& img, VA va) {
     return p[0] == 0x51 && p[1] == 0xE8 && p[6] == 0x59 && p[7] == 0xC3;
 }
 
+static bool sameMemory(const ZydisDecodedOperand& a, const ZydisDecodedOperand& b) {
+    return a.type == ZYDIS_OPERAND_TYPE_MEMORY && b.type == ZYDIS_OPERAND_TYPE_MEMORY && a.size == b.size && a.mem.segment == b.mem.segment && a.mem.base == b.mem.base &&
+           a.mem.index == b.mem.index && a.mem.scale == b.mem.scale && a.mem.disp.value == b.mem.disp.value;
+}
+
 template <class Copies>
 static bool matchSwitch(const Image& img, const Section& code, const RawInsn& jmp, Copies&& copies,
                         const std::vector<RawInsn>& back, const std::vector<Loaded>& loaded, u32 limit, SwitchTable& out, VA& open, VA& from) {
@@ -644,6 +649,12 @@ static bool matchSwitch(const Image& img, const Section& code, const RawInsn& jm
                    r.ops[1].type == ZYDIS_OPERAND_TYPE_REGISTER) {
             names.push_back(r.ops[1].reg.value);
         } else {
+            if (!img.is64() && r.d.mnemonic == ZYDIS_MNEMONIC_MOV && k + 2 < back.size() && sameMemory(r.ops[1], back[k + 2].ops[0]) &&
+                back[k + 2].d.mnemonic == ZYDIS_MNEMONIC_CMP && back[k + 2].ops[1].type == ZYDIS_OPERAND_TYPE_IMMEDIATE) {
+                const u64 n = back[k + 2].ops[1].imm.value.u;
+                if (n < 1024 && back[k + 1].d.mnemonic == ZYDIS_MNEMONIC_JNBE) bound = (u32)n + 1;
+                if (n < 1024 && back[k + 1].d.mnemonic == ZYDIS_MNEMONIC_JNB) bound = (u32)n;
+            }
             break;
         }
     }

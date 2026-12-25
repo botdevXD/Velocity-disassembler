@@ -337,6 +337,12 @@ This one makes functions that end in junk or share code, and checks where they e
 python tests/labels/run.py build/bin/Release/velocity_dism_cli.exe build/roundtrip/subject.dll
 ```
 
+This one compiles functions with all kinds of `switch` for 32-bit with three optimization levels, compiles their pseudocode again and checks that both give the same results:
+
+```powershell
+python tests/switches/run.py build/bin/Release/velocity_dism_cli.exe build/switches
+```
+
 This one makes files with normal and UTF-16 strings right behind each other and checks that every one is found whole. In programs you add at the end, it checks that no two strings overlap:
 
 ```powershell
