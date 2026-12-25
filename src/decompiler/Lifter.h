@@ -29,6 +29,8 @@ private:
 
     void one(size_t i);
     void generic(const Insn& in);
+    void raw(const Insn& in, std::vector<E> args, const std::string& name);
+    bool asksSubleaf() const;
     bool lockedOp(const Insn& in);
     bool sse(const Insn& in, size_t i);
     bool stringOp(const Insn& in);

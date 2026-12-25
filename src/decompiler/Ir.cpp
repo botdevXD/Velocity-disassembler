@@ -61,6 +61,22 @@ ExprPtr mkIntrin(std::string name, std::vector<ExprPtr> a, int w, bool fp) {
     e->fp = fp;
     return e;
 }
+ExprPtr mkOnce(std::string name, int w) {
+    ExprPtr e = mkIntrin(std::move(name), {}, w);
+    e->once = 2;
+    return e;
+}
+std::string registerName(int reg, int w) {
+    static constexpr const char* kNames[] = {"AX", "CX", "DX", "BX", "SP", "BP", "SI", "DI"};
+    if (reg >= 16) return "_XMM" + std::to_string(reg - 16);
+    return reg < 8 ? std::string(w == 8 ? "_R" : "_E") + kNames[reg] : "_R" + std::to_string(reg);
+}
+ExprPtr mkResult(int reg, int w) {
+    ExprPtr e = mkIntrin(registerName(reg, w), {}, w);
+    e->isAddr = true;
+    e->once = 1;
+    return e;
+}
 ExprPtr mkFlags(FK k, ExprPtr a, ExprPtr b) {
     auto e = node(EK::Flags, 1);
     e->fk = k;
@@ -93,7 +109,7 @@ bool equal(const ExprPtr& x, const ExprPtr& y) {
         case EK::Bin:    if (x->op != y->op) return false; break;
         case EK::Cast:   if (x->sgn != y->sgn) return false; break;
         case EK::Insert: if (x->imm != y->imm) return false; break;
-        case EK::Intrin: if (x->name != y->name) return false; break;
+        case EK::Intrin: if (x->name != y->name || x->once > 1) return false; break;
         case EK::Cond:   if (x->cc != y->cc) return false; break;
         case EK::Flags:  if (x->fk != y->fk || x->imm != y->imm) return false; break;
         case EK::Call:   return false;
@@ -172,7 +188,7 @@ static ExprPtr simpCast(ExprPtr e) {
                     case Op::Shl:
                         if (isC(x->a[1]) && x->a[1]->imm < (u64)w * 8)
                             return simpBin(mkBin(Op::Shl, simpCast(mkCast(x->a[0], w, false)), x->a[1], w));
-                        return e;
+                        return isC(x->a[1]) && x->a[1]->imm < 64 ? mkConst(0, w) : e;
                     default: return e;
                 }
             case EK::Intrin: return x->w == 16 && w <= 8 ? resize(x, w, false) : e;
@@ -265,6 +281,33 @@ static ExprPtr simpCompare(ExprPtr e) {
             return simpCompare(mkBin(e->op, x, mkConst((u64)s, n), 1));
     }
     return e;
+}
+
+static ExprPtr joined(const ExprPtr& a, const ExprPtr& b) {
+    const auto low = [](const ExprPtr& e) -> ExprPtr {
+        const ExprPtr& x = e->k == EK::Cast && !e->sgn && !e->fp && e->a[0]->w == 4 ? e->a[0] : e;
+        return x != e && x->k == EK::Cast && !x->fp && x->a[0]->w == 8 && !x->a[0]->fp ? x->a[0] : x != e && x->k == EK::Var ? x : nullptr;
+    };
+    const auto same = [](const ExprPtr& x, const ExprPtr& whole) {
+        return whole->k == EK::Var && x->k == EK::Var && x->var == whole->var && !x->fp && !whole->fp;
+    };
+    for (int i = 0; i < 2; ++i) {
+        const ExprPtr &p = i ? b : a, &q = i ? a : b;
+        if (q->k == EK::Bin && q->op == Op::And && isC(q->a[1], 0xFFFFFFFF00000000ull) && q->a[0]->k == EK::Var && p->k == EK::Cast && !p->sgn && !p->fp && p->a[0]->w == 4 &&
+            p->a[0]->k == EK::Bin && (p->a[0]->op == Op::Or || p->a[0]->op == Op::Xor || p->a[0]->op == Op::And) && isC(p->a[0]->a[1]) && !p->a[0]->a[1]->isAddr) {
+            const ExprPtr l = low(mkCast(p->a[0]->a[0], 8, false));
+            const u64 with = p->a[0]->a[1]->imm & 0xFFFFFFFF;
+            if (l && same(l, q->a[0])) return simpBin(mkBin(p->a[0]->op, q->a[0], mkConst(p->a[0]->op == Op::And ? with | 0xFFFFFFFF00000000ull : with, 8), 8));
+        }
+        const ExprPtr l = low(p);
+        if (!l || q->k != EK::Bin || !isC(q->a[1])) continue;
+        ExprPtr h = q->a[0];
+        if (q->op == Op::And && q->a[1]->imm == 0xFFFFFFFF00000000ull && h->w == 8 && same(l, h)) return h;
+        if (!(q->op == Op::Shl && q->a[1]->imm == 32) && !(q->op == Op::Mul && q->a[1]->imm == 1ull << 32)) continue;
+        while (h->k == EK::Cast && !h->fp && !h->a[0]->fp && h->a[0]->w >= 4) h = h->a[0];
+        if (h->k == EK::Bin && h->op == Op::Shr && isC(h->a[1], 32) && h->a[0]->w == 8 && same(l, h->a[0])) return h->a[0];
+    }
+    return nullptr;
 }
 
 static ExprPtr simpBin(ExprPtr e) {
@@ -363,6 +406,8 @@ static ExprPtr simpBin(ExprPtr e) {
         }
     }
     if (e->op == Op::And) {
+        if (isC(b) && a->k == EK::Bin && (a->op == Op::Or || a->op == Op::Add) && a->a[1]->k == EK::Bin && a->a[1]->op == Op::Shl && isC(a->a[1]->a[1]) &&
+            a->a[1]->a[1]->imm < 64 && b->imm < 1ull << a->a[1]->a[1]->imm) return simpBin(mkBin(Op::And, a->a[0], b, w));
         if (isC(b, 0)) return b;
         if (isC(b, ~0ull) || equal(a, b)) return a;
         if (isC(b) && a->k == EK::Bin && a->op == Op::And && isC(a->a[1]))
@@ -372,6 +417,8 @@ static ExprPtr simpBin(ExprPtr e) {
         for (int n : {1, 2, 4})
             if (n < w && isC(b, maskOf(n))) return simpCast(mkCast(simpCast(mkCast(a, n, false)), w, false));
     }
+    if (e->op == Op::Or && w == 8)
+        if (const ExprPtr whole = joined(a, b)) return whole;
     if (e->op == Op::Or) {
         if (isC(b, 0) || equal(a, b)) return a;
         if (isC(b, ~0ull)) return b;
@@ -432,6 +479,12 @@ bool hasKind(const ExprPtr& e, EK k) {
     bool r = false;
     walk(e, [&](const ExprPtr& x) { r |= x->k == k; });
     return r;
+}
+
+int onceIn(const ExprPtr& e) {
+    int most = 0;
+    walk(e, [&](const ExprPtr& x) { most = std::max<int>(most, x->once); });
+    return most;
 }
 
 int nodeCount(const ExprPtr& e) {

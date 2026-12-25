@@ -34,6 +34,15 @@ std::vector<StringRef> findStrings(const Program& prog, ThreadPool& pool) {
     pool.parallelFor(0, parts.size(), [&](size_t i) {
         const Part& p = parts[i];
         const size_t minLen = p.code ? 16 : 5;
+        const auto startsWide = [&](RVA r) {
+            const bool behind = r >= 2 && !mem[r - 1] && isText(mem[r - 2]);
+            if (!behind && (!r || !isText(mem[r - 1]))) return true;
+            const RVA last = behind ? r - 2 : r;
+            size_t run = 1;
+            while (run < minLen && run <= last && isText(mem[last - run])) ++run;
+            const bool own = run > 1 && run < minLen && !(last & 3);
+            return behind ? run > 1 && !own : own;
+        };
         for (RVA r = p.from; r < p.to; ++r) {
             if (!isText(mem[r])) continue;
             const bool wide = r + 1 < p.end && mem[r + 1] == 0;
@@ -42,18 +51,16 @@ std::vector<StringRef> findStrings(const Program& prog, ThreadPool& pool) {
                 if (r == p.from && r && isText(mem[r - 1]) && prog.image()->sectionForVA(img.rvaToVA(r - 1)) ==
                                                               prog.image()->sectionForVA(img.rvaToVA(r))) {
                     while (r < p.to && isText(mem[r])) ++r;
+                    if (r < p.to && !mem[r]) r -= 2;
                     continue;
                 }
                 RVA e = r;
                 while (e < p.end && isText(mem[e])) ++e;
                 if (e < p.end && mem[e] == 0 && e - r >= minLen && !prog.isCodeByte(img.rvaToVA(r)))
                     found[i].push_back({(u32)r, (u32)(e - r), false});
-                r = e;
+                r = e < p.end && !mem[e] ? e - 2 : e;
             } else {
-                // A printable byte followed by zero can also end a narrow string.
-                // In that case the next wide string starts here.
-                if (r >= 2 && isText(mem[r - 2]) && mem[r - 1] == 0 &&
-                    (r < 3 || !isText(mem[r - 3]))) continue;
+                if (!startsWide(r)) continue;
                 size_t n = 1;
                 while (r + 2 * n + 1 < p.end && isText(mem[r + 2 * n]) && mem[r + 2 * n + 1] == 0) ++n;
                 const bool ended = r + 2 * n + 1 < p.end && mem[r + 2 * n] == 0 && mem[r + 2 * n + 1] == 0;

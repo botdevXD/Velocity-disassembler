@@ -106,7 +106,7 @@ static void drawRename() {
         name.erase(name.find_last_not_of(" \t") + 1);
         const std::string was = g.program->refName(g.renameVA);
         if (variable) why = renameVariable(g.renameVA, g.renameVariable, name);
-        else { const Change change; why = g.program->rename(g.renameVA, name); }
+        else { const Change change; why = renameAddress(g.renameVA, name); }
         if (!why.empty()) focus = true;
         else if (!variable) {
             renamed();

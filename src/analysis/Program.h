@@ -75,6 +75,8 @@ public:
     void setXrefs(RawVector<XrefRec> sorted) { xrefs_ = std::move(sorted); }
     const RawVector<XrefRec>& xrefs() const { return xrefs_; }
     std::vector<Xref> xrefsTo(VA va) const;
+    std::span<const XrefRec> refsTo(VA va) const;
+    bool canLabel(VA va) const;
     std::string where(VA va) const;
 
     void setGuards(std::vector<Guarded> guards);
@@ -125,6 +127,7 @@ private:
     std::vector<std::unique_ptr<Arena>>         arenas_;
     FunctionMap                                 funcs_;
     void setName(RVA rva, const std::string& name);
+    BasicBlock* unlabelled(VA va, const Function*& fn) const;
     std::string pretty(const char* symbol, bool full) const;
     std::string plainName(VA va, const char* symbol) const;
     std::map<RVA, std::string>                  names_;

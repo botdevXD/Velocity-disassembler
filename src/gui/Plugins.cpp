@@ -466,7 +466,7 @@ static int VD_CALL apiRename(uint64_t address, const char* name) {
     if (!name) return 0;
     return answer(0, [&] {
         std::string why;
-        { const Change change; why = g.program->rename(address, name); }
+        { const Change change; why = renameAddress(address, name); }
         if (!why.empty()) { t_error = why; return 0; }
         renamed();
         return 1;

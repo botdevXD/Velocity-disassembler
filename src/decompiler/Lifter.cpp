@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <optional>
+#include <utility>
 
 using namespace velocity_dism::ir;
 
@@ -437,10 +439,19 @@ void Lifter::one(size_t i) {
         case ZYDIS_MNEMONIC_PUSHFQ: case ZYDIS_MNEMONIC_PUSHFD: {
             const int t = newTemp_();
             Stmt& s = push(SK::Call);
-            s.e = mkIntrin("__readeflags", {}, ptr_);
+            s.e = mkOnce("__readeflags", ptr_);
             s.def = t;
             assign(kRsp, mkBin(Op::Add, mkVar(kRsp, ptr_), mkConst((u64)-ptr_, ptr_), ptr_));
             store(mkVar(kRsp, ptr_), mkVar(t, ptr_));
+            return;
+        }
+        case ZYDIS_MNEMONIC_RDTSC: {
+            const int t = newTemp_();
+            Stmt& s = push(SK::Call);
+            s.e = mkOnce("__rdtsc", 8);
+            s.def = t;
+            setReg(ZYDIS_REGISTER_EAX, mkCast(mkVar(t, 8), 4, false));
+            setReg(ZYDIS_REGISTER_EDX, mkCast(mkBin(Op::Shr, mkVar(t, 8), mkConst(32, 1), 8), 4, false));
             return;
         }
         case ZYDIS_MNEMONIC_POPFQ: case ZYDIS_MNEMONIC_POPFD: {
@@ -1249,20 +1260,70 @@ void Lifter::generic(const Insn& in) {
         if (writesFlags(in.d)) setFlags(mkFlags(FK::Res, mkIntrin("__flags_" + std::string(mn ? mn : ""), {}, 4)));
         return;
     }
+    raw(in, std::move(args), name);
+}
+
+bool Lifter::asksSubleaf() const {
+    std::optional<u64> leaf;
+    bool leafSet = false, subSet = false;
+    for (size_t k = now_; k-- > 0 && !insns_[k].raw->isCall();) {
+        const Insn& in = insns_[k];
+        for (int i = 0; i < in.d.operand_count; ++i) {
+            const auto& op = in.o[i];
+            if (op.type != ZYDIS_OPERAND_TYPE_REGISTER || !isGpr(op.reg.value) || !(op.actions & ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
+            const int loc = ZydisRegisterGetId(ZydisRegisterGetLargestEnclosing(mode_, op.reg.value));
+            subSet |= loc == kRcx;
+            if (loc != kRax || std::exchange(leafSet, true)) continue;
+            const auto& by = in.o[1];
+            if (in.d.mnemonic == ZYDIS_MNEMONIC_MOV && by.type == ZYDIS_OPERAND_TYPE_IMMEDIATE) leaf = by.imm.value.u & 0xFFFFFFFF;
+            else if (in.d.mnemonic == ZYDIS_MNEMONIC_XOR && by.type == ZYDIS_OPERAND_TYPE_REGISTER && by.reg.value == op.reg.value) leaf = 0;
+        }
+    }
+    if (!subSet || !leaf) return subSet;
+    for (const u64 n : {4ull, 7ull, 0xBull, 0xDull, 0xFull, 0x10ull, 0x12ull, 0x14ull, 0x17ull, 0x18ull, 0x1Aull, 0x1Bull, 0x1Dull, 0x1Eull, 0x1Full, 0x20ull, 0x23ull, 0x24ull, 0x8000001Dull, 0x80000026ull})
+        if (*leaf == n) return true;
+    return false;
+}
+
+void Lifter::raw(const Insn& in, std::vector<E> args, const std::string& name) {
+    struct Reg { int loc, w; };
+    std::vector<Reg> given, taken;
+    const auto add = [&](std::vector<Reg>& to, ZydisRegister r, int least) {
+        if (!isGpr(r)) return;
+        const int loc = ZydisRegisterGetId(ZydisRegisterGetLargestEnclosing(mode_, r)), w = std::max(least, ZydisRegisterGetWidth(mode_, r) / 8);
+        if (loc == kRsp) return;
+        const auto same = std::find_if(to.begin(), to.end(), [&](const Reg& x) { return x.loc == loc; });
+        if (same == to.end()) to.push_back({loc, w}); else same->w = std::max(same->w, w);
+    };
+    const auto m = in.d.mnemonic;
+    const bool system = m == ZYDIS_MNEMONIC_SYSCALL || m == ZYDIS_MNEMONIC_SYSENTER || (m == ZYDIS_MNEMONIC_INT && (in.o[0].imm.value.u == 0x2E || in.o[0].imm.value.u == 0x80));
+    if (system) { add(given, ZYDIS_REGISTER_EAX, 4); add(taken, ptr_ == 8 ? ZYDIS_REGISTER_RAX : ZYDIS_REGISTER_EAX, ptr_); }
+    std::vector<int> lost;
+    for (int i = 0; i < in.d.operand_count; ++i) {
+        const auto& op = in.o[i];
+        if (op.type == ZYDIS_OPERAND_TYPE_MEMORY) {
+            for (const ZydisRegister r : {op.mem.base, op.mem.index})
+                if (r != ZYDIS_REGISTER_NONE && isGpr(r) && ZydisRegisterGetId(ZydisRegisterGetLargestEnclosing(mode_, r)) != kRbp) add(given, r, 4);
+            continue;
+        }
+        if (op.type != ZYDIS_OPERAND_TYPE_REGISTER) continue;
+        const bool wr = op.actions & ZYDIS_OPERAND_ACTION_MASK_WRITE, part = wr && op.size < 32;
+        if ((op.actions & ZYDIS_OPERAND_ACTION_MASK_READ || part) && !(m == ZYDIS_MNEMONIC_CPUID && op.reg.value == ZYDIS_REGISTER_ECX && !asksSubleaf())) add(given, op.reg.value, part ? ptr_ : 1);
+        if (!wr) continue;
+        add(taken, op.reg.value, ptr_);
+        if (isVec(op.reg.value)) lost.push_back(kXmm0 + ZydisRegisterGetId(op.reg.value));
+    }
+    for (const Reg& r : given) push(SK::Call).e = mkIntrin("__set" + registerName(r.loc, ptr_), {mkVar(r.loc, r.w)}, r.w);
     Stmt& s = push(SK::Asm);
     s.text = dis_.format(*in.raw);
     s.e = mkIntrin(name, std::move(args), 4);
-    for (int i = 0; i < in.d.operand_count; ++i) {
-        const auto& op = in.o[i];
-        if (op.type != ZYDIS_OPERAND_TYPE_REGISTER || !(op.actions & ZYDIS_OPERAND_ACTION_MASK_WRITE)) continue;
-        if (isGpr(op.reg.value)) {
-            int loc = ZydisRegisterGetId(ZydisRegisterGetLargestEnclosing(mode_, op.reg.value));
-            if (loc != kRsp) s.clob.push_back(loc);
-        } else if (isVec(op.reg.value)) {
-            s.clob.push_back(kXmm0 + ZydisRegisterGetId(op.reg.value));
-        }
-    }
+    s.clob = std::move(lost);
     if (writesFlags(in.d)) s.clob.push_back(kFlags);
+    for (const Reg& r : taken) {
+        Stmt& t = push(SK::Call);
+        t.e = mkResult(r.loc, ptr_);
+        t.def = r.loc;
+    }
 }
 
 }

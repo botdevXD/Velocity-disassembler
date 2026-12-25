@@ -26,11 +26,12 @@ You get two programs:
 
 **Views**
 
-- Linear view of the whole image, every section included, not just the current function
+- Linear view of the whole image, every section included, not just the current function. An address gets a label only if something jumps or refers to it, and the label lists the exact places, like `sub_401000+5Ej`. Double click one to go there
 - Control flow graph of a function
 - Pseudocode with typed variables, strings, global names, structure offsets, loops and `switch`
 - Up to three views side by side, with panels you can dock where you like. The linear view and the pseudocode follow each other's cursor
 - Line numbers in the pseudocode
+- Instructions without a C form keep what goes in and what comes out: `_RAX = 1;`, `__asm { cpuid }`, `v5 = _RCX;`
 - `try`/`catch` in Windows, Mac and Linux programs, and `__try`/`__except`/`__finally` in Windows programs, with the code of the handlers and the type they catch
 - Hand-written code that passes values in unusual registers, like AES and SHA routines: they show up by name in the function and where it is called, for example `_XMM2 = ...` and `v5 = _XMM2`
 - Object unwinding: the destructors that only run when an exception passes, as `__wind { ... } __unwind { ... }` like in IDA. Turn it off with **View > Show object unwinding**, or with `--no-unwinds` on the command line
@@ -49,7 +50,7 @@ You get two programs:
 - Search for text, regular expressions, constants and byte patterns with `??`
 - Show constants in hex or decimal
 - Reset the pointer type of a variable
-- Fake code in obfuscated programs is found and left out: jumps whose condition always has the same result, jumps over junk bytes, and code that could never run. The junk stays visible as data in the listing
+- Fake code in obfuscated programs is found and left out: jumps whose condition always has the same result, jumps over junk bytes, and code that could never run. In 64-bit Windows programs a function also ends where the exception table says it does, so junk can't pull the next function into it. The junk stays visible as data in the listing
 - Functions with more than 6,000 instructions are decompiled in the background, so the window stays usable
 - C++ names are demangled
 - C++ classes are read from RTTI: vftables, type descriptors, base classes and thrown types get their names without a PDB, and every field is labelled. Linux and Mac programs get their type info and vtables named the same way
@@ -328,6 +329,18 @@ This one makes large functions with hundreds of fake jumps and compares their ps
 
 ```powershell
 python tests/fakes/run.py build/bin/Release/velocity_dism_cli.exe
+```
+
+This one makes functions that end in junk or share code, and checks where they end, that every label in the listing has a real jump or reference behind it, and that every jump has its label. It also checks any Windows programs you add at the end:
+
+```powershell
+python tests/labels/run.py build/bin/Release/velocity_dism_cli.exe build/roundtrip/subject.dll
+```
+
+This one makes files with normal and UTF-16 strings right behind each other and checks that every one is found whole. In programs you add at the end, it checks that no two strings overlap:
+
+```powershell
+python tests/strings/run.py build/bin/Release/velocity_dism_cli.exe build/roundtrip/subject.dll
 ```
 
 These two assemble 32-bit functions with unusual endings and unusual ways to pass arguments, and check where the functions end and what their calls get:

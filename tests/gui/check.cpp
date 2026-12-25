@@ -1475,6 +1475,66 @@ static void madeStrings(const std::string& path) {
     draw(2);
 }
 
+static void labels(const std::string& path) {
+    const auto need = [](bool ok, const std::string& what) { if (!ok) complain(("labels: " + what + " [" + g.status + "]").c_str()); };
+    load(path);
+    if (g.askPdb != App::Pdb::None || !g.program) { draw(3); press(180); ready(); }
+    g_size = ImVec2(1424, 1012);
+    showMode(kLinear);
+    draw(2);
+    const auto rows = [](const analysis::Listing& l) { std::vector<std::string> v; for (i64 r = 0; r < l.rowCount(); ++r) v.push_back(l.row(r)); return v; };
+    const std::vector<std::string> before = rows(*g.listing);
+    std::vector<VA> bare;
+    size_t named = 0, jumps = 0;
+    for (const auto& [entry, fn] : g.program->functions())
+        for (const auto& b : fn.blocks) {
+            if (b.start == fn.entry || g.program->functionContaining(b.start) != &fn) continue;
+            const i64 r = g.listing->itemRow(b.start);
+            const bool there = r > 0 && before[(size_t)r - 1].find(g.program->fullName(b.start) + ":") != std::string::npos;
+            need(there == b.label, "the label of " + g.program->where(b.start) + " is wrong");
+            need(g.listing->addressOf(r) == b.start && (!there || g.listing->addressOf(r - 1) == b.start), "a row of " + g.program->where(b.start) + " has another address");
+            (b.label ? named : jumps) += 1;
+            if (!b.label) bare.push_back(b.start);
+        }
+    need(named > 10 && bare.size() > 10, "too few blocks");
+    std::shuffle(bare.begin(), bare.end(), g_rng);
+    bare.resize(std::min<size_t>(bare.size(), 30));
+    for (size_t i = 0; i < bare.size(); ++i) {
+        const VA va = bare[i];
+        const i64 r = g.listing->itemRow(va), count = g.listing->rowCount();
+        const std::vector<std::string> was = rows(*g.listing);
+        jumpTo(va, true, true);
+        draw();
+        const std::string name = "bare_" + std::to_string(i);
+        if (i % 3) need(renameAddress(va, name).empty(), "no name for " + g.program->where(va));
+        else { askRename(va, g.program->symbolName(va)); draw(2); type(name); key(ImGuiKey_Enter); draw(2); }
+        need(g.program->nameForVA(va) == name, "it has another name");
+        const std::vector<std::string> now = rows(*g.listing);
+        need(g.listing->rowCount() == count + 1 && (i64)now.size() == count + 1, "not one row more");
+        need(now[(size_t)r].find(" " + name + ":") != std::string::npos && now[(size_t)r + 1] == was[(size_t)r] && now.back() == was.back(), "the new row is " + now[(size_t)r]);
+        need(g.disasmView.caretRow() == r + 1 && g.listing->itemRow(va) == r + 1, "the cursor stayed behind");
+        const analysis::Listing whole(*g.program, g.pool.get());
+        need(now == rows(whole), "the listing is another one than after building it all, at " + g.program->where(va));
+        draw();
+    }
+    for (const VA va : bare) need(renameAddress(va, "").empty(), "the name does not go away");
+    need(g.listing->rowCount() == (i64)before.size() + (i64)bare.size(), "rows went missing");
+    size_t followed = 0;
+    for (i64 r = 0; r < g.listing->rowCount() && followed < 200; ++r) {
+        const Line line(g.listing->markedRow(r));
+        const size_t at = line.s.find("CODE XREF: ");
+        if (at == std::string::npos) continue;
+        const auto from = wordToVA(line.wordAt((int)at + 12));
+        const i64 to = from ? g.listing->itemRow(*from) : -1;
+        need(from && g.listing->addressOf(to) == from, "a reference leads nowhere: " + line.s);
+        if (from) if (const auto* in = g.listing->info(to).insn; in && in->hasTarget) need(in->target == g.listing->addressOf(r), "a reference leads to another jump: " + line.s);
+        ++followed;
+    }
+    std::printf("  %zu labels, %zu blocks without one, %zu of them named, %zu references followed\n", named, jumps, bare.size(), followed);
+    clearAll();
+    draw(2);
+}
+
 static void lineAddresses(const std::string& path) {
     load(path);
     if (g.askPdb != App::Pdb::None || !g.program) { draw(3); press(180); ready(); }
@@ -2394,6 +2454,7 @@ int main(int argc, char** argv) {
     if (seed == -9 && debuggerWorks()) { g_doing = "addresses of lines"; for (int i = 0; i < 2; ++i) lineAddresses(g_files[i]); return finish(); }
     if (seed == -8) { g_doing = "debugger"; debugging(); return finish(); }
     if (seed == -7) { g_doing = "made strings"; for (int i = 0; i < 2; ++i) madeStrings(g_files[i]); return finish(); }
+    if (seed == -11) { g_doing = "labels"; for (int i = 0; i < 2; ++i) labels(g_files[i]); return finish(); }
     if (seed == -10) { g_doing = "object unwinding"; for (int i = 0; i < 2; ++i) unwinding(g_files[i]); return finish(); }
     if (seed == -6) { g_doing = "numbers"; for (int i = 0; i < 2; ++i) numbers(g_files[i]); return finish(); }
     if (seed == -5) { g_doing = "comments"; for (int i = 0; i < 2; ++i) comments(g_files[i]); return finish(); }
@@ -2416,6 +2477,8 @@ int main(int argc, char** argv) {
         for (int i = 0; i < 2 && debuggerWorks(); ++i) lineAddresses(g_files[i]);
         g_doing = "made strings";
         for (int i = 0; i < 2; ++i) madeStrings(g_files[i]);
+        g_doing = "labels";
+        for (int i = 0; i < 2; ++i) labels(g_files[i]);
         g_doing = "numbers";
         for (int i = 0; i < 2; ++i) numbers(g_files[i]);
         g_doing = "comments";

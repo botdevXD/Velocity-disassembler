@@ -44,6 +44,7 @@ struct Expr {
     bool tied   = false;
     bool isAddr = false;
     bool plain  = false;
+    u8   once   = 0;
     Op   op     = Op::Add;
     UOp  uop    = UOp::Neg;
     CC   cc     = CC::Z;
@@ -67,6 +68,9 @@ ExprPtr mkBin(Op op, ExprPtr a, ExprPtr b, int w, bool fp = false);
 ExprPtr mkUn(UOp op, ExprPtr a, int w);
 ExprPtr mkCast(ExprPtr a, int w, bool sgn, bool fp = false);
 ExprPtr mkIntrin(std::string name, std::vector<ExprPtr> a, int w, bool fp = false);
+ExprPtr mkOnce(std::string name, int w);
+ExprPtr mkResult(int reg, int w);
+std::string registerName(int reg, int w);
 ExprPtr mkFlags(FK k, ExprPtr a, ExprPtr b = nullptr);
 ExprPtr mkCond(CC cc, ExprPtr flags);
 
@@ -80,6 +84,7 @@ ExprPtr simplify(const ExprPtr& e);
 ExprPtr resize(const ExprPtr& e, int w, bool fp);
 bool    hasKind(const ExprPtr& e, EK k);
 int     nodeCount(const ExprPtr& e);
+int     onceIn(const ExprPtr& e);
 ExprPtr condOf(CC cc, const Expr& flags);
 
 template <class F> void walk(const ExprPtr& e, F&& f) {

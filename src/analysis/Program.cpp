@@ -99,6 +99,15 @@ std::string Program::marked(VA va, std::string name) const {
     return !hasName(va) && image_->symbolForVA(va) ? markName(image_->vaToRVA(va), name) : name;
 }
 
+std::span<const XrefRec> Program::refsTo(VA va) const {
+    if (!image_->vaInImage(va)) return {};
+    const u32 rva = static_cast<u32>(image_->vaToRVA(va));
+    const auto it = std::lower_bound(xrefs_.begin(), xrefs_.end(), rva, [](const XrefRec& x, u32 v) { return x.to < v; });
+    auto end = it;
+    while (end != xrefs_.end() && end->to == rva) ++end;
+    return {xrefs_.data() + (it - xrefs_.begin()), static_cast<size_t>(end - it)};
+}
+
 std::vector<Xref> Program::xrefsTo(VA va) const {
     std::vector<Xref> out;
     if (!image_->vaInImage(va)) return out;
@@ -530,11 +539,27 @@ static bool validName(const std::string& s) {
     return !start && s.size() <= 511;
 }
 
+BasicBlock* Program::unlabelled(VA va, const Function*& fn) const {
+    fn = functionContaining(va);
+    const size_t i = fn && fn->entry != va ? fn->blockIndex(va) : Function::kNoBlock;
+    return i == Function::kNoBlock || fn->blocks[i].label ? nullptr : &fn->blocks[i];
+}
+
+bool Program::canLabel(VA va) const {
+    const Function* fn = nullptr;
+    return unlabelled(va, fn) != nullptr;
+}
+
 void Program::setName(RVA rva, const std::string& name) {
     if (auto it = names_.find(rva); it != names_.end()) { byName_.erase(it->second); names_.erase(it); }
     if (!name.empty()) { names_[rva] = name; byName_[name] = rva; }
     const VA va = image_->rvaToVA(rva);
     if (Function* fn = function(va)) fn->name = !name.empty() ? name : image_->symbolForVA(va) ? fullName(va) : defaultName(va);
+    const Function* in = nullptr;
+    if (BasicBlock* b = name.empty() ? nullptr : unlabelled(va, in)) {
+        b->label = true;
+        for (++b; b != in->blocks.data() + in->blocks.size(); ++b) ++b->labels;
+    }
 }
 
 std::string Program::rename(VA va, const std::string& name) {

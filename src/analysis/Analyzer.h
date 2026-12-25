@@ -91,6 +91,7 @@ private:
     u32             ownerOf(u32 rva) const;
     bool            covered() const;
     void            keepRefs();
+    void            label(Function& fn, size_t symbol) const;
     void            discover(std::vector<VA> batch, Items& items, AnalyzerStats& stats, bool again);
     void            findThrows();
     void            findExits(const std::vector<const Item*>& home);

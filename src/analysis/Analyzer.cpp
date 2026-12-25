@@ -221,7 +221,7 @@ static Effects effectsOf(const ArgBits& args, const D& d, const O* ops) {
             const int n = numberOf(op.reg.value);
             if (op.actions & ZYDIS_OPERAND_ACTION_MASK_READ) {
                 if (n >= 0 && !zero && !(part && n >= 16)) e.read |= 1u << n;
-                if (!zero && !(part && b >= 0x100 && (i == 0 || (i == 1 && d.operand_count_visible == 3 && d.encoding != ZYDIS_INSTRUCTION_ENCODING_LEGACY)))) e.fx.rd |= b;
+                if (!zero && d.mnemonic != ZYDIS_MNEMONIC_CPUID && !(part && b >= 0x100 && (i == 0 || (i == 1 && d.operand_count_visible == 3 && d.encoding != ZYDIS_INSTRUCTION_ENCODING_LEGACY)))) e.fx.rd |= b;
                 e.raxRead |= n == 0 && !(zero && d.mnemonic != ZYDIS_MNEMONIC_XOR && d.mnemonic != ZYDIS_MNEMONIC_SUB);
             }
             if (op.actions & ZYDIS_OPERAND_ACTION_MASK_WRITE) {
@@ -1104,6 +1104,23 @@ Analyzer::Item Analyzer::analyzeOne(Function& fn, Worker& w) {
         return va < secTo;
     };
 
+    u32 partFrom = 0, partTo = narrow || onUnix || ranges_.empty() ? ~0u : 0;
+    const auto crosses = [&](u32 rva, u32 size) {
+        if (rva >= partFrom && rva < partTo) return rva + size > partTo;
+        const auto next = std::upper_bound(ranges_.begin(), ranges_.end(), rva, [](u32 v, const Range& r) { return v < r.begin; });
+        partFrom = next == ranges_.begin() ? 0 : std::prev(next)->begin;
+        partTo = next == ranges_.end() ? ~0u : next->begin;
+        if (next != ranges_.begin()) (rva < std::prev(next)->end ? partTo : partFrom) = std::prev(next)->end;
+        return rva + size > partTo;
+    };
+
+    const auto strays = [&](u32 rva, const Instruction& in, const Lean& d) {
+        const u64 to = in.target - base;
+        if (!strict || !in.hasTarget || d.raw.imm[0].size != 8 || narrow || onUnix || ranges_.empty() || (to >= partFrom && to < partTo) || to >> 32) return false;
+        const u32 here = ownerOf(rva), there = ownerOf(static_cast<u32>(to));
+        return here && there && here != there;
+    };
+
     bool walking = false;
     const auto reach = [&](VA to) { w.work.push_back(to); w.states.push_back(walking ? frame.state() : FrameTracker::State{}); };
 
@@ -1207,9 +1224,9 @@ Analyzer::Item Analyzer::analyzeOne(Function& fn, Worker& w) {
             const u32 self = static_cast<u32>(w.insns.size());
             Instruction& insn = w.insns.emplace_back();
             const auto shape = w.shapes.decode(va, img.imageData() + rva, static_cast<size_t>(secTo - va), insn);
-            if (!shape) {
+            if (const bool over = shape && crosses(rva, insn.length); !shape || over) {
                 w.insns.pop_back();
-                if (newer(img.imageData() + rva, static_cast<size_t>(secTo - va), x64)) break;
+                if (!over && newer(img.imageData() + rva, static_cast<size_t>(secTo - va), x64)) break;
                 w.odd = true;
                 if (self > runFirst) w.tags.back().ends |= Worker::kBroken; else w.lost.push_back(va);
                 break;
@@ -1251,7 +1268,8 @@ Analyzer::Item Analyzer::analyzeOne(Function& fn, Worker& w) {
                 rax = kKeeps;
             }
             tag.rax = rax;
-            if (known.flags & Worker::Known::kImpossible) { tag.ends |= Worker::kImpossible; w.odd = true; }
+            const bool stray = (insn.isCondJump() || insn.isUncondJump()) && strays(rva, insn, zi);
+            if (stray || known.flags & Worker::Known::kImpossible) { tag.ends |= Worker::kImpossible; w.odd = true; }
             if (x64 && w.abi.sysv) {
                 if (insn.isCall() || insn.isUncondJump()) {
                     if (floats) { tag.named |= floats; tag.ends |= Worker::kFloats; }
@@ -1349,7 +1367,7 @@ Analyzer::Item Analyzer::analyzeOne(Function& fn, Worker& w) {
                         insn.way = (sure->taken ? Instruction::kAlways : Instruction::kNever) | Instruction::kFake;
                         w.guesses.push_back({self, std::min(sure->since, self), false, sure->stepping});
                     }
-                    if (insn.hasTarget && !insn.skipsTarget()) {
+                    if (insn.hasTarget && !insn.skipsTarget() && !stray) {
                         if (narrow && !other(insn.target) && elsewhere(insn.target)) {
                             xref(insn.target, XrefKind::Branch);
                             w.calls.push_back(insn.target);
@@ -1359,6 +1377,7 @@ Analyzer::Item Analyzer::analyzeOne(Function& fn, Worker& w) {
                     break;
 
                 case FlowKind::Jump:
+                    if (stray) break;
                     if (insn.hasTarget) {
                         xref(insn.target, XrefKind::Jump);
                         if (other(insn.target) || elsewhere(insn.target) || (narrow && ((va == entry && insn.length == 5 && insn.target != entry) || leaves(self)))) {
@@ -1654,13 +1673,14 @@ Analyzer::Item Analyzer::analyzeOne(Function& fn, Worker& w) {
 
     w.leads.assign(n, 0);
     for (VA v : w.leaders) if (const u32 i = indexOf(v); i != kNone) w.leads[w.pos[i]] = 1;
-    for (VA v : w.nexts) if (const u32 i = indexOf(v); i != kNone) w.leads[w.pos[i]] = 1;
+    const auto leads = [&](u32 i) { if (!w.leads[i]) w.leads[i] = 2; };
+    for (VA v : w.nexts) if (const u32 i = indexOf(v); i != kNone) leads(w.pos[i]);
     if (!apart)
         for (u32 k = 0; k < n; ++k) {
             const VA next = insns[k].fallthrough();
             const bool over = k + 1 < n && next > insns[k + 1].address;
-            if (over) w.leads[k + 1] = 1;
-            if (over || insns[k].endsBlock()) if (const u32 i = indexOf(next); i != kNone) w.leads[w.pos[i]] = 1;
+            if (over) leads(k + 1);
+            if (over || insns[k].endsBlock()) if (const u32 i = indexOf(next); i != kNone) leads(w.pos[i]);
         }
 
     w.blocks.clear();
@@ -1678,6 +1698,7 @@ Analyzer::Item Analyzer::analyzeOne(Function& fn, Worker& w) {
             BasicBlock& b = w.blocks.emplace_back();
             b.start = insns[i].address;
             b.firstInsn = i;
+            b.label = w.leads[i] == 1 && b.start != entry;
             inside = true;
         }
         if (insns[i].endsBlock()) {
@@ -3144,6 +3165,26 @@ void Analyzer::keepRefs() {
         }));
 }
 
+void Analyzer::label(Function& fn, size_t symbol) const {
+    const Image& img = *prog_.image();
+    const auto& refs = prog_.xrefs();
+    if (fn.blocks.empty()) return;
+    const auto from = [&](auto it, u32 rva) { return std::lower_bound(it, refs.end(), rva, [](const XrefRec& x, u32 v) { return x.to < v; }); };
+    auto ref = from(refs.begin(), static_cast<u32>(img.vaToRVA(fn.blocks[0].start)));
+    u32 labels = 0;
+    for (BasicBlock& b : fn.blocks) {
+        const u32 rva = static_cast<u32>(img.vaToRVA(b.start));
+        if (!b.label && b.start != fn.entry) {
+            for (int k = 0; k < 16 && ref != refs.end() && ref->to < rva; ++k) ++ref;
+            if (ref != refs.end() && ref->to < rva) ref = from(ref, rva);
+            if (symbol < img.symbolCount() && img.symbolRva(symbol) < rva) symbol = img.symbolFrom(rva);
+            b.label = (ref != refs.end() && ref->to == rva) || (symbol < img.symbolCount() && img.symbolRva(symbol) == rva);
+        }
+        b.labels = labels;
+        labels += b.label;
+    }
+}
+
 void Analyzer::discover(std::vector<VA> batch, Items& items, AnalyzerStats& stats, bool again) {
     const Image& img = *prog_.image();
     bool pointersDone = again, piecesDone = again, gapsDone = again && img.format() != Format::Elf, cleaned = false;
@@ -3322,6 +3363,7 @@ AnalyzerStats Analyzer::run() {
             while (s < img.symbolCount() && img.symbolRva(s) < rva) ++s;
             const bool named = s < img.symbolCount() && img.symbolRva(s) == rva;
             if (fn.name.empty()) fn.name = named ? prog_.fullName(fn.entry) : prog_.unnamed(fn.entry);
+            label(fn, s);
             count += fn.insns.size();
             all += fn.blocks.size();
         }

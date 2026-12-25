@@ -174,7 +174,7 @@ static std::optional<VA> wordAddress(const Open& o, const std::string& w) {
     if (isMarked(w)) return o.image.rvaToVA(markedAt(w));
     if (const auto va = o.program.named(w)) return va;
     const size_t at = w.rfind('_');
-    if (at == std::string::npos || at + 1 == w.size() || w.find_first_not_of("0123456789ABCDEF", at + 1) != std::string::npos) return std::nullopt;
+    if (at == std::string::npos || w.compare(0, 6, "LABEL_") == 0 || at + 1 == w.size() || w.find_first_not_of("0123456789ABCDEF", at + 1) != std::string::npos) return std::nullopt;
     const VA va = std::strtoull(w.c_str() + at + 1, nullptr, 16);
     if (!o.image.vaInImage(va)) return std::nullopt;
     return unmarked(o.program.nameForVA(va)) == w || nameOf(o, va) == w || o.program.isFunctionStart(va) || w.compare(0, 4, "sub_") != 0 ? std::optional<VA>(va) : std::nullopt;
@@ -509,7 +509,7 @@ struct Tools::Impl {
                 const auto& in = f.insns[i];
                 Json l = Json().set("addr", hex(in.address)).set("instruction", instruction(print, in));
                 if (in.address == f.entry) l.set("label", o.program.nameForVA(f.entry));
-                else if (const auto* b = f.block(in.address); b && std::any_of(b->preds.begin(), b->preds.end(), [&](VA p) { const auto* x = f.block(p); return !x || x->end != b->start || x->succs.size() > 1; }))
+                else if (const auto* b = f.block(in.address); b && b->label)
                     l.set("label", nameOf(o, in.address));
                 if (const std::string* note = o.program.comment(in.address)) l.set("comment", *note);
                 if (const auto to2 = targets(o, dis, in); !to2.empty()) {

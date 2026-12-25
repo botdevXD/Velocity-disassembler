@@ -39,6 +39,8 @@ struct BasicBlock {
     u32 firstInsn = 0;
     u32 insnCount = 0;
     disasm::FlowKind term = disasm::FlowKind::Normal;
+    bool label  = false;
+    u32  labels = 0;
 
     std::span<VA> succs;
     std::span<VA> preds;
@@ -99,6 +101,7 @@ struct Function {
         return i == kNoBlock ? nullptr : &blocks[i];
     }
     size_t instructionCount() const { return insns.size(); }
+    size_t labelCount() const { return blocks.empty() ? 0 : blocks.back().labels + blocks.back().label; }
 };
 
 }

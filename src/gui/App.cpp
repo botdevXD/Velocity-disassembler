@@ -881,6 +881,29 @@ void setNote(VA fn, const std::string& key, const std::string& text) {
     commentsChanged();
 }
 
+static void rowsMoved(const analysis::Listing::Moved& moved) {
+    NumberBases kept;
+    for (auto& [r, line] : g.asmNumbers) if (r < moved.row || r >= moved.row + moved.before) kept[moved.at(r)] = std::move(line);
+    g.asmNumbers = std::move(kept);
+    for (App::Place& p : g.places) { p.dis.top = moved.at(p.dis.top); p.dis.row = moved.at(p.dis.row); }
+    if (g.results && !g.results->pseudo) for (auto& h : g.results->hits) h.row = moved.at(h.row);
+}
+
+std::string renameAddress(VA va, const std::string& name) {
+    const bool open = g.program->canLabel(va);
+    const std::string why = g.program->rename(va, name);
+    if (!open || g.program->canLabel(va)) return why;
+    if (const auto moved = g.listing->labelled(va)) {
+        rowsMoved(*moved);
+        CodeView::Spot spot = g.disasmView.spot();
+        spot.top = moved->at(spot.top);
+        spot.row = moved->at(spot.row);
+        g.disasmView.refresh(g.listing->rowCount());
+        g.disasmView.restore(spot);
+    }
+    return why;
+}
+
 void toggleString(VA va) {
     if (!g.program || !g.listing) return;
     if (!g.image->vaInImage(va) || g.program->isCodeByte(va)) { g.status = "There is no data here"; return; }
@@ -899,13 +922,7 @@ void toggleString(VA va) {
             said = g.program->quotedAt(va);
         }
         moved = g.listing->remake(from, to, g.pool.get());
-        if (moved) {
-            NumberBases kept;
-            for (auto& [r, line] : g.asmNumbers) if (r < moved->row || r >= moved->row + moved->before) kept[moved->at(r)] = std::move(line);
-            g.asmNumbers = std::move(kept);
-            for (App::Place& p : g.places) { p.dis.top = moved->at(p.dis.top); p.dis.row = moved->at(p.dis.row); }
-            if (g.results && !g.results->pseudo) for (auto& h : g.results->hits) h.row = moved->at(h.row);
-        }
+        if (moved) rowsMoved(*moved);
     }
     CodeView::Spot spot = g.disasmView.spot();
     const bool here = moved && spot.row >= moved->row && spot.row < moved->row + moved->before;

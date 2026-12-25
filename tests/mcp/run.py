@@ -135,7 +135,7 @@ def answers(c, app, dirname):
     for f in some:
         d = c.tool('decompile', addr=f['addr'])
         if num(f['addr']) in want: need(d['code'].strip() == want[num(f['addr'])], f'pseudocode of {f["name"]}')
-        for r in d['refs']: need(r['name'] in d['code'], f'{r} in {f["name"]}')
+        for r in d['refs']: need(r['name'] in d['code'] and not r['name'].startswith('LABEL_'), f'{r} in {f["name"]}')
         a = c.tool('disasm', addr=f['addr'], include_total=True, max_instructions=5)
         lines, cur = a['asm']['lines'], a['cursor']
         while 'next' in cur:

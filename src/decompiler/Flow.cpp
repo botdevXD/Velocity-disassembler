@@ -118,14 +118,9 @@ bool Flow::prepareCall(Stmt& s) const {
     return true;
 }
 
-static std::string registerName(int loc) {
-    static constexpr const char* kNames[] = {"_RAX", "_RCX", "_RDX", "_RBX", "_RSP", "_RBP", "_RSI", "_RDI", "_R8", "_R9", "_R10", "_R11", "_R12", "_R13", "_R14", "_R15"};
-    return loc < 16 ? kNames[loc] : "_XMM" + std::to_string(loc - kXmm0);
-}
-
 StmtPtr Flow::takeReg(int loc, VA ea) const {
     auto s = stmt(SK::Call, ea);
-    s->e = mkIntrin(registerName(loc), {}, loc < 16 ? 8 : 16);
+    s->e = mkIntrin(registerName(loc, 8), {}, loc < 16 ? 8 : 16);
     s->e->isAddr = true;
     s->def = loc;
     return s;
@@ -133,7 +128,7 @@ StmtPtr Flow::takeReg(int loc, VA ea) const {
 
 StmtPtr Flow::giveReg(int loc, VA ea) const {
     auto s = stmt(SK::Call, ea);
-    s->e = mkIntrin("__set" + registerName(loc), {mkVar(loc, loc < 16 ? 8 : 16)}, loc < 16 ? 8 : 16);
+    s->e = mkIntrin("__set" + registerName(loc, 8), {mkVar(loc, loc < 16 ? 8 : 16)}, loc < 16 ? 8 : 16);
     return s;
 }
 
@@ -4484,6 +4479,12 @@ bool Flow::mayAlias(const ExprPtr& a, int wa, const ExprPtr& b, int wb) const {
 bool Flow::canMove(const Stmt* d, const Stmt* s, const ExprPtr& e) {
     std::vector<ExprPtr> loads;
     std::vector<int> vars;
+    if (const int once = onceIn(e)) {
+        const auto stops = [&](const ExprPtr& x) { return x && (hasKind(x, EK::Call) || (once > 1 && onceIn(x) > 1)); };
+        if (stops(s->e) || stops(s->addr) || !between(d, s, [&](int, const Stmt* x) {
+                return !x || !(x->k == SK::Asm || (x->k == SK::Call && x->e->once != 1) || stops(x->e) || stops(x->addr));
+            })) return false;
+    }
     walk(e, [&](const ExprPtr& x) {
         if (x->k == EK::Load) loads.push_back(x);
         else if (x->k == EK::Var && x->var < (int)web_.size() && webSize_[web_[x->var]] > 1) vars.push_back(x->var);
@@ -4538,9 +4539,9 @@ void Flow::inlineSingle() {
                 Stmt* s = us[0];
                 if (us.size() != 1 || s->blk != b || insertBase(s)) continue;
                 if (s->k != SK::Branch && s->k != SK::Ret && s->k != SK::Assign && s->k != SK::Store) continue;
-                if (hasKind(s->e, EK::Load) || hasKind(s->e, EK::Call) || (s->addr && hasKind(s->addr, EK::Load))) continue;
+                if (hasKind(s->e, EK::Load) || hasKind(s->e, EK::Call) || onceIn(s->e) || (s->addr && (hasKind(s->addr, EK::Load) || onceIn(s->addr)))) continue;
                 if (!between(&d, s, [&](int, const Stmt* x) {
-                        return !x || (x->k == SK::Assign && !hasKind(x->e, EK::Load) && !hasKind(x->e, EK::Call));
+                        return !x || (x->k == SK::Assign && !hasKind(x->e, EK::Load) && !hasKind(x->e, EK::Call) && !onceIn(x->e));
                     })) continue;
                 if (s->k == SK::Assign && s->e->k == EK::Var) {
                     if (s->e->w < e->w && !e->fp) { continue; }
@@ -5097,6 +5098,7 @@ bool Flow::dropDead() {
                 if (!(live[c >> 6] >> (c & 63) & 1)) {
                     if (s.k == SK::Assign && !hasKind(s.e, EK::Call)) { if (drop) s.dead = dropped = true; continue; }
                     if (s.k == SK::Call && drop) s.def = -1;
+                    if (s.def < 0 && s.e->k == EK::Intrin && s.e->isAddr) { s.dead = dropped = true; continue; }
                 }
                 live[c >> 6] &= ~(1ull << (c & 63));
             }
@@ -5151,7 +5153,7 @@ void Flow::dropUnused() {
             if (s.def < 0) return;
             if (s.k == SK::Assign && s.e->k == EK::Var && cls(s.e->var) == cls(s.def)) { s.dead = true; changed = true; return; }
             if (n[cls(s.def)]) return;
-            if (s.k == SK::Call) { s.def = -1; return; }
+            if (s.k == SK::Call) { s.def = -1; if (s.e->k == EK::Intrin && s.e->isAddr) s.dead = changed = true; return; }
             if (!hasKind(s.e, EK::Call)) { s.dead = true; changed = true; return; }
             ExprPtr c;
             walk(s.e, [&](const ExprPtr& x) { if (x->k == EK::Call && !c) c = x; });

@@ -10,7 +10,14 @@ namespace velocity_dism::analysis {
 
 static constexpr u32 kRvaMask    = (1u << 29) - 1;
 static constexpr i64 kHeaderRows = 6;
+static i64 codeRows(const Function& fn) { return kHeaderRows + (i64)(fn.insns.size() + fn.labelCount()) + 1; }
 static constexpr i64 kSectionRows = 4;
+
+static std::string hexDigits(u64 v) {
+    char buf[24];
+    std::snprintf(buf, sizeof(buf), "%llX", (unsigned long long)v);
+    return buf;
+}
 
 static std::string sectionName(const Program& prog, const Section* s) {
     if (!s) return "HEADER";
@@ -70,7 +77,7 @@ Listing::Listing(const Program& prog, ThreadPool* pool) : prog_(prog), asm_(prog
     for (Block& b : blocks_) {
         b.row = rows_;
         rows_ += b.kind == BlockKind::Section ? kSectionRows : b.kind == BlockKind::Data ? b.count
-               : kHeaderRows + (i64)fns_[b.index]->insns.size() + (i64)fns_[b.index]->blocks.size();
+               : codeRows(*fns_[b.index]);
     }
 }
 
@@ -476,6 +483,20 @@ std::optional<Listing::Moved> Listing::remake(RVA from, RVA to, ThreadPool* pool
     return m;
 }
 
+std::optional<Listing::Moved> Listing::labelled(VA va) {
+    const Function* fn = prog_.functionContaining(va);
+    const auto at = fn ? std::lower_bound(fns_.begin(), fns_.end(), fn->entry, [](const Function* f, VA v) { return f->entry < v; }) : fns_.end();
+    const i64 row = itemRow(va);
+    if (at == fns_.end() || row < 0) return std::nullopt;
+    const auto code = std::find_if(blocks_.begin(), blocks_.end(), [&](const Block& b) { return b.kind == BlockKind::Code && fns_[b.index] == *at; });
+    if (code == blocks_.end()) return std::nullopt;
+    const i64 next = std::next(code) == blocks_.end() ? rows_ : std::next(code)->row, by = codeRows(*fn) - (next - code->row);
+    if (by <= 0) return std::nullopt;
+    for (auto b = std::next(code); b != blocks_.end(); ++b) b->row += by;
+    rows_ += by;
+    return Moved{row - 1, 0, by};
+}
+
 size_t Listing::itemSize(const Block& b, size_t i) const {
     u32 r = items_[b.index + i] & kRvaMask;
     switch (static_cast<Item>(items_[b.index + i] >> 29)) {
@@ -556,24 +577,43 @@ std::string Listing::codeRow(const Function& fn, i64 r) const {
         case 3: return "; " + prog_.marked(fn.entry, fn.name);
     }
     r -= kHeaderRows;
-    if (r == (i64)(fn.insns.size() + fn.blocks.size()) - 1) return "; end of " + prog_.marked(fn.entry, fn.name);
+    if (r == (i64)(fn.insns.size() + fn.labelCount())) return "; end of " + prog_.marked(fn.entry, fn.name);
 
     const auto [bb, k] = insnAt(fn, r);
     const BasicBlock& b = *bb;
-    if (k < 0) {
-        std::string s = prefix(b.start) + name(b.start) + ":";
-        if (!b.preds.empty()) {
-            s += "        ; CODE XREF:";
-            for (size_t i = 0; i < b.preds.size() && i < 4; ++i) s += " " + name(b.preds[i]);
-            if (b.preds.size() > 4) s += " ...";
-        }
-        return s;
-    }
+    if (k < 0) return prefix(b.start) + name(b.start) + ":" + refsOf(fn, b);
     const disasm::Instruction& in = fn.insns[b.firstInsn + k];
     std::string s = prefix(in.address) + "    " + asm_.text(in);
     std::string c = asm_.comment(in);
     if (!c.empty()) s += "    ; " + c;
     return s + noteAt(in.address);
+}
+
+std::string Listing::refsOf(const Function& fn, const BasicBlock& b) const {
+    constexpr size_t kMost = 2;
+    struct Ref { VA from; XrefKind kind; };
+    std::vector<Ref> code, data;
+    for (const XrefRec& x : prog_.refsTo(b.start)) (x.kind <= XrefKind::Branch ? code : data).push_back({prog_.image()->rvaToVA(x.from), x.kind});
+    for (const VA p : b.preds) {
+        const BasicBlock* from = fn.block(p);
+        if (!from) continue;
+        const disasm::Instruction& last = fn.insns[from->firstInsn + from->insnCount - 1];
+        if (last.isUncondJump() && !last.hasTarget && std::none_of(code.begin(), code.end(), [&](const Ref& r) { return r.from == last.address; })) code.push_back({last.address, XrefKind::Jump});
+    }
+    std::string s;
+    for (auto* all : {&code, &data}) {
+        if (all->empty()) continue;
+        std::sort(all->begin(), all->end(), [](const Ref& x, const Ref& y) { return x.from < y.from; });
+        s += (s.empty() ? "        ; " : "  ") + std::string(all == &code ? "CODE XREF:" : "DATA XREF:");
+        for (size_t i = 0; i < all->size() && i < kMost; ++i) {
+            const auto [from, kind] = (*all)[i];
+            const auto in = std::lower_bound(fn.insns.begin(), fn.insns.end(), from, [](const disasm::Instruction& x, VA v) { return x.address < v; });
+            const bool own = in != fn.insns.end() && in->address == from, back = from < fn.entry;
+            s += " " + markName(prog_.image()->vaToRVA(from), !own ? prog_.where(from) : from == fn.entry ? fn.name : fn.name + (back ? "-" : "+") + hexDigits(back ? fn.entry - from : from - fn.entry)) + xrefLetter(kind);
+        }
+        if (all->size() > kMost) s += " ...";
+    }
+    return s;
 }
 
 static size_t entryBlock(const Function& fn) {
@@ -586,12 +626,18 @@ static size_t turned(const Function& fn, size_t insn, size_t first) {
     return insn >= from ? insn - from : insn + fn.insns.size() - from;
 }
 
+static i64 labelsAbove(const Function& fn, size_t block, size_t first) {
+    const i64 by = (i64)fn.blocks[block].labels - (i64)fn.blocks[first].labels;
+    return block >= first ? by : by + (i64)fn.labelCount();
+}
+
 std::pair<const BasicBlock*, i64> Listing::insnAt(const Function& fn, i64 r) {
     const size_t n = fn.blocks.size(), first = entryBlock(fn);
-    const auto at = [&](size_t i) { return (i64)turned(fn, fn.blocks[(first + i) % n].firstInsn, first) + std::max<i64>((i64)i - 1, 0); };
+    const auto at = [&](size_t i) { const size_t b = (first + i) % n; return (i64)turned(fn, fn.blocks[b].firstInsn, first) + labelsAbove(fn, b, first); };
     size_t lo = 0, hi = n;
     while (hi - lo > 1) { const size_t mid = (lo + hi) / 2; (at(mid) <= r ? lo : hi) = mid; }
-    return {&fn.blocks[(first + lo) % n], r - at(lo) - (lo > 0)};
+    const BasicBlock& b = fn.blocks[(first + lo) % n];
+    return {&b, r - at(lo) - b.label};
 }
 
 const Listing::Block* Listing::blockAt(i64 r) const {
@@ -608,7 +654,7 @@ std::optional<VA> Listing::addressOf(i64 r) const {
     if (b->kind == BlockKind::Data) return img.rvaToVA(items_[b->index + r] & kRvaMask);
     if (b->kind == BlockKind::Section) return img.rvaToVA(b->rva);
     const Function& fn = *fns_[b->index];
-    r = std::min<i64>(r - kHeaderRows, (i64)(fn.insns.size() + fn.blocks.size()) - 2);
+    r = std::min<i64>(r - kHeaderRows, (i64)(fn.insns.size() + fn.labelCount()) - 1);
     if (r < 0) return fn.entry;
     const auto [bb, k] = insnAt(fn, r);
     return k < 0 ? bb->start : fn.insns[bb->firstInsn + k].address;
@@ -629,7 +675,7 @@ Listing::RowInfo Listing::info(i64 r) const {
     if (b->kind == BlockKind::Code) {
         const Function& fn = *fns_[b->index];
         r -= kHeaderRows;
-        if (r < 0 || r >= (i64)(fn.insns.size() + fn.blocks.size()) - 1) return i;
+        if (r < 0 || r >= (i64)(fn.insns.size() + fn.labelCount())) return i;
         const auto [bb, k] = insnAt(fn, r);
         if (k < 0) return i;
         i.insn = &fn.insns[bb->firstInsn + k];
@@ -661,12 +707,6 @@ Listing::RowInfo Listing::info(i64 r) const {
         if (!padding(r) && (k == 0 || kindAt(k - 1) == Item::Fill)) { i.stray = true; i.end = b->end; }
     }
     return i;
-}
-
-static std::string hexDigits(u64 v) {
-    char buf[24];
-    std::snprintf(buf, sizeof(buf), "%llX", (unsigned long long)v);
-    return buf;
 }
 
 static std::string hexImm(u64 v) {
@@ -778,8 +818,8 @@ i64 Listing::findRow(VA va, bool heading) const {
         size_t k = (size_t)(in - fn->insns.begin()) - 1;
         auto bb = std::upper_bound(fn->blocks.begin(), fn->blocks.end(), k,
                                    [](size_t v, const BasicBlock& x) { return v < x.firstInsn; });
-        const size_t first = entryBlock(*fn), own = (size_t)(bb - fn->blocks.begin()) - 1, n = fn->blocks.size();
-        return b->row + kHeaderRows + (i64)turned(*fn, k, first) + (i64)((own + n - first) % n);
+        const size_t first = entryBlock(*fn), own = (size_t)(bb - fn->blocks.begin()) - 1;
+        return b->row + kHeaderRows + (i64)turned(*fn, k, first) + labelsAbove(*fn, own, first) + fn->blocks[own].label;
     }
     u32 rva = (u32)img.vaToRVA(va);
     auto b = std::upper_bound(blocks_.begin(), blocks_.end(), rva,

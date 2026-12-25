@@ -220,6 +220,7 @@ std::optional<VA> parseTarget(const std::string& text);
 void askRename(VA va, const std::string& name);
 void renameFromView(const std::string& word, int mode);
 void renamed();
+std::string renameAddress(VA va, const std::string& name);
 void commentPseudocode(i64 row);
 void commentAddress(VA va);
 void setComment(VA va, const std::string& text);

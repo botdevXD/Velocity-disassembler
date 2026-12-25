@@ -40,6 +40,7 @@ public:
         i64 at(i64 r) const { return r < row ? r : r >= row + before ? r + after - before : std::min(r, row + std::max<i64>(after, 1) - 1); }
     };
     std::optional<Moved> remake(RVA from, RVA to, ThreadPool* pool = nullptr);
+    std::optional<Moved> labelled(VA va);
     size_t      memoryBytes() const;
     void        write(std::ostream& out, ThreadPool& pool) const;
 
@@ -69,6 +70,7 @@ private:
     void findPointed(ThreadPool* pool);
     std::string sectionRow(const Section& s, i64 r) const;
     std::string codeRow(const Function& fn, i64 r) const;
+    std::string refsOf(const Function& fn, const BasicBlock& b) const;
     const Block* blockAt(i64 r) const;
     i64 findRow(VA va, bool heading) const;
     static std::pair<const BasicBlock*, i64> insnAt(const Function& fn, i64 r);

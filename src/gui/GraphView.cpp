@@ -40,7 +40,7 @@ void GraphView::build() {
         Block box;
         box.entry = b.start == fn_->entry;
         const bool ret = b.term == FlowKind::Return, dead = !ret && b.succs.empty() && b.term != FlowKind::Jump;
-        std::snprintf(buf, sizeof buf, "loc_%llx", (unsigned long long)b.start);
+        std::snprintf(buf, sizeof buf, b.label || box.entry ? "loc_%llx" : "%llx", (unsigned long long)b.start);
         box.title = prog_->hasName(b.start) || prog_->image()->symbolForVA(b.start) ? prog_->nameForVA(b.start) : buf;
         if (box.title.size() > 80) box.title = box.title.substr(0, 77) + "...";
         box.title += box.entry ? " (entry)" : ret ? " (ret)" : "";

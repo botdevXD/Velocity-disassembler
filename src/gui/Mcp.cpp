@@ -155,7 +155,7 @@ public:
             {
                 const Change change;
                 for (const Name& n : names) {
-                    if (n.variable.empty()) others += (why.emplace_back(g.program->rename(n.va, n.name))).empty();
+                    if (n.variable.empty()) others += (why.emplace_back(renameAddress(n.va, n.name))).empty();
                     else { setVariable(n.va, n.variable, n.name); why.emplace_back(); }
                     done += why.back().empty();
                 }
