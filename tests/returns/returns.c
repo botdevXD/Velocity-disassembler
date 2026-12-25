@@ -9,6 +9,11 @@ T float  f_snap(float x) { return (float)(int)(x * 0.65f); }
 T float  f_percent(int a, int b) { return (float)(a * 100 / b); }
 T float  f_root(float x) { int i; memcpy(&i, &x, 4); i = 0x5F3759DF - (i >> 1); memcpy(&x, &i, 4); return x; }
 T double f_half(double x) { return x * 0.5; }
+T double f_size(double x) { return fabs(x); }
+T double f_flip(double x) { return -x; }
+T double f_below(double x) { return -fabs(x); }
+T float  f_sizef(float x) { return (float)fabs(x); }
+T float  f_flipf(float x) { return -x; }
 T double f_tail(Item* p) { return f_half(p->y); }
 T double f_deeper(Item* p) { p->n = 3; return f_tail(p); }
 T float  f_find(Item* p, int id) { for (; p; p = p->next) if (p->n == id) return p->f; return -1.0f; }

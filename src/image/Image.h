@@ -96,6 +96,7 @@ public:
     const u8* ptrFromVA(VA va) const;
     const u8* ptrFromRVA(RVA rva) const;
     bool      readBytes(VA va, void* out, size_t n) const;
+    int       signLane(VA mask, bool flips) const;
 
     template <class T>
     std::optional<T> read(VA va) const {

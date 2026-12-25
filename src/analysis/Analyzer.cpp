@@ -3055,7 +3055,7 @@ static bool leavesNothing(std::span<const RaxWay> ways, F&& empty) {
     return (nothing && (used || !strong)) || (tested && !strong && !read);
 }
 
-static u8 floatReturn(const Function& f, const disasm::Disassembler& dis, std::vector<VA>& through) {
+static u8 floatReturn(const Image& img, const Function& f, const disasm::Disassembler& dis, std::vector<VA>& through) {
     if (f.cut || f.thunk) return 0;
     struct At { size_t block; bool vec, rax; };
     std::vector<At> todo;
@@ -3133,6 +3133,9 @@ static u8 floatReturn(const Function& f, const disasm::Disassembler& dis, std::v
                     const bool convert = d.mnemonic == ZYDIS_MNEMONIC_CVTDQ2PS || d.mnemonic == ZYDIS_MNEMONIC_CVTDQ2PD || d.mnemonic == ZYDIS_MNEMONIC_CVTPS2PD || d.mnemonic == ZYDIS_MNEMONIC_CVTPD2PS;
                     if ((size == 4 || size == 8) && o[0].element_type == ZYDIS_ELEMENT_TYPE_FLOAT32 && (o[0].element_count == 1 || convert)) got = 4;
                     else if (size == 8 && o[0].element_type == ZYDIS_ELEMENT_TYPE_FLOAT64 && (o[0].element_count == 1 || convert)) got = 8;
+                    const bool flips = d.mnemonic == ZYDIS_MNEMONIC_XORPS || d.mnemonic == ZYDIS_MNEMONIC_XORPD || d.mnemonic == ZYDIS_MNEMONIC_PXOR;
+                    const bool keeps = d.mnemonic == ZYDIS_MNEMONIC_ANDPS || d.mnemonic == ZYDIS_MNEMONIC_ANDPD || d.mnemonic == ZYDIS_MNEMONIC_PAND;
+                    if ((flips || keeps) && o[1].type == ZYDIS_OPERAND_TYPE_MEMORY && o[1].mem.base == ZYDIS_REGISTER_RIP) got = img.signLane(in.address + in.length + (u64)o[1].mem.disp.value, flips);
                     if (got > w && !readLater(at.block, i + 1)) w = got;
                 }
                 done = true;
@@ -3199,7 +3202,7 @@ void Analyzer::findEmptyReturns(const std::vector<const Item*>& home) {
     pool_.parallelWork(0, fns.size(), 1024, [&](size_t i, unsigned w) {
         Function& f = fns.at(i);
         std::vector<VA> through;
-        f.floatRet = floatReturn(f, workers_[w]->dis, through);
+        f.floatRet = floatReturn(*prog_.image(), f, workers_[w]->dis, through);
         const char kind = f.slot ? prog_.importReturn(f.slot) : 0;
         if (kind == 'f' || kind == 'd') f.floatRet = kind == 'f' ? 4 : 8;
         if (f.thunk && f.jump().hasTarget) through.push_back(f.jump().target);

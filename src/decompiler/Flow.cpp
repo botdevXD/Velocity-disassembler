@@ -3809,16 +3809,18 @@ std::vector<char> Flow::neededFor(int loc) const {
     return need;
 }
 
-static int floatLane(const ExprPtr& e, const std::function<const Expr*(int)>& def, int depth = 0) {
+static int floatLane(const ExprPtr& e, const Image& img, const std::function<const Expr*(int)>& def, int depth = 0) {
     if (depth > 6) return 0;
-    if (e->k == EK::Var) { const Expr* d = def(e->var); return d ? floatLane(std::make_shared<Expr>(*d), def, depth + 1) : e->fp && e->w <= 8 ? e->w : 0; }
-    if (e->k == EK::Insert && e->imm == 0) return floatLane(e->a[1], def, depth + 1);
+    if (e->k == EK::Var) { const Expr* d = def(e->var); return d ? floatLane(std::make_shared<Expr>(*d), img, def, depth + 1) : e->fp && e->w <= 8 ? e->w : 0; }
+    if (e->k == EK::Insert && e->imm == 0) return floatLane(e->a[1], img, def, depth + 1);
     if (e->fp && e->w <= 8) return e->w;
     if (e->k != EK::Intrin) return 0;
     if (e->name == "_mm_cvtepi32_ps" || e->name == "_mm_cvtpd_ps") return 4;
     if (e->name == "_mm_cvtepi32_pd" || e->name == "_mm_cvtps_pd") return 8;
     int w = 0;
-    if (e->name.rfind("_mm_and", 0) == 0 || e->name.rfind("_mm_or_", 0) == 0 || e->name.rfind("_mm_xor_", 0) == 0) for (const auto& a : e->a) w = std::max(w, floatLane(a, def, depth + 1));
+    if (e->name.rfind("_mm_and", 0) == 0 || e->name.rfind("_mm_or_", 0) == 0 || e->name.rfind("_mm_xor_", 0) == 0) for (const auto& a : e->a) w = std::max(w, floatLane(a, img, def, depth + 1));
+    const bool flips = e->name.rfind("_mm_xor_", 0) == 0;
+    if (!w && (flips || e->name.rfind("_mm_and_", 0) == 0) && e->a.size() == 2 && e->a[1]->k == EK::Load && e->a[1]->a[0]->k == EK::Const) w = img.signLane(e->a[1]->a[0]->imm, flips);
     return w;
 }
 
@@ -3846,7 +3848,7 @@ void Flow::decideReturn() {
         };
         each(true, [&](int v, Stmt& s) {
             if (needInt[v]) return;
-            int w = s.k == SK::Call ? s.e->k == EK::Call && s.e->fp && s.e->w <= 8 ? s.e->w : 0 : floatLane(s.e, def);
+            int w = s.k == SK::Call ? s.e->k == EK::Call && s.e->fp && s.e->w <= 8 ? s.e->w : 0 : floatLane(s.e, *prog.image(), def);
             if (!w && s.k == SK::Assign && s.e->k != EK::Const && (s.e->w == 4 || s.e->w == 8)) w = s.e->w;
             if (w) { forFloat = true; lane = std::max(lane, w); }
         });
