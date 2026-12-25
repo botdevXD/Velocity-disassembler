@@ -106,6 +106,7 @@ public:
     std::map<i64, Object> objects;
     const analysis::Function* callee(const ir::Expr& call) const;
     int floatTaken(const ir::Stmt& s, int before) const;
+    std::vector<char> neededFor(int loc) const;
 
     std::vector<Block>    B;
     std::vector<Trap>     traps;

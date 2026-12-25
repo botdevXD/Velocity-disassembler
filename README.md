@@ -353,6 +353,12 @@ python tests/ends/run.py build/bin/Release/velocity_dism_cli.exe build/ends
 python tests/arguments/run.py build/bin/Release/velocity_dism_cli.exe build/arguments
 ```
 
+This one compiles functions that return floats, integers and pointers with three optimization levels, and checks that the pseudocode returns the right kind:
+
+```powershell
+python tests/returns/run.py build/bin/Release/velocity_dism_cli.exe build/returns
+```
+
 This one opens every file you give it with one thread and then several times with all of them, and checks that the pseudocode and the disassembly are always the same:
 
 ```powershell
