@@ -123,7 +123,7 @@ bool isCompare(Op op) { return op >= Op::Eq && op <= Op::Uge; }
 
 bool isBool(const ExprPtr& e) {
     return (e->k == EK::Bin && e->op >= Op::Eq) || (e->k == EK::Un && e->uop == UOp::LNot) || e->k == EK::Cond ||
-           (e->k == EK::Intrin && e->w == 1 && (e->name == "__CFADD__" || e->name == "__OFADD__" || e->name == "__OFSUB__" || e->name == "__SETP__"));
+           (e->k == EK::Intrin && e->w == 1 && (e->name == "__CFADD__" || e->name == "__OFADD__" || e->name == "__OFSUB__" || e->name == "__SETP__" || e->name == "isunordered"));
 }
 
 Op invert(Op op) {
@@ -250,10 +250,12 @@ static ExprPtr simpCompare(ExprPtr e) {
     }
     const bool eq = e->op == Op::Eq || e->op == Op::Ne;
     if (eq && isC(b) && !b->isAddr) {
-        if (b->imm == 0) {
+        if (b->imm <= 1) {
             ExprPtr x = a;
             while (x->k == EK::Cast && !x->a[0]->fp && x->w > x->a[0]->w) x = x->a[0];
-            if (isBool(x)) return e->op == Op::Ne ? x : negate(x);
+            if (isBool(x)) return (e->op == Op::Ne) == !b->imm ? x : negate(x);
+        }
+        if (b->imm == 0) {
             if (a->k == EK::Bin && (a->op == Op::Sub || a->op == Op::Xor))
                 return simpCompare(mkBin(e->op, a->a[0], a->a[1], 1));
             if (a->k == EK::Un && a->uop == UOp::Neg) { a = a->a[0]; return simpCompare(e); }
@@ -530,13 +532,14 @@ ExprPtr resize(const ExprPtr& e, int w, bool fp) {
     return mkIntrin(w == 4 ? "LODWORD" : "LOBYTE", {e}, w, fp);
 }
 
-ExprPtr condOf(CC cc, const Expr& f) {
+ExprPtr condOf(CC cc, const Expr& f, bool alsoEqual) {
     ExprPtr a = clone(f.a[0]), b = f.a.size() > 1 ? clone(f.a[1]) : nullptr;
     auto cmp = [](Op op, ExprPtr x, ExprPtr y) { return mkBin(op, std::move(x), std::move(y), 1); };
     ExprPtr r;
     FK k = f.fk;
     if (k == FK::Cmp || k == FK::Fp) {
-        const bool fp = k == FK::Fp;
+        const bool fp = k == FK::Fp, self = fp && equal(a, b);
+        if (self && (cc == CC::Z || cc == CC::NZ)) return mkConst(cc == CC::Z, 1);
         switch (cc) {
             case CC::Z:   r = cmp(Op::Eq, a, b); break;
             case CC::NZ:  r = cmp(Op::Ne, a, b); break;
@@ -552,8 +555,11 @@ ExprPtr condOf(CC cc, const Expr& f) {
             case CC::NS:  r = cmp(Op::Sge, mkBin(Op::Sub, a, b, a->w), mkConst(0, a->w)); break;
             case CC::O:   r = mkIntrin("__OFSUB__", {a, b}, 1); break;
             case CC::NO:  r = mkUn(UOp::LNot, mkIntrin("__OFSUB__", {a, b}, 1), 1); break;
-            case CC::P:   r = mkConst(0, 1); break;
-            case CC::NP:  r = mkConst(1, 1); break;
+            case CC::P: case CC::NP:
+                if (self) r = cmp(cc == CC::P ? Op::Ne : Op::Eq, a, b);
+                else if (!fp || alsoEqual) r = mkConst(cc == CC::NP, 1);
+                else if (r = mkIntrin("isunordered", {a, b}, 1); cc == CC::NP) r = mkUn(UOp::LNot, r, 1);
+                break;
         }
         return simplify(r);
     }

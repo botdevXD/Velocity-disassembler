@@ -365,6 +365,12 @@ This one makes libraries look like they were dumped from memory, where all of th
 python tests/dumps/run.py build/bin/Release/velocity_dism_cli.exe build/dumps build/roundtrip/subject.dll
 ```
 
+This one compiles functions that check for NaN with three optimization levels, compiles their pseudocode again and checks that both give the same results:
+
+```powershell
+python tests/nans/run.py build/bin/Release/velocity_dism_cli.exe build/nans
+```
+
 This one builds classes with all kinds of inheritance and compares the names from RTTI with the ones in the PDB:
 
 ```powershell

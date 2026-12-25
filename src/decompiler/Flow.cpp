@@ -3421,7 +3421,7 @@ ExprPtr Flow::prop(const ExprPtr& e, Stmt* at) {
     }
     if (e->k == EK::Cond) {
         const SsaVar& f = V[e->a[0]->var];
-        if (f.k == DK::Stmt && f.st->k == SK::Assign && f.st->e->k == EK::Flags) return condOf(e->cc, *f.st->e);
+        if (f.k == DK::Stmt && f.st->k == SK::Assign && f.st->e->k == EK::Flags) return condOf(e->cc, *f.st->e, testedEqual_.count(e->a[0]->var));
         return mkIntrin("__undefined_flags", {}, 1);
     }
     auto r = std::make_shared<Expr>(*e);
@@ -3435,6 +3435,10 @@ ExprPtr Flow::prop(const ExprPtr& e, Stmt* at) {
 }
 
 void Flow::propagate() {
+    for (int b : rpo)
+        for (const auto& s : B[b].st)
+            for (const ExprPtr& e : {s->e, s->addr})
+                walk(e, [&](const ExprPtr& x) { if (x->k == EK::Cond && (x->cc == CC::Z || x->cc == CC::NZ) && x->a[0]->k == EK::Var) testedEqual_.insert(x->a[0]->var); });
     for (int b : rpo)
         for (size_t i = 0; i < B[b].st.size(); ++i) {
             Stmt& s = *B[b].st[i];
