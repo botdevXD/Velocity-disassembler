@@ -50,7 +50,10 @@ std::vector<StringRef> findStrings(const Program& prog, ThreadPool& pool) {
                     found[i].push_back({(u32)r, (u32)(e - r), false});
                 r = e;
             } else {
-                if (r >= 2 && isText(mem[r - 2]) && mem[r - 1] == 0) continue;
+                // A printable byte followed by zero can also end a narrow string.
+                // In that case the next wide string starts here.
+                if (r >= 2 && isText(mem[r - 2]) && mem[r - 1] == 0 &&
+                    (r < 3 || !isText(mem[r - 3]))) continue;
                 size_t n = 1;
                 while (r + 2 * n + 1 < p.end && isText(mem[r + 2 * n]) && mem[r + 2 * n + 1] == 0) ++n;
                 const bool ended = r + 2 * n + 1 < p.end && mem[r + 2 * n] == 0 && mem[r + 2 * n + 1] == 0;
