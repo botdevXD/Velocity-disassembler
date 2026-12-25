@@ -1083,6 +1083,8 @@ Printer::Text Printer::compare(const ExprPtr& e, bool asCond) {
             } else if (!eq) {
                 if (x.t.uns && !x.lit) force(x, false);
                 if (y.t.uns && !y.lit) force(y, false);
+            } else if (w == 8 && x.t.w < 8 && !x.lit && (y.lit ? x.t.uns && y.s[0] == '-' : y.t.w < 8 && (x.t.uns && x.t.w == 4) != (y.t.uns && y.t.w == 4))) {
+                force(x, x.t.uns);
             }
         }
     }
@@ -1167,7 +1169,7 @@ Printer::Text Printer::binary(const ExprPtr& e, Hint h, int trunc) {
     }
     if (e->op == Op::Shl && y.lit && b->k == EK::Const && b->imm && b->imm <= 5 && !x.lit) {
         Text m{std::to_string(1ull << b->imm), 16, CType{w}, true};
-        return {m.s + (w == 8 && x.t.w < 8 ? "LL" : "") + " * " + paren(x, 14), 13, t};
+        return {m.s + (w == 8 && x.t.w < 8 ? "LL" : "") + " * " + paren(x, 14), 13, t, false, CType{w == 8 && x.t.w < 8 ? 8 : 4}};
     }
     const int p = opPrec(e->op);
     const bool flip = e->op == Op::Mul && y.lit && !x.lit && !e->fp;
@@ -1179,8 +1181,18 @@ Printer::Text Printer::binary(const ExprPtr& e, Hint h, int trunc) {
     }
     ExprPtr right = flip ? a : b;
     while (right->k == EK::Cast && !right->fp) right = right->a[0];
-    const bool assoc = e->op == Op::Add || (e->op == Op::Mul && !(right->k == EK::Bin && right->op != Op::Mul && right->op != Op::Shl)) || bits;
-    return {paren(x, p) + " " + op + " " + paren(y, assoc && op != "-" && y.prec == p ? p : p + 1), p, t};
+    const bool assoc = !e->fp && (e->op == Op::Add || (e->op == Op::Mul && !(right->k == EK::Bin && right->op != Op::Mul && right->op != Op::Shl)) || bits);
+    const auto typeOf = [](const Text& q) { return q.lit ? CType{q.s.back() == 'L' ? 8 : 4} : q.t; };
+    const CType left = typeOf(x);
+    const auto regroups = [&] {
+        if (w != 8 || (tr && tr <= 4)) return false;
+        const auto uns = [](const CType& c) { return c.uns && c.w == 4; };
+        if (y.t.w < 8) return !bits || uns(y.t);
+        if (left.w >= 8 || y.first.w >= 8) return false;
+        return !bits || !y.first.w || uns(left) != uns(y.first);
+    };
+    const CType first = x.prec != p ? left : left.w < 8 ? CType{} : x.first;
+    return {paren(x, p) + " " + op + " " + paren(y, assoc && op != "-" && y.prec == p && !regroups() ? p : p + 1), p, t, false, first};
 }
 
 static const char* pointerKinds(const std::string& name) {

@@ -359,6 +359,12 @@ This one opens every file you give it with one thread and then several times wit
 python tests/steady/run.py build/bin/Release/velocity_dism_cli.exe build/steady build/roundtrip/subject.dll
 ```
 
+This one compiles sums, products and comparisons of mixed sizes with `/Od`, `/O1` and `/O2`, compiles their pseudocode again and checks that both give the same results:
+
+```powershell
+python tests/sums/run.py build/bin/Release/velocity_dism_cli.exe build/sums
+```
+
 This one makes libraries look like they were dumped from memory, where all of the data counts as code, and checks that the pseudocode stays the same. It takes any number of them:
 
 ```powershell
