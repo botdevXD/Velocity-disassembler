@@ -666,6 +666,20 @@ static void quotes(const std::string& path) {
     draw(3);
     const auto rest = [] { for (const double t = ImGui::GetTime(); ImGui::GetTime() - t < 0.4;) draw(); };
     const auto look = [](const char* words) { key(ImGuiKey_F4, false, true); draw(2); key(ImGuiKey_A, true); type(words); };
+    const auto filter = [](const std::string& words) { if (ImGui::GetIO().WantTextInput) key(ImGuiKey_Enter); key(ImGuiKey_F12, false, true); draw(2); key(ImGuiKey_A, true); key(ImGuiKey_Backspace); type(words); draw(2); };
+    size_t pasted = 0;
+    filter("");
+    for (size_t i = 0; i < g.strings.size() && pasted < 6; ++i) {
+        const std::string plain = analysis::stringText(*g.image, g.strings[i]), text = analysis::escapeC(plain);
+        if (text == plain || text.size() > 200) continue;
+        filter(text);
+        need(g.stringsFind == text && std::binary_search(g.stringsShown.begin(), g.stringsShown.end(), (u32)i), "the panel does not find " + text);
+        ++pasted;
+    }
+    filter("");
+    need(!g.strings.empty() && g.stringsShown.size() == g.strings.size(), "the filter is not empty again: \"" + std::string(g.stringsFind) + "\" shows " + std::to_string(g.stringsShown.size()) + " of " + std::to_string(g.strings.size()));
+    if (ImGui::GetIO().WantTextInput) key(ImGuiKey_Enter);
+    std::printf("  %zu strings with quotes or backslashes typed into the filter\n", pasted);
     float top = 0, edge = 0, charWide = 0, rowTall = 0;
     size_t clicked = 0, right = 0, shown = 0, lines = 0;
     for (size_t f = 0; f < g.sortedFns.size() && clicked < 150; ++f) {

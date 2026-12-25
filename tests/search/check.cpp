@@ -1,5 +1,6 @@
 #include "analysis/Analyzer.h"
 #include "analysis/Search.h"
+#include "analysis/Strings.h"
 #include "core/Words.h"
 #include "gui/Numbers.h"
 #include <cstdio>
@@ -113,7 +114,13 @@ int main(int argc, char** argv) {
                 const std::string t = text[r].substr(base);
                 std::smatch m;
                 if (std::regex_search(t, m, re)) put(base + m.position(), base + m.position() + m.length());
-            } else for (size_t a = s.find(n, base); a != std::string::npos; a = s.find(n, a + 1)) if (put(a, a + n.size())) break;
+            } else {
+                std::optional<std::pair<size_t, size_t>> first;
+                for (const std::string& t : {n, q.matchCase ? escapeC(q.text) : lower(escapeC(q.text))})
+                    for (size_t a = s.find(t, base); a != std::string::npos; a = s.find(t, a + 1))
+                        if (!q.wholeWord || wholeWord(text[r], a, a + t.size())) { if (!first || a < first->first) first = std::pair(a, a + t.size()); break; }
+                if (first) want.push_back({r, (u32)img->vaToRVA(*list.addressOf(r)), (int)first->first, (int)first->second});
+            }
         }
         found += want.size();
         const auto got = search.all(q, ~size_t(0), p);
@@ -127,6 +134,27 @@ int main(int argc, char** argv) {
         }
     }
     std::printf("  text: %zu hits\n", found);
+
+    const auto strings = findStrings(prog, pool);
+    size_t escaped = 0;
+    for (size_t i = 0; i < strings.size() && escaped < 200; ++i) {
+        const std::string plain = stringText(*img, strings[i]), shown = escapeC(plain);
+        check(unescapeC(shown) == plain, "back from " + shown);
+        if (shown == plain || plain.size() > 60) continue;
+        ++escaped;
+        const auto finds = [&](const std::string& what) { const auto got = filterStrings(*img, strings, what); return std::binary_search(got.begin(), got.end(), (u32)i); };
+        for (const std::string& what : {plain, shown, shown.substr(shown.size() / 2 + (shown[shown.size() / 2 - 1] == '\\')), "\"" + shown + "\"", "L\"" + shown + "\"", "\"" + shown + "\",0"}) check(finds(what), "the filter does not find " + what);
+        const i64 row = list.itemRow(img->rvaToVA(strings[i].rva));
+        if (row < 0 || text[(size_t)row].find(shown) == std::string::npos) continue;
+        for (const std::string& what : {plain, shown}) {
+            Query q;
+            q.kind = Kind::Text;
+            q.text = what;
+            const auto m = TextMatcher(q).find(text[(size_t)row]);
+            check(m && text[(size_t)row].substr((size_t)m->first, (size_t)(m->second - m->first)) == shown, "the text search does not find " + what);
+        }
+    }
+    std::printf("  strings: %zu with quotes, backslashes or line breaks\n", escaped);
 
     found = 0;
     const u8* mem = img->imageData();

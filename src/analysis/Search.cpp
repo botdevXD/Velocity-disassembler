@@ -119,9 +119,12 @@ static const std::array<char, 256> kLower = [] {
     return t;
 }();
 
-TextMatcher::TextMatcher(const Query& q) : needle_(q.text), matchCase_(q.matchCase), wholeWord_(q.wholeWord) {
+TextMatcher::TextMatcher(const Query& q) : needles_{q.text}, matchCase_(q.matchCase), wholeWord_(q.wholeWord) {
     if (q.regex) regex_.emplace(q.text, matchCase_ ? std::regex::ECMAScript : std::regex::ECMAScript | std::regex::icase);
-    else if (!matchCase_) for (char& c : needle_) c = kLower[(u8)c];
+    else {
+        if (std::string shown = escapeC(q.text); shown != q.text) needles_.push_back(std::move(shown));
+        if (!matchCase_) for (std::string& n : needles_) for (char& c : n) c = kLower[(u8)c];
+    }
 }
 
 std::optional<std::pair<int, int>> TextMatcher::find(const std::string& s, size_t from) const {
@@ -133,15 +136,17 @@ std::optional<std::pair<int, int>> TextMatcher::find(const std::string& s, size_
         }
         return std::nullopt;
     }
-    const size_t n = needle_.size();
-    if (!n) return std::nullopt;
-    for (size_t i = from; i + n <= s.size(); ++i) {
-        size_t k = 0;
-        if (matchCase_) while (k < n && s[i + k] == needle_[k]) ++k;
-        else while (k < n && kLower[(u8)s[i + k]] == needle_[k]) ++k;
-        if (k == n && (!wholeWord_ || wholeWord(s, i, i + n))) return std::pair((int)i, (int)(i + n));
+    std::optional<std::pair<int, int>> first;
+    for (const std::string& needle : needles_) {
+        const size_t n = needle.size();
+        for (size_t i = from; n && i + n <= s.size() && (!first || i < (size_t)first->first); ++i) {
+            size_t k = 0;
+            if (matchCase_) while (k < n && s[i + k] == needle[k]) ++k;
+            else while (k < n && kLower[(u8)s[i + k]] == needle[k]) ++k;
+            if (k == n && (!wholeWord_ || wholeWord(s, i, i + n))) { first = std::pair((int)i, (int)(i + n)); break; }
+        }
     }
-    return std::nullopt;
+    return first;
 }
 
 bool sameValue(u64 v, u64 held, int bits) {

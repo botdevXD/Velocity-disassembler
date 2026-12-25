@@ -196,6 +196,17 @@ std::string escapeC(const std::string& s) {
     return out;
 }
 
+std::string unescapeC(const std::string& s) {
+    static constexpr char kFrom[] = "\"\\nrt", kTo[] = "\"\\\n\r\t";
+    std::string out;
+    for (size_t i = 0; i < s.size(); ++i) {
+        const char* at = s[i] == '\\' && i + 1 < s.size() && s[i + 1] ? std::strchr(kFrom, s[i + 1]) : nullptr;
+        out += at ? kTo[at - kFrom] : s[i];
+        i += at != nullptr;
+    }
+    return out;
+}
+
 void Program::setGuards(std::vector<Guarded> guards) {
     guards_ = std::move(guards);
     std::stable_sort(guards_.begin(), guards_.end(), [](const Guarded& a, const Guarded& b) { return a.fn < b.fn; });

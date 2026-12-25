@@ -32,6 +32,10 @@ def strings(path):
     out = subprocess.run([tool, path, '--strings', '', '999999999'], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=170).stdout.decode('latin1')
     return [(int(a, 16), k, int(n), t.rstrip('\r')) for a, k, n, t in re.findall(r'(?m)^  \S*?:([0-9A-F]{8,16}) ([AW]) +(\d+)  (.*)$', out)]
 
+def shown(path, find):
+    out = subprocess.run([tool, path, '--strings', find, '99'], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=60).stdout.decode('latin1')
+    return [t.rstrip('\r') for t in re.findall(r'(?m)^  \S*?:[0-9A-F]{8,16} [AW] +\d+  (.*)$', out)]
+
 bad = []
 with tempfile.TemporaryDirectory() as tmp:
     path = os.path.join(tmp, 'made.dll')
@@ -39,6 +43,12 @@ with tempfile.TemporaryDirectory() as tmp:
         open(path, 'wb').write(dll(data))
         got = [t for a, k, n, t in strings(path) if a >= 0x180002000]
         if got != want: bad.append(f'{name}: {got} instead of {want}')
+    table, folder, lines = r'{\"type\":\"table\",\"cat\":%d,\"size\":%d', r'C:\\temp\\new', r'one\ntwo'
+    open(path, 'wb').write(dll(b'{"type":"table","cat":%d,"size":%d\0' + b'\0' * 5 + wide('C:\\temp\\new') + b'one\ntwo\0other\0'))
+    finds = {table: [table], '{"type":"table"': [table], f'"{table}"': [table], f'"{table}",0': [table], '"{\\"type\\":..."': [table], '"TYPE': [table], folder: [folder], 'c:\\temp\\new': [folder],
+             f'L"{folder}"': [folder], lines: [lines], r'e\nt': [lines], 'other': ['other'], '"other"': ['other'], 'nothing': [], '': [table, folder, lines, 'other']}
+    for find, want in finds.items():
+        if (got := [t for t in shown(path, find) if t in (table, folder, lines, 'other')]) != want: bad.append(f'looking for {find}: {got} instead of {want}')
 for p in sys.argv[2:]:
     end, count = 0, 0
     for at, kind, size, text in strings(os.path.abspath(p)):
@@ -46,5 +56,5 @@ for p in sys.argv[2:]:
         end, count = max(end, at + size * (2 if kind == 'W' else 1)), count + 1
     print(f'{os.path.basename(p)}: {count} strings')
 for b in bad[:20]: print('  ' + b)
-print(f'strings check: {len(cases)} cases, {len(bad)} problems')
+print(f'strings check: {len(cases) + len(finds)} cases, {len(bad)} problems')
 sys.exit(bool(bad))

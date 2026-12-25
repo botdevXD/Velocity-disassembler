@@ -36,7 +36,7 @@ public:
     std::optional<std::pair<int, int>> find(const std::string& line, size_t from = 0) const;
 
 private:
-    std::string needle_;
+    std::vector<std::string> needles_;
     bool        matchCase_, wholeWord_;
     std::optional<std::regex> regex_;
 };

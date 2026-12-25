@@ -32,6 +32,7 @@ struct StringLit {
 };
 
 std::string escapeC(const std::string& s);
+std::string unescapeC(const std::string& s);
 std::string cleanComment(const std::string& s);
 
 class Program {

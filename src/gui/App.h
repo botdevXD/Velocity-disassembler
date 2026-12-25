@@ -99,7 +99,7 @@ struct App {
 
     std::vector<analysis::StringRef> strings;
     std::vector<u32> stringsShown;
-    char stringsFind[256] = "";
+    char stringsFind[4096] = "";
     bool stringsScanned = false;
     bool stringsDirty   = false;
 

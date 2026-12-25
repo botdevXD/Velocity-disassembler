@@ -99,22 +99,40 @@ std::string stringText(const Image& img, const StringRef& s, size_t maxLen) {
 
 static u8 lower(u8 c) { return c >= 'A' && c <= 'Z' ? c + 32 : c; }
 
+static std::string insideQuotes(const std::string& s) {
+    const size_t from = s.compare(0, 2, "L\"") == 0 ? 2 : 1;
+    if (s.size() <= from || s[from - 1] != '"') return {};
+    size_t to = from;
+    while (to < s.size() && s[to] != '"') to += s[to] == '\\' ? 2 : 1;
+    return to < s.size() && (to + 1 == s.size() || s.compare(to + 1, std::string::npos, ",0") == 0) ? s.substr(from, to - from) : std::string();
+}
+
 std::vector<u32> filterStrings(const Image& img, const std::vector<StringRef>& all, const std::string& needle) {
-    std::vector<u32> out;
-    std::string want = needle;
-    for (char& c : want) c = static_cast<char>(lower(static_cast<u8>(c)));
-    for (size_t i = 0; i < all.size(); ++i) {
-        const StringRef& s = all[i];
-        bool hit = want.empty();
-        const u8* p = img.imageData() + s.rva;
-        const size_t step = s.wide ? 2 : 1;
-        for (size_t a = 0; !hit && a + want.size() <= s.len; ++a) {
-            size_t k = 0;
-            while (k < want.size() && lower(p[(a + k) * step]) == static_cast<u8>(want[k])) ++k;
-            hit = k == want.size();
+    const auto holding = [&](std::vector<std::string> wants) {
+        for (std::string& want : wants) for (char& c : want) c = static_cast<char>(lower(static_cast<u8>(c)));
+        std::vector<u32> out;
+        for (size_t i = 0; i < all.size(); ++i) {
+            const StringRef& s = all[i];
+            const u8* p = img.imageData() + s.rva;
+            const size_t step = s.wide ? 2 : 1;
+            const bool hit = std::any_of(wants.begin(), wants.end(), [&](const std::string& want) {
+                for (size_t a = 0; a + want.size() <= s.len; ++a) {
+                    size_t k = 0;
+                    while (k < want.size() && lower(p[(a + k) * step]) == static_cast<u8>(want[k])) ++k;
+                    if (k == want.size()) return true;
+                }
+                return false;
+            });
+            if (hit) out.push_back(static_cast<u32>(i));
         }
-        if (hit) out.push_back(static_cast<u32>(i));
-    }
+        return out;
+    };
+    std::vector<std::string> wants{needle};
+    if (std::string plain = unescapeC(needle); plain != needle) wants.push_back(std::move(plain));
+    std::vector<u32> out = holding(std::move(wants));
+    std::string inside = out.empty() ? insideQuotes(needle) : std::string();
+    if (!inside.empty()) out = holding({unescapeC(inside)});
+    if (out.empty() && inside.size() > 3 && inside.compare(inside.size() - 3, 3, "...") == 0) out = holding({unescapeC(inside.substr(0, inside.size() - 3))});
     return out;
 }
 

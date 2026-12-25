@@ -47,7 +47,7 @@ You get two programs:
 - Go to any address, RVA or name
 - Rebase the program: addresses and generated names follow
 - Cross-references from code, data and `.pdata`. Click a name or a string in the pseudocode and press X
-- Search for text, regular expressions, constants and byte patterns with `??`
+- Search for text, regular expressions, constants and byte patterns with `??`. Text copied from the listing or the pseudocode, like `"{\"type\":\"table\""`, also works in the Strings filter
 - Show constants in hex or decimal
 - Reset the pointer type of a variable
 - Fake code in obfuscated programs is found and left out: jumps whose condition always has the same result, jumps over junk bytes, and code that could never run. In 64-bit Windows programs a function also ends where the exception table says it does, so junk can't pull the next function into it. The junk stays visible as data in the listing
