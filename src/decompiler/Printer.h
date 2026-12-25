@@ -41,7 +41,7 @@ public:
     std::string           returnWhere() const;
 
 private:
-    struct Text { std::string s; int prec = 16; CType t; bool lit = false; };
+    struct Text { std::string s; int prec = 16; CType t; bool lit = false; CType first; };
     enum Hint { kAny, kSigned, kUnsigned, kWiden };
 
     struct Facts {

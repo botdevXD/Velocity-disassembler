@@ -3044,6 +3044,96 @@ static bool leavesNothing(std::span<const RaxWay> ways, F&& empty) {
     return (nothing && (used || !strong)) || (tested && !strong && !read);
 }
 
+static u8 floatReturn(const Function& f, const disasm::Disassembler& dis, std::vector<VA>& through) {
+    if (f.cut || f.thunk) return 0;
+    struct At { size_t block; bool vec, rax; };
+    std::vector<At> todo;
+    std::vector<char> seen(f.blocks.size() * 4, 0);
+    const auto add = [&](size_t b, bool vec, bool rax) {
+        if (b == Function::kNoBlock) return;
+        char& s = seen[b * 4 + vec * 2 + rax];
+        if (!s) { s = 1; todo.push_back({b, vec, rax}); }
+    };
+    u8 w = 0;
+    for (size_t b = 0; b < f.blocks.size(); ++b) {
+        const BasicBlock& x = f.blocks[b];
+        if (x.term == FlowKind::Return) add(b, false, false);
+        else if (x.term == FlowKind::Jump && x.succs.empty() && x.insnCount) {
+            const Instruction& j = f.insns[x.firstInsn + x.insnCount - 1];
+            if (j.hasTarget) through.push_back(j.target);
+        }
+    }
+    ZydisDecodedInstruction d;
+    ZydisDecodedOperand o[ZYDIS_MAX_OPERAND_COUNT];
+    int steps = 0;
+    const auto readLater = [&](size_t block, u32 from) {
+        std::vector<char> been(f.blocks.size(), 0);
+        std::vector<std::pair<size_t, u32>> next{{block, from}};
+        while (!next.empty()) {
+            const auto [b, first] = next.back();
+            next.pop_back();
+            const BasicBlock& x = f.blocks[b];
+            bool over = false;
+            for (u32 i = first; i < x.insnCount && !over; ++i) {
+                const Instruction& in = f.insns[x.firstInsn + i];
+                if (in.flow == FlowKind::Return) break;
+                if (++steps > 512 || in.isCall() || !dis.reDecode(in, d, o)) return true;
+                for (int k = 0; k < d.operand_count; ++k) {
+                    if (o[k].type != ZYDIS_OPERAND_TYPE_REGISTER || o[k].reg.value != ZYDIS_REGISTER_XMM0) continue;
+                    if (o[k].actions & ZYDIS_OPERAND_ACTION_MASK_READ) return true;
+                    over |= (o[k].actions & ZYDIS_OPERAND_ACTION_MASK_WRITE) != 0;
+                }
+            }
+            if (!over) for (const VA t : x.succs) if (const size_t n = f.blockIndex(t); n != Function::kNoBlock && !been[n]) { been[n] = 1; next.push_back({n, 0}); }
+        }
+        return false;
+    };
+    while (!todo.empty()) {
+        At at = todo.back();
+        todo.pop_back();
+        const BasicBlock& x = f.blocks[at.block];
+        bool done = false;
+        for (u32 i = x.insnCount; i-- > 0 && !done;) {
+            const Instruction& in = f.insns[x.firstInsn + i];
+            if (in.flow == FlowKind::Return) continue;
+            if (++steps > 512 || !dis.reDecode(in, d, o)) return 0;
+            if (in.isCall()) {
+                if (!at.vec && in.hasTarget) through.push_back(in.target);
+                done = true;
+                break;
+            }
+            bool readVec = false, readRax = false, setVec = false, setRax = false;
+            const bool zero = (d.mnemonic == ZYDIS_MNEMONIC_XORPS || d.mnemonic == ZYDIS_MNEMONIC_XORPD || d.mnemonic == ZYDIS_MNEMONIC_XOR) &&
+                              o[1].type == ZYDIS_OPERAND_TYPE_REGISTER && o[0].reg.value == o[1].reg.value;
+            for (int k = 0; k < d.operand_count; ++k) {
+                const auto rax = [&](ZydisRegister r) { return ZydisRegisterGetLargestEnclosing(ZYDIS_MACHINE_MODE_LONG_64, r) == ZYDIS_REGISTER_RAX; };
+                if (o[k].type == ZYDIS_OPERAND_TYPE_MEMORY) { readRax |= rax(o[k].mem.base) || rax(o[k].mem.index); continue; }
+                if (o[k].type != ZYDIS_OPERAND_TYPE_REGISTER) continue;
+                const bool read = !zero && (o[k].actions & ZYDIS_OPERAND_ACTION_MASK_READ), set = o[k].actions & ZYDIS_OPERAND_ACTION_MASK_WRITE;
+                if (o[k].reg.value == ZYDIS_REGISTER_XMM0) { readVec |= read; setVec |= set; }
+                else if (rax(o[k].reg.value)) { readRax |= read; setRax |= set; }
+            }
+            if (setRax && !at.rax) return 0;
+            if (setVec) {
+                if (!at.vec) {
+                    u8 got = 0;
+                    const int size = o[0].element_size / 8;
+                    if ((d.mnemonic == ZYDIS_MNEMONIC_MOVD || d.mnemonic == ZYDIS_MNEMONIC_MOVQ) && o[1].type == ZYDIS_OPERAND_TYPE_REGISTER) got = o[1].size / 8 == 4 ? 4 : 8;
+                    const bool convert = d.mnemonic == ZYDIS_MNEMONIC_CVTDQ2PS || d.mnemonic == ZYDIS_MNEMONIC_CVTDQ2PD || d.mnemonic == ZYDIS_MNEMONIC_CVTPS2PD || d.mnemonic == ZYDIS_MNEMONIC_CVTPD2PS;
+                    if ((size == 4 || size == 8) && o[0].element_type == ZYDIS_ELEMENT_TYPE_FLOAT32 && (o[0].element_count == 1 || convert)) got = 4;
+                    else if (size == 8 && o[0].element_type == ZYDIS_ELEMENT_TYPE_FLOAT64 && (o[0].element_count == 1 || convert)) got = 8;
+                    if (got > w && !readLater(at.block, i + 1)) w = got;
+                }
+                done = true;
+            }
+            at.vec |= readVec;
+            at.rax |= readRax;
+        }
+        if (!done) for (const VA p : x.preds) add(f.blockIndex(p), at.vec, at.rax);
+    }
+    return w;
+}
+
 void Analyzer::findEmptyReturns(const std::vector<const Item*>& home) {
     FunctionMap& fns = prog_.functions();
     std::vector<char> used(fns.size(), 0);
@@ -3092,6 +3182,28 @@ void Analyzer::findEmptyReturns(const std::vector<const Item*>& home) {
         f.bareRax = bare[i] != 0;
         f.emptyRax = f.bareRax || atExit_.count(f.entry) || (!f.slot && !used[i] && leavesNothing(ways[i], empty));
     });
+
+    if (!prog_.image()->is64()) return;
+    std::vector<std::vector<Links::Link>> passed(workers_.size());
+    pool_.parallelWork(0, fns.size(), 1024, [&](size_t i, unsigned w) {
+        Function& f = fns.at(i);
+        std::vector<VA> through;
+        f.floatRet = floatReturn(f, workers_[w]->dis, through);
+        const char kind = f.slot ? prog_.importReturn(f.slot) : 0;
+        if (kind == 'f' || kind == 'd') f.floatRet = kind == 'f' ? 4 : 8;
+        if (f.thunk && f.jump().hasTarget) through.push_back(f.jump().target);
+        if (f.floatRet) return;
+        for (const VA va : through) if (const size_t t = fns.indexOf(va); t != FunctionMap::kNone && t != i) passed[w].push_back({(u32)t, (u32)i, 0, false});
+    });
+    const Links up(fns.size(), passed, pool_);
+    for (const u8 w : {u8(8), u8(4)}) {
+        for (u32 i = 0; i < fns.size(); ++i) if (fns.at(i).floatRet == w) todo.push_back(i);
+        while (!todo.empty()) {
+            const u32 t = todo.back();
+            todo.pop_back();
+            for (const Links::End& l : up.to(t)) if (Function& f = fns.at(l.from); !f.floatRet) { f.floatRet = w; todo.push_back(l.from); }
+        }
+    }
 }
 
 static void sortKeys(u64* keys, u64* spare, size_t n) {

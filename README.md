@@ -353,10 +353,22 @@ python tests/ends/run.py build/bin/Release/velocity_dism_cli.exe build/ends
 python tests/arguments/run.py build/bin/Release/velocity_dism_cli.exe build/arguments
 ```
 
+This one compiles functions that return floats, integers and pointers with three optimization levels, and checks that the pseudocode returns the right kind:
+
+```powershell
+python tests/returns/run.py build/bin/Release/velocity_dism_cli.exe build/returns
+```
+
 This one opens every file you give it with one thread and then several times with all of them, and checks that the pseudocode and the disassembly are always the same:
 
 ```powershell
 python tests/steady/run.py build/bin/Release/velocity_dism_cli.exe build/steady build/roundtrip/subject.dll
+```
+
+This one compiles sums, products and comparisons of mixed sizes with `/Od`, `/O1` and `/O2`, compiles their pseudocode again and checks that both give the same results:
+
+```powershell
+python tests/sums/run.py build/bin/Release/velocity_dism_cli.exe build/sums
 ```
 
 This one makes libraries look like they were dumped from memory, where all of the data counts as code, and checks that the pseudocode stays the same. It takes any number of them:

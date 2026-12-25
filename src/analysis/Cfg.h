@@ -88,6 +88,7 @@ struct Function {
     u32 clobbers = 0;
     int fixedArgs = -1;
     u8 stackArgs = 0;
+    u8 floatRet = 0;
     u16 retPop = 0;
 
     static constexpr size_t kNoBlock = ~size_t(0);
