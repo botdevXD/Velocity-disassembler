@@ -839,6 +839,12 @@ struct Analyzer::Worker {
         return k;
     }
 
+    disasm::Shapes<Known>::Shape decode(VA va, const u8* code, size_t avail, Instruction& out, const Kind& kind) {
+        const auto shape = shapes.decode(va, code, avail, out);
+        if (shape && (shape.fresh || shape.extra->flags & Known::kDepends)) *shape.extra = learn(*shape.d, shape.operands, out.flow, kind);
+        return shape;
+    }
+
     Seen                     seen;
     std::vector<Instruction> insns;
     std::vector<Tag>         tags, sorted;
@@ -1235,7 +1241,7 @@ Analyzer::Item Analyzer::analyzeOne(Function& fn, Worker& w) {
 
             const u32 self = static_cast<u32>(w.insns.size());
             Instruction& insn = w.insns.emplace_back();
-            const auto shape = w.shapes.decode(va, img.imageData() + rva, static_cast<size_t>(secTo - va), insn);
+            const auto shape = w.decode(va, img.imageData() + rva, static_cast<size_t>(secTo - va), insn, kind);
             if (const bool over = shape && crosses(rva, insn.length); !shape || over) {
                 w.insns.pop_back();
                 if (!over && newer(img.imageData() + rva, static_cast<size_t>(secTo - va), x64)) break;
@@ -1248,8 +1254,7 @@ Analyzer::Item Analyzer::analyzeOne(Function& fn, Worker& w) {
 
             const Lean& zi = *shape.d;
             const LeanOperand* const zops = shape.operands;
-            Worker::Known& known = *shape.extra;
-            if (shape.fresh || known.flags & Worker::Known::kDepends) known = w.learn(zi, zops, insn.flow, kind);
+            const Worker::Known& known = *shape.extra;
             Worker::Tag& tag = w.tags.emplace_back();
             tag.fx = known.fx;
             if (!x64) {
@@ -2467,10 +2472,9 @@ std::pair<u16, u16> Analyzer::givenAt(const Function& f, size_t call, Worker& w)
         if (in.isCondJump()) continue;
         const u64 rva = in.address - img.imageBase();
         Instruction again;
-        const auto shape = w.shapes.decode(in.address, img.imageData() + rva, static_cast<size_t>(img.imageSize() - rva), again);
+        const auto shape = w.decode(in.address, img.imageData() + rva, static_cast<size_t>(img.imageSize() - rva), again, kind);
         if (!shape) return {set, 0};
-        Worker::Known& known = *shape.extra;
-        if (shape.fresh || known.flags & Worker::Known::kDepends) known = w.learn(*shape.d, shape.operands, again.flow, kind);
+        const Worker::Known& known = *shape.extra;
         set |= known.fx.wr & ~read;
         wrote |= known.fx.wr;
         read |= known.reads;

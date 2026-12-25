@@ -30,6 +30,9 @@ add('shares_tail', start + jump(b'\xE9', funcs['owns_tail'][0] - TEXT + 5 + 12 -
 add('falls_through', PUSH + hx('85C97403') + body(1)[:3] + body(2) + hx('85D27503') + hx('8B4108') + body(1) + POP)
 add('times', PUSH + hx('0F3148C1E2204809D04889C3') + hx('0F3148C1E2204809D04829D8') + POP)
 add('asks', PUSH + hx('B9000000004989D0B8010000000FA2') + hx('418908') + hx('33C9B8070000000FA2') + hx('41895804') + hx('33C90F01D0') + hx('41894008') + POP)
+add('runs_over_too', real + jump(b'\x0F\x84', len(tail)) + tail + hx('8B05'))
+code.extend(b'\xCC' * (-len(code) % 16)); reads_at = len(code)
+add('reads_it', PUSH + hx('8B05') + struct.pack('<i', PDATA - (TEXT + reads_at + len(PUSH) + 6)) + POP)
 add('calls_system', hx('4C8BD1B8230000000F0585C07802FFC0C3'))
 count = {'runs_over': 2 + 2 + 6 + 3, 'after_it': 2 + 24 + 3, 'hops_over': 2 + 4 + 2 + 6 + 3, 'hopped_into': 2 + 24 + 3, 'by_hand': 2 + 2 + 6 + 3 + 6 + 3, 'owns_tail': 2 + 10 + 3, 'shares_tail': 2 + 4 + 1 + 6 + 3}
 
@@ -107,6 +110,8 @@ with tempfile.TemporaryDirectory() as tmp:
     for n, want in count.items():
         if found.get(at[n]) != want: bad.append(f'{n} has {found.get(at[n])} instructions instead of {want}')
     text = lambda n: (re.search(r'(?ms)^[^\n]*\bsub_%X\([^\n]*\)\n\{.*?^\}' % at[n], out) or [''])[0]
+    refs_to = subprocess.run([tool, made, '--threads', '1', '--xrefs', hex(BASE + PDATA)], capture_output=True, text=True, errors='replace', timeout=60).stdout
+    if not re.search(r'xrefs to \S+ \(0x%X\): 1 ==\n +\w+ +r +sub_%X\+5 ' % (BASE + PDATA, at['reads_it']), refs_to): bad.append('reads_it lost its reference: ' + refs_to[refs_to.find('== xrefs'):].strip())
     for n in ('runs_over', 'hops_over'):
         if 'if' in text(n): bad.append(f'{n} still has its fake jump\n{text(n)}')
     lines = [va for va in labels if at['falls_through'] <= va < BASE + funcs['falls_through'][1]]
