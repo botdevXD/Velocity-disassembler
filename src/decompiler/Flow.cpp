@@ -3930,9 +3930,20 @@ void Flow::naturalWidths() {
     for (auto& v : V) v.natural = 0;
     auto real = [&](int v) { return V[v].loc >= kXmm0 && V[v].loc < kFlags; };
     std::vector<u8> taken(V.size(), 0);
+    std::vector<char> split(V.size(), 0);
+    eachStmt([&](Stmt& s, int) {
+        auto see = [&](const ExprPtr& x) { if (x->k == EK::Var && !x->fp && !x->soft && x->w <= ptr) split[x->var] = 1; };
+        walk(s.e, see);
+        walk(s.addr, see);
+    });
     eachStmt([&](Stmt& s, int) {
         auto see = [&](const ExprPtr& x) {
-            if (x->k != EK::Var || !x->fp || x->soft || x->w > 8 || !real(x->var)) return;
+            if (x->k != EK::Var || !x->fp || x->w > 8) return;
+            if (!real(x->var)) {
+                if (V[x->var].k == DK::Entry && x->w > ptr && !split[x->var]) V[x->var].natural = x->w;
+                return;
+            }
+            if (x->soft) return;
             taken[x->var] = std::max(taken[x->var], x->w);
             if (V[x->var].k == DK::Entry) V[x->var].natural = std::max(V[x->var].natural, x->w);
         };
