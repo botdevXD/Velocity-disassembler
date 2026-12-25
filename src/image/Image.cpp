@@ -140,6 +140,13 @@ bool Image::readBytes(VA va, void* out, size_t n) const {
     return true;
 }
 
+int Image::signLane(VA mask, bool flips) const {
+    u64 m = 0;
+    if (!readBytes(mask, &m, sizeof m)) return 0;
+    if (m == (flips ? 1ull << 63 : ~0ull >> 1)) return 8;
+    return static_cast<u32>(m) == (flips ? 1u << 31 : ~0u >> 1) ? 4 : 0;
+}
+
 const Section* Image::sectionForVA(VA va) const {
     if (va < imageBase_) return nullptr;
     RVA rva = va - imageBase_;
