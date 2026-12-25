@@ -451,7 +451,7 @@ ExprPtr simplify(const ExprPtr& in) {
             if (isC(e->a[0]))
                 return mkConst(e->uop == UOp::Neg ? 0 - e->a[0]->imm : ~e->a[0]->imm, e->w);
             if (e->a[0]->k == EK::Un && e->a[0]->uop == e->uop) return e->a[0]->a[0];
-            if (e->uop == UOp::Neg && e->a[0]->k == EK::Bin && e->a[0]->op == Op::Sub)
+            if (e->uop == UOp::Neg && !e->fp && e->a[0]->k == EK::Bin && e->a[0]->op == Op::Sub)
                 return mkBin(Op::Sub, e->a[0]->a[1], e->a[0]->a[0], e->w);
             return e;
         case EK::Intrin: {
