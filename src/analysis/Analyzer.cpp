@@ -1156,6 +1156,18 @@ Analyzer::Item Analyzer::analyzeOne(Function& fn, Worker& w) {
         return !(next & 15) && next < secTo && (known_.has(next) || startsFunction(img, next)) && stackCheck(img, call.target);
     };
 
+    const auto meetsNext = [&](const Instruction& call) {
+        if (narrow || onUnix || ranges_.empty()) return false;
+        const u32 rva = static_cast<u32>(call.address - base);
+        const auto next = std::upper_bound(ranges_.begin(), ranges_.end(), rva, [](u32 v, const Range& r) { return v < r.begin; });
+        if (next == ranges_.begin() || next == ranges_.end() || next->owner != next->begin || rva >= std::prev(next)->end) return false;
+        const VA to = base + next->begin;
+        VA at = call.fallthrough();
+        Instruction pad;
+        while (at < to && dis.decode(at, img.ptrFromVA(at), static_cast<size_t>(to - at), pad) && pad.mnemonic == ZYDIS_MNEMONIC_NOP) at += pad.length;
+        return at == to;
+    };
+
     const auto leaves = [&](u32 jump) {
         const VA to = w.insns[jump].target;
         if (to == entry || !img.isExecutableVA(to) || !followsPadding(img, to)) return false;
@@ -1343,6 +1355,7 @@ Analyzer::Item Analyzer::analyzeOne(Function& fn, Worker& w) {
                     }
                     if (insn.hasTarget ? dead_.has(insn.target) || (!settled_ && insn.fallthrough() < secTo && img.imageData()[rva + insn.length] == 0xCC) : slot && (deadSlots_.count(slot) || (endSlots_.count(slot) && endsItself(w.insns.data(), self, dis)))) { tag.ends |= Worker::kEnds; break; }
                     if (narrow && insn.hasTarget && runsOut(insn)) { tag.ends |= Worker::kEnds; break; }
+                    if (meetsNext(insn)) { tag.ends |= Worker::kEnds; break; }
                     pc |= onUnix && !x64 && insn.hasTarget && (insn.target == insn.fallthrough() || img.pcThunk(insn.target) >= 0);
                     if (onUnix) {
                         const VA to = insn.hasTarget ? insn.target : slot;
