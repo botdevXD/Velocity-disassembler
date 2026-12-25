@@ -200,6 +200,7 @@ private:
     void collectUses();
     void naturalWidths();
     void propagate();
+    std::set<int> testedEqual_;
     ir::ExprPtr prop(const ir::ExprPtr& e, ir::Stmt* at);
     ir::ExprPtr phiValue(int v, int depth = 0) const;
     ir::ExprPtr resolveCond(ir::CC cc, int flagVar, int depth);

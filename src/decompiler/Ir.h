@@ -85,7 +85,7 @@ ExprPtr resize(const ExprPtr& e, int w, bool fp);
 bool    hasKind(const ExprPtr& e, EK k);
 int     nodeCount(const ExprPtr& e);
 int     onceIn(const ExprPtr& e);
-ExprPtr condOf(CC cc, const Expr& flags);
+ExprPtr condOf(CC cc, const Expr& flags, bool alsoEqual = false);
 
 template <class F> void walk(const ExprPtr& e, F&& f) {
     if (!e) return;
