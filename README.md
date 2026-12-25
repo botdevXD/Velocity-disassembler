@@ -343,7 +343,7 @@ This one makes files with normal and UTF-16 strings right behind each other and 
 python tests/strings/run.py build/bin/Release/velocity_dism_cli.exe build/roundtrip/subject.dll
 ```
 
-These two assemble 32-bit functions with unusual endings and unusual ways to pass arguments, and check where the functions end and what their calls get:
+These two assemble functions with unusual endings (32-bit and 64-bit) and unusual ways to pass arguments (32-bit), and check where the functions end and what their calls get:
 
 ```powershell
 python tests/ends/run.py build/bin/Release/velocity_dism_cli.exe build/ends
