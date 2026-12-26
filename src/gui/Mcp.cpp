@@ -250,6 +250,7 @@ void addSettings() {
         }
         if (of == &viewSettings) {
             if (std::sscanf(line, "Unwinds=%d", &n) == 1) viewSettings.unwinds = n != 0;
+            if (std::sscanf(line, "Untangle=%d", &n) == 1) viewSettings.untangle = n != 0;
             return;
         }
         if (of == &analysisSettings) {
@@ -262,7 +263,7 @@ void addSettings() {
     h.WriteAllFn = [](ImGuiContext*, ImGuiSettingsHandler* own, ImGuiTextBuffer* out) {
         out->appendf("[%s][MCP]\nPort=%d\nAutostart=%d\n\n", own->TypeName, mcpSettings.port, mcpSettings.autostart ? 1 : 0);
         out->appendf("[%s][Analysis]\nThreads=%d\n\n", own->TypeName, analysisSettings.threads);
-        out->appendf("[%s][View]\nUnwinds=%d\n\n", own->TypeName, viewSettings.unwinds ? 1 : 0);
+        out->appendf("[%s][View]\nUnwinds=%d\nUntangle=%d\n\n", own->TypeName, viewSettings.unwinds ? 1 : 0, viewSettings.untangle ? 1 : 0);
         out->appendf("[%s][Debugger]\nStopAt=%d\nExceptions=%d\n\n", own->TypeName, debugSettings.stopAt, debugSettings.exceptions ? 1 : 0);
         writePluginSettings(*out, own->TypeName);
     };

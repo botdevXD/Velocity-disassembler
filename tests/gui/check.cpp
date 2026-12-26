@@ -2214,17 +2214,25 @@ static void unwinding(const std::string& path) {
         for (int k = 0; k < 400 && (g.selectedFuncVA != va || g.pseudocode.empty()); ++k) { draw(); Sleep(1); }
         const std::string on = text();
         need(on.find("__unwind") != std::string::npos, "a function with cleanup code doesn't show it");
-        showUnwinds(false);
+        changeView(viewSettings.unwinds, false);
         draw(2);
         const std::string off = text();
         need(off.find("__wind") == std::string::npos && off.find("__unwind") == std::string::npos, "it's still shown after turning it off");
         need(saved().find("Unwinds=0") != std::string::npos, "the setting isn't saved");
         need(!tweaksOf(g.image->vaToRVA(va)).unwinds, "exports would still have it");
-        showUnwinds(true);
+        changeView(viewSettings.unwinds, true);
         draw(2);
         need(text() == on, "another text after turning it on again");
         need(saved().find("Unwinds=1") != std::string::npos, "the setting isn't saved when it's on");
         for (const auto& [at, row] : g.details.places) if (row >= g.pseudoRows.size()) { need(false, "a line outside the text"); break; }
+        need(viewSettings.untangle && tweaksOf(g.image->vaToRVA(va)).untangle, "obfuscated code isn't simplified at the start");
+        changeView(viewSettings.untangle, false);
+        draw(2);
+        need(text() == on, "another text for a normal function when obfuscated code isn't simplified");
+        need(saved().find("Untangle=0") != std::string::npos && !tweaksOf(g.image->vaToRVA(va)).untangle, "turning off the simplifying isn't saved");
+        changeView(viewSettings.untangle, true);
+        draw(2);
+        need(text() == on && saved().find("Untangle=1") != std::string::npos, "turning the simplifying on again isn't saved");
     }
     std::printf("object unwinding: %zu functions with cleanup code\n", with);
 }

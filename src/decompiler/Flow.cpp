@@ -52,8 +52,8 @@ StmtPtr resumeStmt() {
 }
 static bool isTerm(const Stmt& s) { return s.k == SK::Branch || s.k == SK::Switch || s.k == SK::Ret; }
 
-Flow::Flow(const analysis::Program& p, const analysis::Function& f, const std::atomic<bool>* stop, bool unwinds)
-    : prog(p), fn(f), abi(analysis::abiOf(*p.image())), ptr(p.image()->is64() ? 8 : 4), x64(p.image()->is64()), proto(protoOf(p, f)), types(p), unwinds_(unwinds), stop_(stop) {
+Flow::Flow(const analysis::Program& p, const analysis::Function& f, const std::atomic<bool>* stop, bool unwinds, bool plain)
+    : prog(p), fn(f), abi(analysis::abiOf(*p.image())), ptr(p.image()->is64() ? 8 : 4), x64(p.image()->is64()), proto(protoOf(p, f)), types(p), unwinds_(unwinds), plain_(plain), stop_(stop) {
     if (!proto && !x64) ownXmm_ = xmmTaken(fn);
     if (!proto) { regs_ = placesOf(fn, true); return; }
     for (const Param& q : proto->params) regs_.push_back({q.loc, -1, q.off, q.w, q.fp});
@@ -61,7 +61,7 @@ Flow::Flow(const analysis::Program& p, const analysis::Function& f, const std::a
 
 void Flow::run() {
     static constexpr void (Flow::*kSteps[])() = {
-        &Flow::build, &Flow::computeGraph, &Flow::floatResults, &Flow::hoistFlagLoads, &Flow::stackPass, &Flow::splitReturns,
+        &Flow::build, &Flow::computeGraph, &Flow::untangle, &Flow::floatResults, &Flow::hoistFlagLoads, &Flow::stackPass, &Flow::splitReturns,
         &Flow::buildSsa, &Flow::indexStmts, &Flow::findReads, &Flow::dropKept, &Flow::webs, &Flow::findWideReturn, &Flow::propagate,
         &Flow::mergePhis, &Flow::trimArgs, &Flow::decideReturn, &Flow::demand, &Flow::propagate,
         &Flow::recoverDivision, &Flow::demand, &Flow::inlineSingle, &Flow::lanes, &Flow::propagate, &Flow::demand,
@@ -119,6 +119,17 @@ bool Flow::prepareCall(Stmt& s) const {
     s.clob.erase(std::remove_if(s.clob.begin(), s.clob.end(), keeps), s.clob.end());
     if (keeps(kRax) && s.def == kRax) s.def = -1;
     return true;
+}
+
+void Flow::jumpOut(int b, VA ea, VA to) {
+    char text[40];
+    std::snprintf(text, sizeof text, "JUMPOUT(0x%llX)", (unsigned long long)to);
+    auto s = stmt(SK::Call, ea);
+    s->e = mkIntrin(text, {}, 4);
+    s->e->isAddr = true;
+    s->noret = true;
+    B[b].st.push_back(std::move(s));
+    B[b].term = Block::T::Stop;
 }
 
 StmtPtr Flow::takeReg(int loc, VA ea) const {
@@ -426,11 +437,12 @@ void Flow::emit(const analysis::Function& f, Lifter& lifter, const std::vector<c
         addCall(b, std::move(s), fn.outMask);
         if (never) B[b].term = T::Stop; else ret(b, ea, softVar(kSt0, 8, true));
     };
+    const auto garbage = [&](VA to) { return to && !prog.function(to) && !prog.functionContaining(to) && prog.image()->ptrFromVA(to) && prog.image()->isCodeSection(to); };
     auto dest = [&](int from, VA ea, VA target) {
         auto it = at.find(target);
         if (it != at.end()) { link(from, it->second); return; }
         int t = newBlock(ea);
-        tail(t, ea, target, nullptr);
+        if (garbage(target)) jumpOut(t, ea, target); else tail(t, ea, target, nullptr);
         link(from, t);
     };
 
@@ -467,6 +479,7 @@ void Flow::emit(const analysis::Function& f, Lifter& lifter, const std::vector<c
             }
             if (s->k == SK::Jump) {
                 if (s->target && at.count(s->target)) { B[cur].term = T::Next; link(cur, at[s->target]); }
+                else if (garbage(s->target)) jumpOut(cur, s->ea, s->target);
                 else tail(cur, s->ea, s->target, s->e);
                 done = true;
                 break;
@@ -3925,6 +3938,7 @@ void Flow::findReads() {
     const auto mark = [&](const ExprPtr& x) { if (x->k == EK::Var && !std::exchange(V[x->var].read, true)) todo.push_back(x->var); };
     for (int b : rpo)
         for (const auto& s : B[b].st) {
+            if (s->dead) continue;
             if (s->k == SK::Ret) {
                 const auto at = [](const ExprPtr& x) { return x && x->k == EK::Var ? x->var : -1; };
                 given_[s.get()] = {at(s->e), at(s->addr)};

@@ -4,6 +4,11 @@ long long R_allmul(int, int, int, int); long long R_alldiv(int, int, int, int); 
 #define isunordered(a, b) __builtin_isunordered(a, b)
 #endif
 #define __OFSUB__(a, b) __builtin_sub_overflow_p(a, b, (__typeof__(a))0)
+#define JUMPOUT(x) __builtin_trap()
+#define __ROR2__(x, n) ((unsigned short)((unsigned short)(x) >> ((n) & 15) | (unsigned short)(x) << (-(n) & 15)))
+#define __ROR1__(x, n) ((unsigned char)((unsigned char)(x) >> ((n) & 7) | (unsigned char)(x) << (-(n) & 7)))
+#define __OFMUL__(a, b) __builtin_mul_overflow_p(a, b, (__typeof__(a))0)
+#define is_mul_ok(a, b) (sizeof((a) * (b)) == 8 ? !__builtin_mul_overflow_p((unsigned long long)(a), (unsigned long long)(b), 0ull) : !__builtin_mul_overflow_p((unsigned)(a), (unsigned)(b), 0u))
 #define __OFADD__(a, b) __builtin_add_overflow_p(a, b, (__typeof__(a))0)
 double R_libm_sse2_sqrt_precise(double);
 #ifdef __x86_64__

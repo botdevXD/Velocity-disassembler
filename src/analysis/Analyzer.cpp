@@ -1255,7 +1255,10 @@ Analyzer::Item Analyzer::analyzeOne(Function& fn, Worker& w) {
         frame.begin(at);
         walking = true;
         for (;;) {
-            if (indexOf(va) != kNone) break;
+            if (indexOf(va) != kNone) {
+                if (w.insns.size() > runFirst) w.leaders.push_back(va);
+                break;
+            }
             if (w.insns.size() >= kMaxInsns) { fn.hasUnresolvedIndirect = fn.cut = true; break; }
             if (!enter(va)) break;
             const u32 rva = static_cast<u32>(va - base);
@@ -1600,15 +1603,42 @@ Analyzer::Item Analyzer::analyzeOne(Function& fn, Worker& w) {
             }
             return false;
         };
+        const auto looped = [&](u32 jump, VA next, VA target) {
+            const u32 first = std::prev(std::upper_bound(w.byFirst.begin(), w.byFirst.end(), jump, [](u32 v, const Worker::Run& r) { return v < r.first; }))->first;
+            for (VA at = next; at < target;) {
+                const u32 k = indexOf(at);
+                if (k == kNone) return false;
+                const Instruction& in = w.insns[k];
+                if (in.isCondJump() && in.hasTarget && in.target >= w.insns[first].address && in.target <= w.insns[jump].address) return true;
+                if (in.endsBlock() && !in.isCondJump()) return false;
+                at = in.fallthrough();
+            }
+            return false;
+        };
+        const auto rare = [&](const Instruction& in) {
+            return in.mnemonic == ZYDIS_MNEMONIC_JCXZ || in.mnemonic == ZYDIS_MNEMONIC_JECXZ || in.mnemonic == ZYDIS_MNEMONIC_JRCXZ ||
+                   in.mnemonic == ZYDIS_MNEMONIC_LOOP || in.mnemonic == ZYDIS_MNEMONIC_LOOPE || in.mnemonic == ZYDIS_MNEMONIC_LOOPNE;
+        };
+        const auto owned = [&](u32 i, u32 jump) {
+            const VA at = w.insns[i].address;
+            for (u32 d = 2; d <= 40 && d <= at - base; ++d) {
+                const u32 k = indexOf(at - d);
+                if (k == kNone || k == jump) continue;
+                const Instruction& in = w.insns[k];
+                if (in.isCondJump() && in.hasTarget && !rare(in) && in.fallthrough() <= at && in.target > in.fallthrough() && in.target - in.fallthrough() <= 16 && at < in.target + 16) return true;
+            }
+            return false;
+        };
         const auto tangled = [&](u32 jump, VA next, VA target) {
-            if (apart || target <= next || target - next > 16 || (target == next + 1 && *img.ptrFromVA(next) == 0xF0)) return false;
+            if (apart || target <= next || target - next > 16 || (target == next + 1 && *img.ptrFromVA(next) == 0xF0) || looped(jump, next, target)) return false;
             const u32 real = w.visits += 2;
             flood(target, jump, 400, real, [](VA) { return true; }, [](u32) { return false; });
             const u32 junk = ++w.visits;
             return flood(next, jump, 200, junk, [&](VA va) { return va >= next && va < target; }, [&](u32 k) {
                 const Instruction& in = w.insns[k];
                 if (in.address + 256 < target || in.address > target + 256) return false;
-                const auto isReal = [&](VA va) { const u32 i = indexOf(va); return i != kNone && w.visit[i] == real ? i : kNone; };
+                const bool outside = in.address < next || in.address >= target;
+                const auto isReal = [&](VA va) { const u32 i = indexOf(va); return i != kNone && w.visit[i] == real && !(outside && (owned(i, jump) || owned(k, jump))) ? i : kNone; };
                 for (u32 d = 1; d < in.length; ++d) if (isReal(in.address + d) != kNone) return true;
                 for (u32 d = 1; d < ZYDIS_MAX_INSTRUCTION_LENGTH && d <= in.address - base; ++d)
                     if (const u32 i = isReal(in.address - d); i != kNone && w.insns[i].length > d) return true;
@@ -1617,15 +1647,19 @@ Analyzer::Item Analyzer::analyzeOne(Function& fn, Worker& w) {
         };
         const size_t before = w.fakes.size();
         bool sure = false;
-        for (const Worker::Run& r : w.byFirst) {
-            const u32 k = r.first + r.count - 1;
-            const Instruction& in = w.insns[k];
-            if (!in.isCondJump() || !in.hasTarget || (in.way & Instruction::kFake)) continue;
-            const bool noTarget = dead(in.target), noNext = dead(in.fallthrough()), crossed = clash(in.fallthrough(), in.target) || (!noNext && !in.alwaysJumps() && tangled(k, in.fallthrough(), in.target));
-            const u32  rva = static_cast<u32>(in.address - base);
-            if (known(k)) { if (crossed || (in.neverJumps() ? noTarget : noNext)) { w.fakes[rva] = in.way | Instruction::kFake; sure = true; } }
-            else if (noTarget != noNext) w.fakes[rva] = (noTarget ? Instruction::kNever : Instruction::kAlways) | Instruction::kFake;
-            else if (crossed && !noNext) w.fakes[rva] = Instruction::kAlways | Instruction::kFake;
+        for (const bool hints : {false, true}) {
+            if (w.fakes.size() != before) break;
+            for (const Worker::Run& r : w.byFirst) {
+                const u32 k = r.first + r.count - 1;
+                const Instruction& in = w.insns[k];
+                if (!in.isCondJump() || !in.hasTarget || (in.way & Instruction::kFake)) continue;
+                const bool noTarget = dead(in.target), noNext = dead(in.fallthrough());
+                const bool crossed = hints ? !noNext && !in.alwaysJumps() && tangled(k, in.fallthrough(), in.target) : !rare(in) && clash(in.fallthrough(), in.target);
+                const u32  rva = static_cast<u32>(in.address - base);
+                if (known(k)) { if (crossed || (in.neverJumps() ? noTarget : noNext)) { w.fakes[rva] = in.way | Instruction::kFake; sure = true; } }
+                else if (noTarget != noNext) w.fakes[rva] = (noTarget ? Instruction::kNever : Instruction::kAlways) | Instruction::kFake;
+                else if (crossed && !noNext) w.fakes[rva] = Instruction::kAlways | Instruction::kFake;
+            }
         }
         strict |= sure;
         return w.fakes.size() != before;

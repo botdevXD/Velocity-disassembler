@@ -123,7 +123,7 @@ bool isCompare(Op op) { return op >= Op::Eq && op <= Op::Uge; }
 
 bool isBool(const ExprPtr& e) {
     return (e->k == EK::Bin && e->op >= Op::Eq) || (e->k == EK::Un && e->uop == UOp::LNot) || e->k == EK::Cond ||
-           (e->k == EK::Intrin && e->w == 1 && (e->name == "__CFADD__" || e->name == "__OFADD__" || e->name == "__OFSUB__" || e->name == "__SETP__" || e->name == "isunordered"));
+           (e->k == EK::Intrin && e->w == 1 && (e->name == "__CFADD__" || e->name == "__OFADD__" || e->name == "__OFSUB__" || e->name == "__SETP__" || e->name == "isunordered" || e->name == "is_mul_ok" || e->name == "__OFMUL__"));
 }
 
 Op invert(Op op) {
@@ -422,6 +422,7 @@ static ExprPtr simpBin(ExprPtr e) {
         if (x->k == EK::Insert && x->imm == 1 && x->a[1]->w == 1) return simpCast(mkCast(x->a[1], 2, false));
     }
     if (e->op == Op::Shl || e->op == Op::Shr || e->op == Op::Sar || e->op == Op::Rol || e->op == Op::Ror) {
+        if (const u64 top = w == 8 ? 63 : 31; isC(b) && !b->isAddr && b->imm > top && w <= 8) return simpBin(mkBin(e->op, a, mkConst(b->imm & top, b->w), w));
         if (isC(b, 0)) return a;
         if (e->op == Op::Shl && isC(b) && a->k == EK::Bin && a->op == Op::Mul && isC(a->a[1]))
             return simpBin(mkBin(Op::Mul, a->a[0], mkConst(a->a[1]->imm << (b->imm & 63), w), w));
@@ -497,6 +498,7 @@ ExprPtr simplify(const ExprPtr& in) {
                 return mkBin(Op::Sub, e->a[0]->a[1], e->a[0]->a[0], e->w);
             return e;
         case EK::Intrin: {
+            if ((e->name == "is_mul_ok" || e->name == "__OFMUL__") && isC(e->a[0]) && !isC(e->a[1])) std::swap(e->a[0], e->a[1]);
             const int low = e->name == "_mm_move_ss" ? 4 : e->name == "_mm_move_sd" ? 8 : 0;
             return low && isC(e->a[0]) && !e->a[0]->imm ? mkIntrin(low == 4 ? "_mm_set_ss" : "_mm_set_sd", {resize(e->a[1], low, true)}, 16) : e;
         }
@@ -625,8 +627,9 @@ ExprPtr condOf(CC cc, const Expr& f, bool alsoEqual) {
         return mkIntrin("__flag", {a, b}, 1);
     }
     if (k == FK::Bit) {
-        if (cc == CC::B)  return simplify(cmp(Op::Ne, a, mkConst(0, a->w)));
-        if (cc == CC::NB) return simplify(cmp(Op::Eq, a, mkConst(0, a->w)));
+        const bool over = isBool(a) && (cc == CC::O || cc == CC::NO);
+        if (cc == CC::B || (over && cc == CC::O))   return simplify(cmp(Op::Ne, a, mkConst(0, a->w)));
+        if (cc == CC::NB || (over && cc == CC::NO)) return simplify(cmp(Op::Eq, a, mkConst(0, a->w)));
         return mkIntrin("__flag", {a}, 1);
     }
     if (k == FK::Add) {

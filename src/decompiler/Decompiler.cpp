@@ -359,7 +359,7 @@ std::string Decompiler::decompile(const analysis::Function& fn, const Tweaks& tw
         if (stop_ && *stop_) return {};
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
-    Flow flow(prog_, fn, stop_, tweaks.unwinds);
+    Flow flow(prog_, fn, stop_, tweaks.unwinds, tweaks.untangle);
     try {
         flow.run();
     } catch (const Flow::Stopped&) {

@@ -13,6 +13,7 @@ struct Tweaks {
     std::map<std::string, std::string> names;
     std::map<std::string, std::string> notes;
     bool                               unwinds = true;
+    bool                               untangle = true;
 };
 
 struct Variable {

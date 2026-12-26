@@ -1420,7 +1420,8 @@ Printer::Text Printer::expr(const ExprPtr& e, Hint h, int trunc) {
             const u64 keep = ~(maskOf(e->a[1]->w) << sh) & maskOf(e->w);
             ExprPtr hi = mkBin(Op::And, e->a[0], mkConst(keep, e->w), e->w);
             ExprPtr lo = mkCast(e->a[1]->fp ? resize(e->a[1], e->a[1]->w, false) : e->a[1], e->w, false);
-            if (sh) lo = mkBin(Op::Shl, lo, mkConst(sh, 1), e->w);
+            if (e->a[1]->k == EK::Const && !e->a[1]->isAddr) lo = mkConst((e->a[1]->imm & maskOf(e->a[1]->w)) << sh, e->w);
+            else if (sh) lo = mkBin(Op::Shl, lo, mkConst(sh, 1), e->w);
             return expr(mkBin(Op::Or, hi, lo, e->w), h);
         }
         case EK::Intrin: {

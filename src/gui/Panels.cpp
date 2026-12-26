@@ -107,7 +107,8 @@ static void drawMenus() {
         ImGui::Separator();
         if (ImGui::MenuItem("Add a view to the side", nullptr, false, g.panes.size() < 3)) addPane();
         ImGui::MenuItem("Show tabs to move panels", nullptr, &g.showTabs);
-        if (ImGui::MenuItem("Show object unwinding", nullptr, viewSettings.unwinds)) showUnwinds(!viewSettings.unwinds);
+        if (ImGui::MenuItem("Show object unwinding", nullptr, viewSettings.unwinds)) changeView(viewSettings.unwinds, !viewSettings.unwinds);
+        if (ImGui::MenuItem("Simplify obfuscated code", nullptr, viewSettings.untangle)) changeView(viewSettings.untangle, !viewSettings.untangle);
         if (ImGui::MenuItem("Reset layout")) g.resetLayout = true;
         ImGui::Separator();
         if (ImGui::MenuItem("Symbols", nullptr, g.explorerTab == kSymbols)) g.explorerTab = kSymbols;

@@ -146,12 +146,12 @@ static void printStrings(const analysis::Program& prog, ThreadPool& pool, const 
     std::printf("\n");
 }
 
-static bool g_unwinds = true;
+static bool g_unwinds = true, g_untangle = true;
 
 static decomp::Tweaks tweaksOf(const analysis::Database& db, const analysis::Program& prog, const analysis::Function& fn) {
     const auto it = db.functions.find(prog.image()->vaToRVA(fn.entry));
-    if (it == db.functions.end()) return {{}, {}, {}, g_unwinds};
-    return {{it->second.plain.begin(), it->second.plain.end()}, it->second.variables, it->second.notes, g_unwinds};
+    if (it == db.functions.end()) return {{}, {}, {}, g_unwinds, g_untangle};
+    return {{it->second.plain.begin(), it->second.plain.end()}, it->second.variables, it->second.notes, g_unwinds, g_untangle};
 }
 
 static void exportC(analysis::Program& prog, const analysis::Database& db, ThreadPool& pool, const std::string& path) {
@@ -284,7 +284,7 @@ static int sampleDecompile(const analysis::Program& prog, ThreadPool& pool, size
         if (std::chrono::duration<double>(s - t0).count() > limit) return;
         try {
             decomp::Decompiler dec(prog);
-            const std::string c = dec.decompile(*pick[i], {{}, {}, {}, g_unwinds});
+            const std::string c = dec.decompile(*pick[i], {{}, {}, {}, g_unwinds, g_untangle});
             for (size_t p = 0; (p = c.find("goto LABEL_", p)) != std::string::npos; ++p) ++outs[i].gotos;
             for (const char* w : {"__undefined", "__operand", "__flags_", "?)", "(?"})
                 for (size_t p = 0; (p = c.find(w, p)) != std::string::npos; ++p) ++outs[i].odd;
@@ -327,6 +327,7 @@ static int run(int argc, char** argv) {
         std::printf("  --fields           with --decompile: its arguments and the structure members it reads and writes\n");
         std::printf("  --decompile-exports  the same for every exported function\n");
         std::printf("  --no-unwinds       leave out the cleanup code that only runs for exceptions: destructors and __finally\n");
+        std::printf("  --no-untangle      show obfuscated functions as they are, with fake branches and calculated constants\n");
         std::printf("  --sample N         decompile N functions across the image, report failures and timing\n");
         std::printf("  --sample-out FILE  write the sampled pseudocode to FILE\n");
         std::printf("  --listing 0xVA N   print N rows of the whole-image listing from VA\n");
@@ -380,6 +381,7 @@ static int run(int argc, char** argv) {
         else if (a == "--decompile" && i + 1 < argc) decs.push_back(std::strtoull(argv[++i], nullptr, 0));
         else if (a == "--decompile-exports") decExports = true;
         else if (a == "--no-unwinds") g_unwinds = false;
+        else if (a == "--no-untangle") g_untangle = false;
         else if (a == "--pdb" && i + 1 < argc)     pdbPath = argv[++i];
         else if (a == "--fields") fields = true;
         else if (a == "--sample" && i + 1 < argc)  sample = std::strtoull(argv[++i], nullptr, 0);

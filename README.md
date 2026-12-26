@@ -51,6 +51,7 @@ You get two programs:
 - Show constants in hex or decimal
 - Reset the pointer type of a variable
 - Fake code in obfuscated programs is found and left out: jumps whose condition always has the same result, jumps over junk bytes, and code that could never run. In 64-bit Windows programs a function also ends where the exception table says it does, so junk can't pull the next function into it. The junk stays visible as data in the listing
+- Obfuscated functions are simplified in the pseudocode: constants that are calculated from a checked value show up as plain numbers, checks of a scrambled value as `x == 3`, branches that can never happen are left out, and calls to calculated addresses get the name of the function. Only what can't happen is removed. A jump into junk stays visible as `JUMPOUT(0x...)` with its condition. Turn it off with **View > Simplify obfuscated code**, or with `--no-untangle` on the command line
 - Functions with more than 6,000 instructions are decompiled in the background, so the window stays usable
 - C++ names are demangled
 - C++ classes are read from RTTI: vftables, type descriptors, base classes and thrown types get their names without a PDB, and every field is labelled. Linux and Mac programs get their type info and vtables named the same way
@@ -221,6 +222,7 @@ velocity_dism_cli.exe program.exe --decompile 0x140001000
 | `--disasm 0xVA` | Disassembly of a function, by block |
 | `--decompile 0xVA` | Pseudocode of a function |
 | `--no-unwinds` | Leave out the code that only runs for exceptions: destructors and `__finally` |
+| `--no-untangle` | Show obfuscated functions as they are, with fake branches and calculated constants |
 | `--xrefs 0xVA` | References to an address |
 | `--rtti` | Names that come from RTTI |
 | `--strings TEXT N` | Strings that contain a text |
@@ -437,7 +439,7 @@ build/bin/Release/same_check.exe build/bin/Release/velocity_dism.exe
 
 On Linux, `gui_check`, `graph_check`, `codeview_check`, `search_check`, `constants_check`, `shapes_check`, `rebase_check`, `lines_check` and `tests/mcp/run.py` work the same way.
 
-These five are only for Linux. The first compares what is read from Linux programs with `readelf` and `objdump`, and takes files and folders. The second does the round trip from above with GCC. The third does the same for functions with `try`/`catch` and destructors, where `source=subject` and `random=5` test other functions. The fourth checks the startup code and values that are moved with `push` and `pop`. The fifth invents random functions, compiles them with ten different settings, compiles their pseudocode again and checks that it gives the same results as the original. It prints the functions that don't, made as small as possible. Its numbers are the seeds, how many functions each seed makes and how many to print. The options at the end go to the compiler, `-m32 -O2` tests 32-bit code:
+These six are only for Linux. The first compares what is read from Linux programs with `readelf` and `objdump`, and takes files and folders. The second does the round trip from above with GCC. The third does the same for functions with `try`/`catch` and destructors, where `source=subject` and `random=5` test other functions. The fourth checks the startup code and values that are moved with `push` and `pop`. The fifth invents random functions, compiles them with ten different settings, compiles their pseudocode again and checks that it gives the same results as the original. It prints the functions that don't, made as small as possible. Its numbers are the seeds, how many functions each seed makes and how many to print. The sixth invents obfuscated functions with hidden constants, fake branches into junk bytes and real checks that look the same, and checks that their pseudocode gives the same results, still has every real part and none of the fake ones. The options at the end go to the compiler, `-m32 -O2` tests 32-bit code:
 
 ```bash
 cmake --build build --target macho_dump velocity_dism_cli
@@ -446,6 +448,7 @@ python3 tests/elf/roundtrip.py build/bin/velocity_dism_cli build/roundtrip -O2
 python3 tests/elf/exceptions.py build/bin/velocity_dism_cli build/exceptions -O2
 python3 tests/elf/stack.py build/bin/velocity_dism_cli build/stack
 python3 tests/random/run.py build/bin/velocity_dism_cli build/random 1-4 40 10
+python3 tests/tangled/run.py build/bin/velocity_dism_cli build/tangled 1-3 60 3
 ```
 
 The scripts in `tests/pdb`, `tests/macho` and `tests/rtti` also need LLVM in `C:\Program Files\LLVM`.

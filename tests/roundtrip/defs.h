@@ -55,6 +55,7 @@ typedef __m128i _OWORD;
 #define __ROL1__(x, n) _rotl8((x), (n))
 #define __PAIR64__(h, l) (((_QWORD)(_DWORD)(h) << 32) | (_DWORD)(l))
 #define __SPAIR64__(h, l) ((__int64)__PAIR64__(h, l))
+#define is_mul_ok(a, b) (!(b) || (sizeof((a) * (b)) == 8 ? (unsigned __int64)(a) <= ~0ull / (unsigned __int64)(b) : (_DWORD)(a) <= 0xFFFFFFFFu / (_DWORD)(b)))
 #define __CFADD__(a, b) ((_DWORD)((_DWORD)(a) + (_DWORD)(b)) < (_DWORD)(a))
 static __inline float COERCE_FLOAT(_DWORD x) { return *(float*)&x; }
 static __inline double COERCE_DOUBLE(_QWORD x) { return *(double*)&x; }

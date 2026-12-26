@@ -383,6 +383,7 @@ decomp::Tweaks tweaksOf(RVA fn) {
     const auto it = g.edits.find(fn);
     decomp::Tweaks t = it == g.edits.end() ? decomp::Tweaks{} : it->second.tweaks;
     t.unwinds = viewSettings.unwinds;
+    t.untangle = viewSettings.untangle;
     return t;
 }
 
@@ -944,8 +945,8 @@ static void variablesChanged(VA fn) {
     g.pseudoView.refresh((i64)g.pseudoRows.size() - 1);
 }
 
-void showUnwinds(bool on) {
-    if (viewSettings.unwinds.exchange(on) == on) return;
+void changeView(std::atomic<bool>& setting, bool on) {
+    if (setting.exchange(on) == on) return;
     ImGui::MarkIniSettingsDirty();
     const analysis::Function* shown = !g.program || g.pseudocode.empty() ? nullptr : g.program->function(g.selectedFuncVA);
     if (!shown) return;

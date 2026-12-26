@@ -342,6 +342,15 @@ void Lifter::one(size_t i) {
         if (carry) setFlags(mkFlags(FK::Add, clone(a), clone(b)));
         E r = op == Op::Sub || b->k == EK::Const ? mkBin(op, a, b, w) : mkBin(op, b, a, w);
         const bool res = !cmp && !carry && flagsUsed(i);
+        if (res && op == Op::Mul) {
+            const bool fixed = b->k == EK::Const;
+            const int x = newTemp_(), y = newTemp_();
+            assign(x, a);
+            assign(y, b);
+            write(in, o[0], mkBin(Op::Mul, mkVar(fixed ? x : y, w), mkVar(fixed ? y : x, w), w));
+            setFlags(mkFlags(FK::Bit, mkIntrin("__OFMUL__", {mkVar(x, w), mkVar(y, w)}, 1)));
+            return;
+        }
         if (res && o[0].type == ZYDIS_OPERAND_TYPE_MEMORY) {
             int t = newTemp_();
             assign(t, r);
@@ -665,6 +674,7 @@ void Lifter::one(size_t i) {
             else assign(kRdx, mkCast(mkBin(Op::Shr, mkBin(Op::Mul, mkCast(mkVar(a, 4), 8, s), mkCast(mkVar(b, 4), 8, s), 8),
                                            mkConst(32, 1), 8), 4, false));
             out_.back()->side = ptr_ == 8;
+            if (flagsUsed(i)) setFlags(mkFlags(FK::Bit, s ? mkIntrin("__OFMUL__", {mkVar(a, w), mkVar(b, w)}, 1) : mkUn(UOp::LNot, mkIntrin("is_mul_ok", {mkVar(a, w), mkVar(b, w)}, 1), 1)));
             return;
         }
         case ZYDIS_MNEMONIC_DIV: case ZYDIS_MNEMONIC_IDIV: {

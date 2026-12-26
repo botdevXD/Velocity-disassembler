@@ -92,7 +92,7 @@ class Flow {
 public:
     struct Stopped {};
     struct TooBig {};
-    Flow(const analysis::Program& prog, const analysis::Function& fn, const std::atomic<bool>* stop = nullptr, bool unwinds = false);
+    Flow(const analysis::Program& prog, const analysis::Function& fn, const std::atomic<bool>* stop = nullptr, bool unwinds = false, bool plain = true);
     void run();
 
     const analysis::Program&  prog;
@@ -167,7 +167,7 @@ private:
     void emit(const analysis::Function& f, Lifter& lifter, const std::vector<char>& live, std::unordered_map<VA, int>& at, const std::function<bool(int, VA)>& leave);
     const analysis::Guarded* guardsOf(const analysis::Function& f);
     std::map<VA, std::unique_ptr<analysis::Guarded>> guards_;
-    bool unwinds_ = false;
+    bool unwinds_ = false, plain_ = true;
     void addTraps(std::unordered_map<VA, int>& at, const std::vector<int>& back);
     bool readPads(const std::unordered_map<VA, int>& at);
     std::vector<std::unique_ptr<analysis::Guard>> padGuards_;
@@ -189,6 +189,8 @@ private:
     std::vector<Carry> carry_;
     int  newBlock(VA start);
     void link(int from, int to);
+    struct Untangler;
+    void untangle();
     void floatResults();
     void hoistFlagLoads();
     void stackPass();
@@ -207,6 +209,7 @@ private:
     ir::StmtPtr takeReg(int loc, VA ea) const;
     ir::StmtPtr giveReg(int loc, VA ea) const;
     void addCall(int b, ir::StmtPtr call, u32 wanted);
+    void jumpOut(int b, VA ea, VA to);
     void findCompares(const std::unordered_map<VA, int>& at);
     void findSwitches();
     void attachArgs();
