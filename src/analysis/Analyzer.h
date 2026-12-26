@@ -115,6 +115,7 @@ private:
     void            collectPdataSeeds(std::vector<VA>& seeds, Marks& seen) const;
     Item            analyzeOne(Function& fn, Worker& w);
     void            findBased(const Function& fn, Worker& w);
+    void            findHidden(const Function& fn, Worker& w);
     void            touch(u32 rva);
     bool            isDead(VA va) const;
 

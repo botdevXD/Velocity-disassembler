@@ -1034,6 +1034,136 @@ void Analyzer::findBased(const Function& fn, Worker& w) {
     for (u32 b = 0; b < count; ++b) if (in[b].seen) run(b, in[b], nullptr, use);
 }
 
+void Analyzer::findHidden(const Function& fn, Worker& w) {
+    enum Kind : u8 { Set, Move, Kill, Use, Save, Load };
+    struct Op { u32 at, value; u16 mask; Kind kind; u8 to, from, access; bool array; };
+    struct State { u32 v[16] = {}; u16 known = 0, odd = 0, mixed = 0; };
+    struct Slot { u32 value = 0; bool known = false, odd = false, mixed = false; };
+    const Image& img = *prog_.image();
+    const VA base = img.imageBase();
+    const auto isData = [&](VA va) { const Section* s = img.sectionForVA(va); return s && !s->executable; };
+    if (std::none_of(w.loaded.begin(), w.loaded.end(), [&](const Loaded& l) { return l.value & 3 && isData(l.value); })) return;
+
+    const u32 count = static_cast<u32>(w.blocks.size());
+    std::vector<Op> ops;
+    std::vector<u32> first(count + 1);
+    std::unordered_map<u64, u32> slotAt;
+    ZydisDecodedInstruction d;
+    ZydisDecodedOperand o[ZYDIS_MAX_OPERAND_COUNT];
+    for (u32 b = 0; b < count; ++b) {
+        first[b] = static_cast<u32>(ops.size());
+        for (u32 k = w.blocks[b].firstInsn; k < w.blocks[b].firstInsn + w.blocks[b].insnCount; ++k) {
+            const Instruction& insn = fn.insns[k];
+            if (!w.dis.reDecode(insn, d, o)) continue;
+            const u32 rva = static_cast<u32>(insn.address - base);
+            const auto whole = [&](int i) { const int n = i < d.operand_count_visible && o[i].type == ZYDIS_OPERAND_TYPE_REGISTER && o[i].size == 64 ? numberOf(o[i].reg.value) : -1; return n < 16 ? n : -1; };
+            const auto plain = [&](ZydisRegister r) { const int n = numberOf(r); return n >= 0 && n < 16 && n != 4 ? n : -1; };
+            const auto slot = [&](int i) -> std::optional<u32> {
+                const auto& m = o[i].mem;
+                if (o[i].type != ZYDIS_OPERAND_TYPE_MEMORY || o[i].size != 64 || m.index != ZYDIS_REGISTER_NONE || (m.base != ZYDIS_REGISTER_RSP && m.base != ZYDIS_REGISTER_RBP)) return std::nullopt;
+                return slotAt.try_emplace(static_cast<u64>(m.base == ZYDIS_REGISTER_RBP) << 32 | static_cast<u32>(m.disp.value), static_cast<u32>(slotAt.size())).first->second;
+            };
+            for (int i = 0; i < d.operand_count_visible; ++i) {
+                const auto& m = o[i].mem;
+                if (o[i].type != ZYDIS_OPERAND_TYPE_MEMORY || m.type == ZYDIS_MEMOP_TYPE_AGEN || m.segment == ZYDIS_REGISTER_FS || m.segment == ZYDIS_REGISTER_GS || plain(m.base) < 0 || (m.index != ZYDIS_REGISTER_NONE && m.scale == 1)) continue;
+                const u8 access = static_cast<u8>(accessBit(o[i].size) | (o[i].actions & ZYDIS_OPERAND_ACTION_MASK_WRITE ? kAccWrite : 0));
+                ops.push_back({rva, static_cast<u32>(m.disp.value), 0, Use, 0, static_cast<u8>(plain(m.base)), access, m.index != ZYDIS_REGISTER_NONE});
+            }
+            u16 mask = insn.isCall() ? static_cast<u16>(w.abi.scratch) : d.meta.category == ZYDIS_CATEGORY_SYSCALL ? 1 : 0;
+            for (int i = 0; i < d.operand_count; ++i)
+                if (o[i].type == ZYDIS_OPERAND_TYPE_REGISTER && o[i].actions & ZYDIS_OPERAND_ACTION_MASK_WRITE)
+                    if (const int n = numberOf(o[i].reg.value); n >= 0 && n < 16) mask |= 1 << n;
+            if (d.operand_count_visible && o[0].actions & ZYDIS_OPERAND_ACTION_MASK_WRITE)
+                if (const auto at = slot(0)) ops.push_back({rva, *at, 0, Save, 0, static_cast<u8>(d.mnemonic == ZYDIS_MNEMONIC_MOV && whole(1) >= 0 ? whole(1) : 4), 0, false});
+            if (!mask) continue;
+            if (const int to = whole(0); to >= 0 && to != 4) {
+                const auto keep = [&](Kind kind, int from, u64 value) { ops.push_back({rva, static_cast<u32>(value), 0, kind, static_cast<u8>(to), static_cast<u8>(from), 0, false}); };
+                const auto m = d.mnemonic;
+                if (m == ZYDIS_MNEMONIC_LEA && o[1].mem.base == ZYDIS_REGISTER_RIP) { keep(Set, 0, insn.fallthrough() + static_cast<u64>(o[1].mem.disp.value) - base); continue; }
+                if (m == ZYDIS_MNEMONIC_LEA && o[1].mem.index == ZYDIS_REGISTER_NONE && plain(o[1].mem.base) >= 0) { keep(Move, plain(o[1].mem.base), static_cast<u64>(o[1].mem.disp.value)); continue; }
+                if (m == ZYDIS_MNEMONIC_MOV && whole(1) >= 0) { keep(Move, whole(1), 0); continue; }
+                if (m == ZYDIS_MNEMONIC_MOV) if (const auto at = slot(1)) { keep(Load, 0, *at); continue; }
+                if ((m == ZYDIS_MNEMONIC_ADD || m == ZYDIS_MNEMONIC_SUB) && o[1].type == ZYDIS_OPERAND_TYPE_IMMEDIATE) { keep(Move, to, m == ZYDIS_MNEMONIC_ADD ? o[1].imm.value.u : 0 - o[1].imm.value.u); continue; }
+            }
+            if (ops.size() > first[b] && ops.back().kind == Kill) ops.back().mask |= mask;
+            else ops.push_back({rva, 0, mask, Kill, 0, 0, 0, false});
+        }
+    }
+    first[count] = static_cast<u32>(ops.size());
+
+    std::vector<Slot> slots(slotAt.size());
+    const auto run = [&](u32 b, State s, const auto& use) {
+        const auto put = [&](u8 r, bool known, bool mixed, u32 value, bool odd) {
+            const u16 bit = static_cast<u16>(1u << r);
+            s.known = known ? s.known | bit : s.known & ~bit;
+            s.mixed = mixed ? s.mixed | bit : s.mixed & ~bit;
+            s.odd = odd ? s.odd | bit : s.odd & ~bit;
+            s.v[r] = value;
+        };
+        for (u32 k = first[b]; k < first[b + 1]; ++k) {
+            const Op& op = ops[k];
+            const bool known = s.known >> op.from & 1, mixed = s.mixed >> op.from & 1, odd = s.odd >> op.from & 1;
+            switch (op.kind) {
+                case Set: put(op.to, true, false, op.value, op.value & 3); break;
+                case Move: put(op.to, known, mixed, s.v[op.from] + op.value, odd); break;
+                case Load: put(op.to, slots[op.value].known, slots[op.value].mixed, slots[op.value].value, slots[op.value].odd); break;
+                case Kill: s.known &= ~op.mask; s.mixed &= ~op.mask; break;
+                default: if (known || op.kind == Save) use(op, s.v[op.from] + (op.kind == Use ? op.value : 0), odd, known); break;
+            }
+        }
+        return s;
+    };
+    std::vector<State> in;
+    std::vector<char> waits;
+    for (int round = 0; round < 4; ++round) {
+        in.assign(count, {});
+        waits.assign(count, 1);
+        w.open.clear();
+        for (u32 b = count; b-- > 0;) w.open.push_back(b);
+        while (!w.open.empty()) {
+            const u32 b = w.open.back();
+            w.open.pop_back();
+            waits[b] = 0;
+            const State out = run(b, in[b], [](auto&&...) {});
+            for (u32 k = w.succAt[b]; k < w.succAt[b + 1]; ++k) {
+                const u32 next = w.edges[k].to;
+                State& t = in[next];
+                const u16 known = t.known, mixed = t.mixed;
+                for (int r = 0; r < 16; ++r) {
+                    const u16 bit = static_cast<u16>(1u << r);
+                    if (t.mixed & bit || !((out.known | out.mixed) & bit)) continue;
+                    if (out.mixed & bit || (t.known & bit && t.v[r] != out.v[r])) { t.mixed |= bit; t.known &= ~bit; }
+                    else if (!(t.known & bit)) { t.known |= bit; t.v[r] = out.v[r]; t.odd = static_cast<u16>((t.odd & ~bit) | (out.odd & bit)); }
+                }
+                if ((t.known != known || t.mixed != mixed) && !waits[next]) { waits[next] = 1; w.open.push_back(next); }
+            }
+        }
+        std::vector<Slot> now(slots.size());
+        for (u32 b = 0; b < count && !now.empty(); ++b)
+            run(b, in[b], [&](const Op& op, u32 value, bool odd, bool known) {
+                if (op.kind != Save) return;
+                Slot& at = now[op.value];
+                if (!known || at.mixed || (at.known && at.value != value)) at = {0, false, false, true};
+                else at = {value, true, odd, false};
+            });
+        const bool same = std::equal(now.begin(), now.end(), slots.begin(), [](const Slot& x, const Slot& y) { return x.known == y.known && x.value == y.value; });
+        slots = std::move(now);
+        if (same) break;
+    }
+
+    const size_t xrefsFrom = w.xrefs.size(), dataFrom = w.data.size();
+    u32 hidden = 0;
+    for (u32 b = 0; b < count; ++b)
+        run(b, in[b], [&](const Op& op, u32 to, bool odd, bool) {
+            if (op.kind != Use || to >= img.imageSize() || !isData(base + to)) return;
+            const bool even = !(to & (op.access & (kAcc8 | kAcc16) ? 7 : op.access & kAcc4 ? 3 : op.access & kAcc2 ? 1 : 0));
+            hidden += odd && even && !op.array && op.access & (kAcc4 | kAcc8);
+            if (even) w.data.push_back({to, static_cast<u8>(op.access & ~kAccWrite)});
+            w.xrefs.push_back({to, op.at, op.access & kAccWrite ? XrefKind::Write : XrefKind::Read});
+        });
+    if (!hidden) { w.xrefs.resize(xrefsFrom); w.data.resize(dataFrom); }
+}
+
 Analyzer::Item Analyzer::analyzeOne(Function& fn, Worker& w) {
     constexpr u32 kNone = Worker::kNone;
     static constexpr size_t kMaxInsns = 300000;
@@ -2060,6 +2190,7 @@ Analyzer::Item Analyzer::analyzeOne(Function& fn, Worker& w) {
     }
     item.waysCount = static_cast<u32>(w.ways.size()) - item.ways;
     if (pc) findBased(fn, w);
+    if (x64) findHidden(fn, w);
 
     item.refsCount = static_cast<u32>(w.xrefs.size()) - item.refs;
     item.usedCount = static_cast<u32>(w.used.size()) - item.used;
