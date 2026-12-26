@@ -116,6 +116,13 @@ Constants::Bits Constants::reg(ZydisRegister r) const {
     return cut(b, w);
 }
 
+bool Constants::fills(const Lean& d, const LeanOperand* o) const {
+    if (d.mnemonic != ZYDIS_MNEMONIC_OR || o[0].type != ZYDIS_OPERAND_TYPE_REGISTER || o[1].type != ZYDIS_OPERAND_TYPE_REGISTER || o[0].reg.value == o[1].reg.value) return false;
+    const Bits b = reg(o[1].reg.value);
+    const u64 all = mask(kRegisters.width[o[1].reg.value]);
+    return full(b, kRegisters.width[o[1].reg.value]) && (b.v & all) == all;
+}
+
 void Constants::forget(int r) {
     regs_ &= ~(1u << r);
     for (int i = 0; i < slots_;) if (slot_[i].base == r) slot_[i] = slot_[--slots_]; else ++i;

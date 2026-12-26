@@ -1281,6 +1281,7 @@ Analyzer::Item Analyzer::analyzeOne(Function& fn, Worker& w) {
             const Worker::Known& known = *shape.extra;
             Worker::Tag& tag = w.tags.emplace_back();
             tag.fx = known.fx;
+            if (w.constants.fills(zi, zops)) tag.fx.rd &= ~tag.fx.wr;
             if (!x64) {
                 if (insn.mnemonic == ZYDIS_MNEMONIC_PUSH && !(!x64 && va == entry && passesOn(img, va))) tag.fx.rd = 0;
                 if (insn.isReturn() && zi.operand_count_visible == 1)

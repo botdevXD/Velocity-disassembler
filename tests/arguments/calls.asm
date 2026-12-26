@@ -159,4 +159,26 @@ t_kept PROC
     ret
 t_kept ENDP
 
+t_minus PROC
+    mov     eax, [esp + 4]
+    cmp     eax, [esp + 8]
+    jle     small_enough
+    or      eax, -1
+    or      edx, eax
+    ret
+small_enough:
+    cdq
+    ret
+t_minus ENDP
+
+t_passes PROC
+    push    3
+    push    dword ptr [esp + 8]
+    call    t_minus
+    add     esp, 8
+    add     eax, 1
+    adc     edx, 0
+    ret
+t_passes ENDP
+
 END

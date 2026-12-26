@@ -32,6 +32,7 @@ public:
 
     struct Answer { bool taken; u32 since; bool stepping = false; };
     std::optional<Answer> jump(const Lean& d) const;
+    bool fills(const Lean& d, const LeanOperand* o) const;
 
 private:
     enum Kind : u8 { kPlain, kTeb, kPeb, kStatus };

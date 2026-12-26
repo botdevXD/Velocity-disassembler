@@ -24,6 +24,8 @@ wanted = {
     't_built': [r'sub_\w+\(&v\d+, a1\)', r'sub_\w+\([^,()]+, [^,()]+\)'],
     't_pair': [r'sub_\w+\(\*?\w+, [^,]+\)'],
     't_kept': [r'sub_\w+\(&?v\d+, "a text that is passed on", 7\)'],
+    't_minus': [r'__cdecl t_minus\(int a1, int a2\)'],
+    't_passes': [r'__cdecl t_passes\(int a1\)', r't_minus\(a1, 3\)'],
 }
 bad = 0
 for n in names:
