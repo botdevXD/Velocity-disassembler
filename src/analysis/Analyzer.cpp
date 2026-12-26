@@ -566,6 +566,7 @@ static bool matchSwitch(const Image& img, const Section& code, const RawInsn& jm
             if (add == SIZE_MAX) {
                 if (!writesReg(mode, r, target)) continue;
                 if (r.d.mnemonic == ZYDIS_MNEMONIC_MOV && absolute(r, r.ops[1])) { at = k + 1; break; }
+                if (r.d.mnemonic == ZYDIS_MNEMONIC_MOV && r.ops[1].type == ZYDIS_OPERAND_TYPE_REGISTER && r.ops[1].size == 64) { target = part = r.ops[1].reg.value; continue; }
                 if (r.d.mnemonic != ZYDIS_MNEMONIC_ADD || r.ops[1].type != ZYDIS_OPERAND_TYPE_REGISTER) return false;
                 add = k;
                 baseReg = r.ops[1].reg.value;
@@ -602,10 +603,35 @@ static bool matchSwitch(const Image& img, const Section& code, const RawInsn& jm
 
     VA   byteTable = 0, byteDisp = 0;
     bool bytes = false;
-    u32  bound = 0;
+    u32  bound = 0, low = 0;
+    i64  moved = 0;
     std::vector<ZydisRegister> names{idx};
     auto isIdx = [&](ZydisRegister r) {
         for (auto n : names) if (sameReg(mode, n, r)) return true;
+        return false;
+    };
+    const auto shiftOf = [&](const RawInsn& r) -> std::optional<i64> {
+        const bool imm = r.d.operand_count_visible > 1 && r.ops[1].type == ZYDIS_OPERAND_TYPE_IMMEDIATE;
+        if (r.d.mnemonic == ZYDIS_MNEMONIC_DEC) return 1;
+        if (r.d.mnemonic == ZYDIS_MNEMONIC_INC) return -1;
+        if (r.d.mnemonic == ZYDIS_MNEMONIC_SUB && imm) return r.ops[1].imm.value.s;
+        if (r.d.mnemonic == ZYDIS_MNEMONIC_ADD && imm) return -r.ops[1].imm.value.s;
+        if (r.d.mnemonic == ZYDIS_MNEMONIC_LEA && r.ops[1].mem.base != ZYDIS_REGISTER_NONE && r.ops[1].mem.base != ZYDIS_REGISTER_RIP && r.ops[1].mem.index == ZYDIS_REGISTER_NONE) return -r.ops[1].mem.disp.value;
+        return std::nullopt;
+    };
+    const auto checksCopy = [&](size_t k) {
+        const auto& cmp = back[k];
+        const u64 n = cmp.ops[1].imm.value.u;
+        for (size_t j = k + 1; j < back.size() && j < k + 5; ++j) {
+            const auto& r = back[j];
+            if (!writesReg(mode, r, cmp.ops[0].reg.value)) continue;
+            const auto by = shiftOf(r);
+            if (r.d.mnemonic != ZYDIS_MNEMONIC_LEA || !by || *by <= 0 || !isIdx(r.ops[1].mem.base) || n >= 1024 || *by > 0x10000000) return false;
+            low = static_cast<u32>(*by);
+            out.wide = cmp.ops[0].size == 64;
+            bound = low + static_cast<u32>(n) + (back[k - 1].d.mnemonic == ZYDIS_MNEMONIC_JNBE);
+            return true;
+        }
         return false;
     };
     bool nearer = false;
@@ -614,14 +640,22 @@ static bool matchSwitch(const Image& img, const Section& code, const RawInsn& jm
         if (!nearer && k && r.d.mnemonic == ZYDIS_MNEMONIC_CMP && r.ops[1].type == ZYDIS_OPERAND_TYPE_IMMEDIATE && r.ops[0].type == ZYDIS_OPERAND_TYPE_REGISTER &&
             !isIdx(r.ops[0].reg.value) && (back[k - 1].d.mnemonic == ZYDIS_MNEMONIC_JNBE || back[k - 1].d.mnemonic == ZYDIS_MNEMONIC_JNB)) {
             nearer = true;
+            if (!moved && checksCopy(k)) break;
             if (copies(numberOf(r.ops[0].reg.value), numberOf(idx))) names.push_back(r.ops[0].reg.value);
         }
         if (r.d.mnemonic == ZYDIS_MNEMONIC_CMP && r.ops[1].type == ZYDIS_OPERAND_TYPE_IMMEDIATE &&
             r.ops[0].type == ZYDIS_OPERAND_TYPE_REGISTER && isIdx(r.ops[0].reg.value)) {
-            u64 n = r.ops[1].imm.value.u;
+            const u64 n = r.ops[1].imm.value.u - static_cast<u64>(moved);
             if (n < 1024) bound = (u32)n + 1;
+            out.wide = r.ops[0].size == 64;
             break;
         }
+        if (r.d.operand_count_visible && r.ops[0].type == ZYDIS_OPERAND_TYPE_REGISTER && isIdx(r.ops[0].reg.value))
+            if (const auto by = shiftOf(r)) {
+                moved += *by;
+                names.assign(1, r.d.mnemonic == ZYDIS_MNEMONIC_LEA ? r.ops[1].mem.base : r.ops[0].reg.value);
+                continue;
+            }
         if (r.d.operand_count_visible < 2 || !isIdx(r.ops[0].type == ZYDIS_OPERAND_TYPE_REGISTER
                                                    ? r.ops[0].reg.value : ZYDIS_REGISTER_NONE)) continue;
         if (r.d.mnemonic == ZYDIS_MNEMONIC_MOVZX && r.ops[1].type == ZYDIS_OPERAND_TYPE_MEMORY &&
@@ -649,11 +683,13 @@ static bool matchSwitch(const Image& img, const Section& code, const RawInsn& jm
                    r.ops[1].type == ZYDIS_OPERAND_TYPE_REGISTER) {
             names.push_back(r.ops[1].reg.value);
         } else {
-            if (!img.is64() && r.d.mnemonic == ZYDIS_MNEMONIC_MOV && k + 2 < back.size() && sameMemory(r.ops[1], back[k + 2].ops[0]) &&
-                back[k + 2].d.mnemonic == ZYDIS_MNEMONIC_CMP && back[k + 2].ops[1].type == ZYDIS_OPERAND_TYPE_IMMEDIATE) {
-                const u64 n = back[k + 2].ops[1].imm.value.u;
-                if (n < 1024 && back[k + 1].d.mnemonic == ZYDIS_MNEMONIC_JNBE) bound = (u32)n + 1;
-                if (n < 1024 && back[k + 1].d.mnemonic == ZYDIS_MNEMONIC_JNB) bound = (u32)n;
+            const size_t j = img.is64() && k + 1 < back.size() && back[k + 1].d.mnemonic == ZYDIS_MNEMONIC_LEA ? k + 2 : k + 1;
+            if ((!img.is64() || r.ops[1].size == 64) && r.d.mnemonic == ZYDIS_MNEMONIC_MOV && j + 1 < back.size() && sameMemory(r.ops[1], back[j + 1].ops[0]) &&
+                back[j + 1].d.mnemonic == ZYDIS_MNEMONIC_CMP && back[j + 1].ops[1].type == ZYDIS_OPERAND_TYPE_IMMEDIATE) {
+                const u64 n = back[j + 1].ops[1].imm.value.u - static_cast<u64>(moved);
+                if (n < 1024 && back[j].d.mnemonic == ZYDIS_MNEMONIC_JNBE) bound = (u32)n + 1;
+                if (n < 1024 && back[j].d.mnemonic == ZYDIS_MNEMONIC_JNB) bound = (u32)n;
+                out.wide = r.ops[1].size == 64;
             }
             break;
         }
@@ -683,7 +719,7 @@ static bool matchSwitch(const Image& img, const Section& code, const RawInsn& jm
     };
     const auto fill = [&] {
         out.cases.clear();
-        from = table;
+        from = table + static_cast<u64>(bytes ? 0 : low) * step;
         open = bound || counted ? 0 : table;
         if (bytes && !img.vaInImage(byteTable)) return false;
         u64 slots = counted && byteTable > table && !(byteTable - table & 3) ? (byteTable - table) / 4 : 0;
@@ -697,8 +733,9 @@ static bool matchSwitch(const Image& img, const Section& code, const RawInsn& jm
             first = near && byteTable < end ? static_cast<u32>(end - byteTable) : 0;
             if (bound && first >= bound) first = 0;
         }
+        first = std::max(first, low);
         if (counted && (slots < 2 || slots > 128)) return false;
-        const u32 n = std::min(bound ? bound : 512, limit);
+        const u32 n = low ? bound : std::min(bound ? bound : 512, limit);
         for (u32 i = first; i < (bound ? n : first + n); ++i) {
             u32 slot = i;
             if (bytes) {
@@ -709,7 +746,7 @@ static bool matchSwitch(const Image& img, const Section& code, const RawInsn& jm
             VA to;
             if (!entry(slot, to)) {
                 if ((bound || counted) && std::exchange(nowhere, false)) continue;
-                if (bound || counted) return false;
+                if ((bound && !moved) || counted) return false;
                 break;
             }
             const bool far = to > jmp.va + 0x20000 || to + 0x20000 < jmp.va;

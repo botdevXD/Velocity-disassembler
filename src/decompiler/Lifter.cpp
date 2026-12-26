@@ -317,7 +317,7 @@ std::vector<StmtPtr> Lifter::lift(const analysis::BasicBlock& b) {
         for (const auto& sw : fn_.switches)
             if (sw.idxAt == ea_) {
                 if (sw.jmp == ea_) break;
-                assign(kFirstFree + (int)(&sw - fn_.switches.data()), mkCast(reg(sw.idxReg), 4, false));
+                assign(kFirstFree + (int)(&sw - fn_.switches.data()), sw.wide ? reg(sw.idxReg) : mkCast(reg(sw.idxReg), 4, false));
             }
         now_ = i;
         one(i);
@@ -766,7 +766,7 @@ void Lifter::one(size_t i) {
         case ZYDIS_MNEMONIC_JMP: {
             if (const auto* sw = fn_.switchAt(ea_)) {
                 Stmt& s = push(SK::Switch);
-                s.e = sw->idxAt == sw->jmp ? reg(sw->idxReg) : mkVar(kFirstFree + (int)(sw - fn_.switches.data()), 4);
+                s.e = sw->idxAt == sw->jmp ? reg(sw->idxReg) : mkVar(kFirstFree + (int)(sw - fn_.switches.data()), sw->wide ? 8 : 4);
                 s.target = ea_;
                 return;
             }

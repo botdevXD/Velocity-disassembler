@@ -50,6 +50,7 @@ struct SwitchTable {
     VA            jmp   = 0;
     VA            idxAt = 0;
     ZydisRegister idxReg = ZYDIS_REGISTER_NONE;
+    bool          wide  = false;
     std::vector<std::pair<u32, VA>> cases;
 };
 
